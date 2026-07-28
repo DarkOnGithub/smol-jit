@@ -5,12 +5,16 @@ description = "A minimal, lazy, multi-backend inference engine."
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "accelerate>=1.10.0",
     "graphviz>=0.21",
+    "huggingface-hub>=0.34.0",
     "ml-dtypes>=0.5.4",
     "numpy>=2.5.1",
     "rich>=15.0.0",
+    "safetensors>=0.5.3",
     "tinygrad>=0.13.0",
     "torch>=2.13.0",
+    "transformers>=4.55.0",
 ]
 
 [dependency-groups]
