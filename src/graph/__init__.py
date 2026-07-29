@@ -16,6 +16,14 @@ from .ops import (
     is_view,
 )
 from .traversal import compute_use_counts, compute_users, topological_order
+from .pattern import GraphPattern, find_matches, match_pattern
+from .rewrite import rewrite_graph, rewrite_graph_outputs
+from .visualize import graph_to_dot, to_dot
+from .canonicalize import (
+    canonicalize_graph,
+    canonicalize_graph_outputs,
+    graph_cache_key,
+)
 
 __all__ = [
     "GraphOp",
@@ -34,4 +42,14 @@ __all__ = [
     "topological_order",
     "compute_use_counts",
     "compute_users",
+    "GraphPattern",
+    "match_pattern",
+    "find_matches",
+    "rewrite_graph",
+    "rewrite_graph_outputs",
+    "to_dot",
+    "graph_to_dot",
+    "canonicalize_graph",
+    "canonicalize_graph_outputs",
+    "graph_cache_key",
 ]
