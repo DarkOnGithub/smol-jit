@@ -43,7 +43,10 @@ It must not contain:
 - `TensorNode`, `GraphOp`, `RangeKernel`, or `ScheduledKernelIR` objects;
 - reshape, permute, concat, gather, or other tensor-level operations;
 - fusion/materialization logic;
-- physical memory addresses or allocations;
+- physical memory addresses or allocations. The implemented common
+  lifetime/arena-offset planner and executable handoff are described in
+  `docs/memory-planning-plan.md` and `docs/execution-plan.md`; neither is part
+  of this IR;
 - C syntax, Triton syntax, or backend objects;
 - register allocation, machine instructions, tensor cores, or autotuning.
 
@@ -957,8 +960,10 @@ tail masks.
 ### Stage 6: Global compilation handoff
 
 Linearize every scheduled kernel independently while preserving global kernel
-indices, symbolic buffer IDs, and dependency order. Define the future backend
-contract as accepting a validated `LinearKernelIR` plus target options.
+indices, symbolic buffer IDs, and dependency order. The implemented generic
+backend contract accepts a validated `LinearKernelIR` plus target options;
+physical placement remains in `MemoryPlan` and execution preparation, outside
+this IR. See `docs/memory-planning-plan.md` and `docs/execution-plan.md`.
 
 Compilation selects the policy from the backend without making common modules
 import backend packages:

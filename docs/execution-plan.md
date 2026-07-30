@@ -2,13 +2,21 @@
 
 ## Status and decision
 
+The common immutable execution IR, plan builder, compile coordination, `Backend`
+contract, prepared runtime, explicit copies/synchronization, and executable
+lifecycle are implemented and fake-backed/tested. `LinearKernelIR` is the
+per-kernel prerequisite for compilation. The repository has no concrete C or
+Triton compiler/code generator yet; concrete backends remain later adapters to
+this implemented generic contract, so this document does not claim that a real
+C path works.
+
 The global compile-time schedule already provides the execution-item equivalent
 needed here. Do not add a duplicate `ScheduleItem`: `Schedule`,
 `RangeKernel`, and `SymbolicBuffer` remain the global schedule records, while
 `ScheduledKernelIR` and `LinearKernelIR` describe one kernel before backend
 compilation.
 
-The next layer is a small, ordered runtime plan:
+The implemented layer is a small, ordered runtime plan:
 
 ```text
 TensorNode graph
@@ -334,10 +342,10 @@ linear = tuple(linearize(item) for item in scheduled)
 compiled = compile_kernels(linear, backend, max_workers=max_workers)
 ```
 
-The C path is implemented first and uses `CSchedulePolicy` with scalar loops;
-the later Triton path uses `TritonSchedulePolicy` and the same plan records.
-`linearize` and `LinearKernelIR` are prerequisites described by the earlier
-linear-IR plan and are not implemented by this execution-plan change.
+`compile_schedule` uses the common scheduling and linearization seams and the
+backend's generic `compile` contract. The repository currently has no concrete C
+or Triton compiler/code generator: `LinearKernelIR` is the prerequisite, while
+those concrete backends remain later adapters using the same plan records.
 `compile_kernels` is the implementation-ready compilation seam after
 per-kernel `LinearKernelIR` creation. Kernels are dependency-independent, so
 it preserves kernel-index tuple order regardless of completion order. It
@@ -347,9 +355,8 @@ input returns `()` without creating a pool. On a parallel-safe backend,
 `min(len(kernels), max(1, os.cpu_count() or 1))`; an explicit positive value
 uses the smaller of that value and `len(kernels)`, while positive `1` is
 serial. On a non-thread-safe backend, `None` or any valid `max_workers` value
-executes serially. The initial C external-compiler path declares parallel
-compilation safe; Triton remains serial until its implementation is proven
-safe.
+executes serially. Parallel compilation is available only to a backend that
+declares it safe; a concrete C or Triton compiler is not present yet.
 
 Compilation worker parallelism is only a host-side build concern; it does not
 create execution devices or streams. Every resulting `Executable` still owns
@@ -691,26 +698,20 @@ Exit evidence: logical buffer IDs resolve as
 exact call; owned requested outputs are exposed; the one-device path contains
 no fabricated copies or barriers.
 
-### Stage 3: C compile and prepared executable
+### Stage 3: Compile coordination and prepared executable
 
-Connect the C scheduling/linearization/compiler path, extend the existing
-`src/backends/backend.py` `Backend` ABC with scheduling/compile/parallel-safe/
-clear behavior, and call `compile_kernels` after `LinearKernelIR` creation.
-The C external compiler is the initial backend allowed to compile in parallel;
-the backend returns callable/library resources and `compile_kernels` wraps them
-with coordinator-owned tuple-index manifests. On indexed failure, cancel,
-reconcile, and clear every returned resource exactly once before raising the
-lowest observed indexed error with its original cause. Allocate the single
-arena once in `prepare`, create safe offset views, validate backend launch state
-and one-device agreement, bind constants once, transfer compiled resource
-ownership, run ordered calls, and implement
-fail-fast `clear` lifecycle.
+Use the implemented `Backend` ABC contract for scheduling, resource-only
+compilation, parallel-safety, validation, and clearing; call `compile_kernels`
+after `LinearKernelIR` creation. Fake backends exercise coordinator-owned
+tuple-index manifests and indexed failure cleanup. Allocate the single arena
+once in `prepare`, create safe offset views, validate backend launch state and
+one-device agreement, bind constants once, transfer compiled resource
+ownership, run ordered calls, and implement fail-fast `clear` lifecycle.
 
-Exit evidence: a one-device schedule creates `LinearKernelIR` values and compiles
-to order-preserving bundles with coordinator-owned tuple-index program IDs,
-including parallel C compilation; preparation validates and owns their fixed
-backend launch state; it makes one arena allocation and one constant binding per
-constant, creates
+Exit evidence: fake-backed tests cover order-preserving bundles with
+coordinator-owned tuple-index program IDs, including supported parallel
+compilation; preparation validates and owns their fixed backend launch state;
+it makes one arena allocation and one constant binding per constant, creates
 safe views for every owned offset placement, runs repeatedly with different
 runtime input bindings without new allocations or constant rebinding, returns
 requested output handles in order, and frees the arena and every owned
@@ -729,23 +730,21 @@ builder continues to emit only calls.
 Exit evidence: explicitly declared input/constant/arena-to-arena copies occur
 at the declared positions, invalid destinations and ranges fail before
 execution, and fieldless synchronization tests show no unnecessary barrier in
-the ordinary C path.
+the ordinary kernel-call path.
 
-### Stage 5: Triton handoff
+### Stage 5: Concrete backend adapters (later)
 
-Feed the later Triton compiler's program manifests and opaque resources into
-the same `ExecutionPlan` and `Executable` contracts. Its resource owns the
-kernel handle, grid, block, meta, and options; compilation and preparation
-validate them, while `ExecutionRuntime.launch` receives only that resource and
-physical arguments. Do not change `BufferRef`, add Triton syntax to the plan,
-or add a launch record.
+Later concrete C or Triton adapters may feed program manifests and opaque
+resources into the same `ExecutionPlan` and `Executable` contracts. Their
+resources own backend launch state; compilation and preparation validate it,
+while `ExecutionRuntime.launch` receives only that resource and physical
+arguments. Do not change `BufferRef`, add target syntax to the plan, or add a
+launch record. No such compiler or code generator is present in this repository.
 
-Exit evidence: a valid serial Triton-oriented compilation for the selected
-device produces deterministic calls while keeping its validated launch state in
-the opaque
-resource, resolves the same memory placements, and passes ordered execution
-tests without importing torch unless a separate established project dependency
-requires it.
+Exit evidence for a future adapter: a valid compilation for the selected device
+would produce deterministic calls while keeping launch state in its opaque
+resource and resolving the same memory placements; the generic contract is
+already covered by fake-backed tests.
 
 ## Required tests
 
@@ -767,7 +766,7 @@ requires it.
 - `compile_kernels` requires a `tuple[LinearKernelIR, ...]`, validates
   `max_workers`, preserves kernel-index order under parallel completion, uses
   parallel workers only for an explicitly thread-safe backend, and remains
-  serial for Triton;
+  serial for a backend that does not advertise thread safety;
 - indexed first-failure compilation cleanup cancels pending work, reconciles
   running work, clears every returned resource exactly once, and raises the
   lowest observed kernel-index failure with its original cause;
@@ -791,9 +790,9 @@ requires it.
 - exact output handle order and fail-fast invalid input/launch/copy/synchronize
   behavior;
 - preparation rollback, idempotent `clear()`, and no use after clear;
-- C scalar compilation and execution-plan integration;
-- later Triton manifest/resource launch integration without plan-schema changes;
-- no torch import or undeclared runtime dependency in the C path.
+- fake-backed compilation coordination and prepared execution integration;
+- later concrete C/Triton manifest/resource adapters without plan-schema changes;
+- no torch import or undeclared runtime dependency in the generic execution layer.
 
 ## Explicit omissions
 
@@ -836,6 +835,6 @@ The completion criterion is:
 > indexed failure cleanup releases every returned resource exactly once and
 > raises the lowest observed kernel-index failure with its original cause.
 
-This criterion covers the C path first and preserves the same one-device
-contract for a later Triton path. It does not require a dependency scheduler,
-implicit copies, or a richer execution-result model.
+This criterion covers the implemented generic contract; concrete C/Triton
+compiler adapters remain later work. It does not require a dependency
+scheduler, implicit copies, or a richer execution-result model.

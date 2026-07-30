@@ -2,8 +2,11 @@
 
 ## Status and decision
 
-The validated `Schedule` already contains the complete logical information
-needed for a first lifetime and placement pass:
+The common planner, immutable records, validation, deterministic rendering, and
+public exports are implemented. Executable preparation also implements the
+one-device arena allocation/view handoff, including safe zero-size handling.
+The validated `Schedule` contains the complete logical information used by the
+planner:
 
 ```text
 validated topologically ordered Schedule

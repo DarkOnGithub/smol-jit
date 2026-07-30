@@ -57,7 +57,10 @@ It must not decide:
 
 - fusion or materialization boundaries;
 - cross-kernel dependencies;
-- physical allocation and buffer reuse;
+- physical allocation and buffer reuse. The common one-device lifetime and
+  arena-offset planner is implemented separately; see
+  `docs/memory-planning-plan.md` and its executable handoff in
+  `docs/execution-plan.md`;
 - concrete C or Triton syntax;
 - register allocation or instruction selection;
 - autotuning, tensor cores, or shared-memory algorithms.
@@ -427,8 +430,10 @@ Add a helper that resolves each `RangeKernel`'s aligned input/output
 `SymbolicBuffer` IDs and schedules every kernel independently while retaining
 global dependency order.
 
-Do not add memory planning, rendering, compilation, or runtime execution in
-this stage.
+Do not add physical memory planning to this IR, or thread `MemoryPlan` through
+it. The common planner and executable handoff are documented in
+`docs/memory-planning-plan.md` and `docs/execution-plan.md`; rendering,
+compilation, and runtime execution remain separate concerns.
 
 ### Stage 6: Backend-owned policies
 
@@ -469,7 +474,9 @@ Do not port from old-v2:
 - contraction recognition;
 - tiling, reorder, unroll, and upcast transform frameworks;
 - SymPy conversion layers;
-- physical memory records;
+- physical memory records; those belong to the implemented common planner in
+  `docs/memory-planning-plan.md`, with execution handoff in
+  `docs/execution-plan.md`;
 - separate validation and text packages;
 - backend-specific launch records.
 
