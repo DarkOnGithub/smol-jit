@@ -70,8 +70,24 @@ ends at `canonicalize_graph_outputs()`.
 The new public scheduling seam should be:
 
 ```python
-schedule = create_schedule(canonicalize_graph_outputs(outputs))
+schedule = create_schedule(outputs)
 ```
+
+`create_schedule` owns canonicalization so callers cannot accidentally schedule
+independently canonicalized outputs. It orchestrates the complete graph-to-
+schedule path while keeping each internal pass independently testable:
+
+```text
+canonicalize all outputs together
+  -> rangeify and choose materialization boundaries
+  -> lower fused regions to RangeKernel
+  -> build symbolic buffers and kernel dependencies
+  -> topologically order kernels
+  -> validate and return Schedule
+```
+
+Lifetime analysis and physical allocation reuse remain later memory-planning
+passes. Code generation is also downstream from `create_schedule`.
 
 Relevant existing components to reuse:
 
@@ -89,17 +105,67 @@ fanout and multi-output fusion opportunities.
 
 ```text
 src/schedule/
-  __init__.py       # stable create_schedule entry point
-  expr.py           # small immutable range/scalar expression DAG
-  ir.py             # Range, Store, RangeKernel, Schedule, boundary records
-  indexing.py       # broadcasting and per-op coordinate transforms
-  rangeify.py       # backward demand analysis and materialization fixpoint
-  lower.py          # demand-driven TensorNode -> RangeKernel lowering
-  validate.py       # structural and semantic IR invariants
+  __init__.py          # exports the stable create_schedule entry point
+  scheduler.py         # orchestrates canonicalization through final Schedule
+  ir.py                # shared Schedule, Buffer, dependency, boundary records
+  memory.py            # future lifetime and physical allocation planning
+
+  fusion/
+    __init__.py
+    ir.py              # Expr, Range, Load, Reduce, Store, RangeKernel
+                       # plus local RangeKernel validation
+    indexing.py        # broadcast/view/concat/gather coordinate transforms
+    rangeify.py        # range demands and materialization fixpoint
+    lower.py           # fused TensorNode regions -> RangeKernel
 ```
 
 Keep these modules small. Do not introduce separate candidate, selection,
-fusion-plan, kernel-plan, and range-program representations.
+fusion-plan, kernel-plan, and range-program representations. Local expression
+and kernel invariants belong in `fusion/ir.py`; schedule dependency validation
+belongs in `schedule/ir.py`. Dedicated validation modules should only be
+extracted if these checks later become substantial.
+
+Follow-on per-kernel lowering uses `schedule/kernel/scheduled.py` and
+`schedule/kernel/linear.py`. Target-aware axis policies may live under
+`backends/c/schedule.py` and `backends/triton/schedule.py`; common scheduling
+modules must not import those backend packages.
+
+## Position of the range IR
+
+The range IR is a small backend-independent **kernel IR**. It is not the current
+semantic graph and it is not a final linear/code-generation IR.
+
+```text
+TensorNode semantic graph
+  -> fusion/rangeification
+  -> RangeKernel IR
+  -> global Schedule containing RangeKernels, buffers, and dependencies
+  -> ScheduledKernelIR for per-kernel iteration order and bindings
+  -> LinearKernelIR
+  -> backend-specific program IR/code
+```
+
+The direction of consumption is therefore:
+
+- the semantic `TensorNode` graph is consumed to produce range IR;
+- the global `Schedule` contains and orders range kernels rather than replacing
+  them;
+- memory planning consumes schedule buffers and dependencies;
+- a kernel scheduler consumes each `RangeKernel` and chooses iteration order
+  and target-aware serial/program/lane bindings;
+- a linearizer consumes each `ScheduledKernelIR` and emits a closed, ordered
+  instruction stream;
+- backend lowering consumes linear IR and emits executable programs.
+
+Range IR intentionally preserves structured loops, reductions, predicated
+loads, and stores. Linear IR may later turn that structure into ordered control
+flow and backend operations. Keeping this boundary prevents fusion from being
+tied to any particular CPU/GPU execution model.
+
+Detailed follow-on plans:
+
+- `docs/scheduled-kernel-ir-plan.md`
+- `docs/linear-kernel-ir-plan.md`
 
 ## Core data model
 
@@ -211,6 +277,7 @@ class RangeKernel:
 class Schedule:
     kernels: tuple[RangeKernel, ...]
     dependencies: tuple[tuple[int, ...], ...]
+    buffers: tuple[SymbolicBuffer, ...]
     boundaries: tuple[Materialization, ...]
 ```
 
@@ -222,8 +289,9 @@ allocated output.
 
 ### 1. Canonicalize all outputs together
 
-Call `canonicalize_graph_outputs(outputs)`, then construct one dependency-before-
-user topological order and one user map across every output.
+Inside `create_schedule`, call `canonicalize_graph_outputs(outputs)`, then
+construct one dependency-before-user topological order and one user map across
+every output.
 
 ### 2. Seed materialization
 
@@ -444,10 +512,10 @@ materialize additional nodes, but disabling them must not change semantics.
 
 ## Implementation stages
 
-### Stage 1: IR and validator
+### Stage 1: IR and local validation
 
-Implement expression/range/kernel records, hash-consing, structural validation,
-and deterministic text rendering.
+Implement expression/range/kernel records, hash-consing, local validation in the
+IR modules, and deterministic text rendering.
 
 Validator invariants:
 
