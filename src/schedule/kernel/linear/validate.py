@@ -1,0 +1,471 @@
+"""Structural and semantic validation for the closed Linear Kernel IR."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, fields
+from enum import Enum
+from math import isfinite, isnan
+from typing import Any, NoReturn, cast
+
+import numpy as np
+
+from .schema import (
+    ALU_RULES,
+    OP_ATTRS,
+    ALUAttrs,
+    ALUOp,
+    ArgReduceAxisAttrs,
+    ArgReduceInitAttrs,
+    BoundsPolicy,
+    BroadcastAttrs,
+    CastAttrs,
+    CompareAttrs,
+    CompareOp,
+    ConstAttrs,
+    FloatingPointPolicy,
+    IntegerOverflowPolicy,
+    IotaAttrs,
+    LinearInstr,
+    LinearKernelIR,
+    LinearOp,
+    LoadAttrs,
+    LoopBeginAttrs,
+    NoAttrs,
+    ProgramIdAttrs,
+    ReduceAxisAttrs,
+    ReduceInitAttrs,
+    ReduceOp,
+    Result,
+    StoreAttrs,
+    TieBreak,
+    ValueType,
+    _int,
+    _shape,
+)
+
+
+@dataclass(slots=True)
+class _ReduceAccumulatorState:
+    value_type: ValueType
+    axes: tuple[int, ...]
+    init_position: int
+    opened_axes: set[int]
+    finalized: bool = False
+    updated: bool = False
+
+
+@dataclass(slots=True)
+class _ArgReduceAccumulatorState:
+    value_type: ValueType
+    index_type: ValueType
+    axes: tuple[int, ...]
+    init_position: int
+    opened_axes: set[int]
+    finalized: bool = False
+    updated: bool = False
+
+
+_AccumulatorState = _ReduceAccumulatorState | _ArgReduceAccumulatorState
+
+
+def _kind(dtype: np.dtype) -> str:
+    return {"b": "boolean", "i": "integer", "u": "integer", "f": "floating"}.get(dtype.kind, "other")
+
+
+def _literal_ok(value: object, dtype: np.dtype, *, exact: bool = False) -> bool:
+    if type(value) not in {bool, int, float}:
+        return False
+    kind = _kind(dtype)
+    if kind == "boolean":
+        return type(value) is bool
+    if kind == "integer":
+        if type(value) is float:
+            number = cast(float, value)
+            if not isfinite(number) or not number.is_integer():
+                return False
+            value = int(number)
+        if type(value) is not int:
+            return False
+        info = np.iinfo(dtype)
+        return info.min <= value <= info.max
+    if kind == "floating":
+        if type(value) not in {int, float}:
+            return False
+        try:
+            converted = np.asarray(value, dtype=dtype)[()].item()
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if isinstance(value, float) and isnan(value):
+            return isinstance(converted, float) and np.isnan(converted)
+        if exact and converted != value:
+            return False
+        literal = cast(int | float, value)
+        return not (
+            isinstance(converted, float)
+            and not isfinite(converted)
+            and isfinite(literal)
+        )
+    return False
+
+
+def _fail(message: str) -> NoReturn:
+    raise ValueError(message)
+
+
+def _check_closed_value(value: object, name: str) -> None:
+    """Reject mappings, source objects, and non-schema values in attrs."""
+    if isinstance(value, dict):
+        _fail(f"{name} must not be a dictionary")
+    if isinstance(value, ValueType):
+        _validate_value_type(value, name)
+        return
+    if isinstance(value, (np.dtype, Enum)) or value is None:
+        return
+    if type(value) in {bool, int, float, str}:
+        return
+    if isinstance(value, tuple):
+        for index, item in enumerate(value):
+            _check_closed_value(item, f"{name}[{index}]")
+        return
+    _fail(f"{name} contains a non-primitive or preceding-stage object")
+
+
+def _operand(values: dict[int, tuple[ValueType, int]], value_id: int, name: str) -> ValueType:
+    if value_id not in values:
+        _fail(f"{name} operand %{value_id} is undefined or out of lexical scope")
+    return values[value_id][0]
+
+
+def _validate_value_type(value_type: ValueType, name: str) -> None:
+    if type(value_type) is not ValueType or not isinstance(value_type.dtype, np.dtype):
+        _fail(f"{name} must be a ValueType")
+    if value_type.dtype.kind not in {"b", "i", "u", "f"}:
+        _fail(f"{name} dtype must be numeric")
+    if type(value_type.shape) is not tuple or any(type(dim) is not int or dim <= 0 for dim in value_type.shape):
+        _fail(f"{name} shape must contain positive integer dimensions")
+
+
+def _require_result(instr: LinearInstr) -> Result:
+    if instr.result is None:
+        _fail(f"{instr.op.name} must have an SSA result")
+    return instr.result
+
+
+def _require_no_result(instr: LinearInstr) -> None:
+    if instr.result is not None:
+        _fail(f"{instr.op.name} must not have an SSA result")
+
+
+def validate_linear_kernel(kernel: LinearKernelIR) -> None:
+    """Validate the closed schema, lexical SSA, and operation semantics."""
+    if not isinstance(kernel, LinearKernelIR):
+        raise TypeError("linear kernel must be a LinearKernelIR")
+    for name, ids in (("input", kernel.input_buffer_ids), ("output", kernel.output_buffer_ids)):
+        if not isinstance(ids, tuple) or any(type(item) is not int or item < 0 for item in ids):
+            raise TypeError(f"{name} buffer IDs must be non-negative integers")
+        if len(set(ids)) != len(ids):
+            _fail(f"duplicate {name} buffer ID")
+    _int(kernel.program_rank, "program_rank", non_negative=True)
+    if not isinstance(kernel.instructions, tuple) or any(not isinstance(item, LinearInstr) for item in kernel.instructions):
+        raise TypeError("instructions must contain LinearInstr records")
+    if type(kernel.semantics.integer_overflow) is not IntegerOverflowPolicy:
+        _fail("unrecognized integer overflow policy")
+    if type(kernel.semantics.floating_point) is not FloatingPointPolicy:
+        _fail("unrecognized floating point policy")
+    if set(ALU_RULES) != set(ALUOp):
+        _fail("ALU semantic rule table is incomplete")
+
+    instruction_ids: set[int] = set()
+    result_ids: set[int] = set()
+    values: dict[int, tuple[ValueType, int]] = {}
+    constants: dict[int, object] = {}
+    open_loops: list[tuple[int, int, int]] = []  # axis, induction value, scope depth
+    all_loop_positions: dict[int, list[int]] = {}
+    accumulators: dict[int, _AccumulatorState] = {}
+
+    # A pre-scan allows reduction attrs to name loops which occur later.
+    for position, instr in enumerate(kernel.instructions):
+        if isinstance(instr, LinearInstr) and instr.op is LinearOp.LOOP_BEGIN and isinstance(instr.attrs, LoopBeginAttrs):
+            all_loop_positions.setdefault(instr.attrs.axis_id, []).append(position)
+
+    for position, instr in enumerate(kernel.instructions):
+        if type(instr.id) is not int or instr.id < 0:
+            raise TypeError(f"instruction {position} ID must be non-negative integer")
+        if instr.id in instruction_ids:
+            _fail(f"duplicate instruction ID {instr.id}")
+        instruction_ids.add(instr.id)
+        expected_attrs = OP_ATTRS[instr.op]
+        if type(instr.attrs) is not expected_attrs:
+            _fail(f"instruction {instr.id} has wrong closed attrs type")
+        for field in fields(cast(Any, instr.attrs)):
+            _check_closed_value(getattr(instr.attrs, field.name), f"instruction {instr.id}.{field.name}")
+        if any(type(item) is not int or item < 0 for item in instr.operands):
+            raise TypeError(f"instruction {instr.id} operands must be non-negative ValueIds")
+        if instr.op not in {LinearOp.REDUCE_INIT, LinearOp.REDUCE_UPDATE, LinearOp.REDUCE_FINAL, LinearOp.ARG_REDUCE_INIT, LinearOp.ARG_REDUCE_UPDATE, LinearOp.ARG_REDUCE_FINAL} and instr.accumulator is not None:
+            _fail(f"instruction {instr.id} has an invalid accumulator field")
+        if instr.op in {LinearOp.REDUCE_INIT, LinearOp.ARG_REDUCE_INIT}:
+            if type(instr.accumulator) is not int or instr.accumulator < 0:
+                _fail("reduction INIT must create a non-negative accumulator")
+            if instr.accumulator in accumulators:
+                _fail(f"duplicate accumulator creation {instr.accumulator}")
+        elif instr.op in {LinearOp.REDUCE_UPDATE, LinearOp.REDUCE_FINAL, LinearOp.ARG_REDUCE_UPDATE, LinearOp.ARG_REDUCE_FINAL}:
+            if type(instr.accumulator) is not int or instr.accumulator < 0:
+                _fail("reduction lifecycle instruction must reference an accumulator")
+
+        # Operands are checked before operation-specific rules.
+        operand_types = [_operand(values, value_id, f"instruction {instr.id}") for value_id in instr.operands]
+        result = instr.result
+        if result is not None:
+            if type(result) is not Result or type(result.id) is not int or result.id < 0:
+                _fail(f"instruction {instr.id} has an invalid result")
+            if result.id in result_ids:
+                _fail(f"duplicate SSA result ID %{result.id}")
+            _validate_value_type(result.type, f"SSA result %{result.id}")
+        depth = len(open_loops)
+
+        if instr.op is LinearOp.LOOP_BEGIN:
+            attrs = instr.attrs
+            assert isinstance(attrs, LoopBeginAttrs)
+            for field_name in ("axis_id", "start", "stop", "step"):
+                _int(getattr(attrs, field_name), f"LOOP_BEGIN {field_name}")
+            if attrs.axis_id < 0:
+                _fail("LOOP_BEGIN axis_id must be non-negative")
+            if attrs.step == 0:
+                _fail("LOOP_BEGIN step must be nonzero")
+            if instr.operands:
+                _fail("LOOP_BEGIN has no operands")
+            loop_result = _require_result(instr)
+            result_type = loop_result.type
+            if result_type.shape or _kind(result_type.dtype) != "integer":
+                _fail("LOOP_BEGIN induction result must be a scalar integer")
+            if any(axis == attrs.axis_id for axis, _, _ in open_loops):
+                _fail("LOOP_BEGIN axis_id must be unique among open loops")
+            result_ids.add(loop_result.id)
+            values[loop_result.id] = (result_type, depth + 1)
+            open_loops.append((attrs.axis_id, loop_result.id, depth + 1))
+            for state in accumulators.values():
+                if not state.finalized and position > state.init_position and attrs.axis_id in state.axes:
+                    state.opened_axes.add(attrs.axis_id)
+            continue
+
+        if instr.op is LinearOp.LOOP_END:
+            _require_no_result(instr)
+            if len(instr.operands) != 1:
+                _fail("LOOP_END consumes one induction operand")
+            if not open_loops or instr.operands[0] != open_loops[-1][1]:
+                _fail("LOOP_END must close the most recent matching loop")
+            # The induction value is specifically a final use.
+            open_loops.pop()
+            scope = depth
+            for value_id, (_, value_depth) in tuple(values.items()):
+                if value_depth >= scope:
+                    values.pop(value_id)
+                    constants.pop(value_id, None)
+            continue
+
+        if instr.op is LinearOp.PROGRAM_ID:
+            attrs = instr.attrs
+            assert isinstance(attrs, ProgramIdAttrs)
+            _int(attrs.dimension, "PROGRAM_ID dimension", non_negative=True)
+            if attrs.dimension >= kernel.program_rank or instr.operands:
+                _fail("PROGRAM_ID dimension is outside program_rank or has operands")
+            result_type = _require_result(instr).type
+            if result_type.shape or _kind(result_type.dtype) != "integer":
+                _fail("PROGRAM_ID result must be a scalar integer")
+        elif instr.op is LinearOp.IOTA:
+            attrs = instr.attrs
+            assert isinstance(attrs, IotaAttrs)
+            for name in ("start", "stop", "step"):
+                _int(getattr(attrs, name), f"IOTA {name}")
+            if attrs.step <= 0 or attrs.stop <= attrs.start:
+                _fail("IOTA requires positive step and stop > start")
+            result_type = _require_result(instr).type
+            if _kind(result_type.dtype) != "integer" or result_type.shape != (len(range(attrs.start, attrs.stop, attrs.step)),):
+                _fail("IOTA result must have its exact one-dimensional lane shape")
+            if instr.operands:
+                _fail("IOTA has no operands")
+        elif instr.op is LinearOp.CONST:
+            attrs = instr.attrs
+            assert isinstance(attrs, ConstAttrs)
+            const_result = _require_result(instr)
+            result_type = const_result.type
+            if instr.operands or result_type.shape or not _literal_ok(attrs.value, result_type.dtype):
+                _fail("CONST must be a representable scalar literal with no operands")
+            constants[const_result.id] = attrs.value
+        elif instr.op is LinearOp.BROADCAST:
+            attrs = instr.attrs
+            assert isinstance(attrs, BroadcastAttrs)
+            result_type = _require_result(instr).type
+            target = _shape(attrs.shape, "BROADCAST shape", nonempty=True)
+            if len(instr.operands) != 1 or operand_types[0].shape or result_type.shape != target or result_type.dtype != operand_types[0].dtype:
+                _fail("BROADCAST requires one scalar and an exact same-dtype lane result")
+        elif instr.op is LinearOp.ALU:
+            attrs = instr.attrs
+            assert isinstance(attrs, ALUAttrs)
+            if type(attrs.op) is not ALUOp or attrs.op not in ALU_RULES:
+                _fail("ALU has no declared semantic rule")
+            rule = ALU_RULES[attrs.op]
+            result_type = _require_result(instr).type
+            if len(operand_types) != rule.arity or not operand_types:
+                _fail(f"ALU.{attrs.op.name} has arity {rule.arity}")
+            if any(item != operand_types[0] for item in operand_types) or result_type != operand_types[0]:
+                _fail("ALU operands and result must have identical dtype and shape")
+            if _kind(result_type.dtype) not in rule.accepted_kinds:
+                _fail(f"ALU.{attrs.op.name} does not accept dtype {result_type.dtype.name}")
+            if attrs.op in {ALUOp.DIV, ALUOp.MOD} and _kind(result_type.dtype) == "integer" and len(instr.operands) == 2:
+                known = constants.get(instr.operands[1])
+                if known is not None and known == 0:
+                    _fail(f"integer ALU.{attrs.op.name} divisor is provably zero")
+        elif instr.op is LinearOp.CAST:
+            attrs = instr.attrs
+            assert isinstance(attrs, CastAttrs)
+            result_type = _require_result(instr).type
+            if len(operand_types) != 1 or result_type.shape != operand_types[0].shape or result_type.dtype != attrs.dtype:
+                _fail("CAST preserves shape and returns its declared dtype")
+        elif instr.op is LinearOp.COMPARE:
+            attrs = instr.attrs
+            assert isinstance(attrs, CompareAttrs)
+            result_type = _require_result(instr).type
+            if type(attrs.op) is not CompareOp or len(operand_types) != 2 or operand_types[0] != operand_types[1] or result_type.shape != operand_types[0].shape or _kind(result_type.dtype) != "boolean":
+                _fail("COMPARE requires two same-typed, same-shaped values and boolean result")
+        elif instr.op is LinearOp.SELECT:
+            no_attrs = instr.attrs
+            assert isinstance(no_attrs, NoAttrs)
+            result_type = _require_result(instr).type
+            if len(operand_types) != 3 or operand_types[1] != operand_types[2] or result_type != operand_types[1] or _kind(operand_types[0].dtype) != "boolean" or (operand_types[0].shape not in {(), result_type.shape}):
+                _fail("SELECT requires condition, same-typed branches, and scalar/exact-shape boolean condition")
+        elif instr.op is LinearOp.LOAD:
+            attrs = instr.attrs
+            assert isinstance(attrs, LoadAttrs)
+            result_type = _require_result(instr).type
+            expected = 1 + (1 if attrs.has_mask else 0) + (1 if attrs.has_other else 0)
+            if attrs.buffer_id not in kernel.input_buffer_ids:
+                _fail("LOAD buffer_id is not a declared input buffer")
+            if type(attrs.bounds) is not BoundsPolicy or type(attrs.has_mask) is not bool or type(attrs.has_other) is not bool:
+                _fail("LOAD has invalid bounds or mask attributes")
+            if attrs.has_mask != attrs.has_other or len(instr.operands) != expected or not operand_types or _kind(operand_types[0].dtype) != "integer" or operand_types[0].shape != result_type.shape:
+                _fail("LOAD operand order, offset type, or mask/other flags are invalid")
+            if attrs.has_mask:
+                mask_index = 1
+                if _kind(operand_types[mask_index].dtype) != "boolean" or operand_types[mask_index].shape not in {(), result_type.shape}:
+                    _fail("LOAD mask must be scalar or exactly the loaded value shape")
+                if operand_types[2] != result_type:
+                    _fail("masked LOAD other must exactly match the result type")
+        elif instr.op is LinearOp.STORE:
+            attrs = instr.attrs
+            assert isinstance(attrs, StoreAttrs)
+            _require_no_result(instr)
+            if attrs.buffer_id not in kernel.output_buffer_ids:
+                _fail("STORE buffer_id is not a declared output buffer")
+            expected = 2 + (1 if attrs.has_mask else 0)
+            if type(attrs.bounds) is not BoundsPolicy or type(attrs.has_mask) is not bool or len(instr.operands) != expected:
+                _fail("STORE operand order or attributes are invalid")
+            if len(operand_types) >= 2 and (_kind(operand_types[0].dtype) != "integer" or operand_types[0].shape != operand_types[1].shape):
+                _fail("STORE offset must be integer and match value shape")
+            if attrs.has_mask and (_kind(operand_types[2].dtype) != "boolean" or operand_types[2].shape not in {(), operand_types[1].shape}):
+                _fail("STORE mask must be scalar or exactly the stored value shape")
+        elif instr.op is LinearOp.ASSERT:
+            _require_no_result(instr)
+            if len(operand_types) != 1 or _kind(operand_types[0].dtype) != "boolean":
+                _fail("ASSERT condition must be boolean")
+        elif instr.op in {LinearOp.REDUCE_INIT, LinearOp.ARG_REDUCE_INIT, LinearOp.REDUCE_UPDATE, LinearOp.ARG_REDUCE_UPDATE, LinearOp.REDUCE_FINAL, LinearOp.ARG_REDUCE_FINAL}:
+            _validate_lifecycle(instr, operand_types, result, open_loops, accumulators, all_loop_positions, position)
+        elif instr.op is LinearOp.REDUCE_AXIS:
+            attrs = instr.attrs
+            assert isinstance(attrs, ReduceAxisAttrs)
+            result_type = _require_result(instr).type
+            if len(operand_types) != 1 or not operand_types[0].shape or not (0 <= attrs.axis < len(operand_types[0].shape)) or result_type.shape != operand_types[0].shape[:attrs.axis] + operand_types[0].shape[attrs.axis + 1:] or result_type.dtype != operand_types[0].dtype or type(attrs.op) is not ReduceOp or not _literal_ok(attrs.identity, operand_types[0].dtype, exact=True):
+                _fail("REDUCE_AXIS has invalid axis, identity, or result type")
+        elif instr.op is LinearOp.ARG_REDUCE_AXIS:
+            attrs = instr.attrs
+            assert isinstance(attrs, ArgReduceAxisAttrs)
+            result_type = _require_result(instr).type
+            if len(operand_types) != 2 or not operand_types[0].shape or operand_types[0].shape != operand_types[1].shape or _kind(operand_types[1].dtype) != "integer" or not (0 <= attrs.axis < len(operand_types[0].shape)) or result_type.shape != operand_types[0].shape[:attrs.axis] + operand_types[0].shape[attrs.axis + 1:] or result_type.dtype != operand_types[1].dtype or type(attrs.tie_break) is not TieBreak or attrs.tie_break is not TieBreak.FIRST:
+                _fail("ARG_REDUCE_AXIS has invalid axis, index, or result type")
+        else:  # pragma: no cover - OP_ATTRS and enum are intentionally exhaustive.
+            _fail(f"unhandled LinearOp {instr.op!r}")
+
+        if result is not None:
+            result_ids.add(result.id)
+            values[result.id] = (result.type, depth)
+
+    if open_loops:
+        _fail("unbalanced loop begin/end instructions")
+    if any(not state.finalized for state in accumulators.values()):
+        _fail("reduction accumulator was not finalized")
+
+
+def _validate_lifecycle(
+    instr: LinearInstr,
+    operand_types: list[ValueType],
+    result: Result | None,
+    open_loops: list[tuple[int, int, int]],
+    accumulators: dict[int, _AccumulatorState],
+    loop_positions: dict[int, list[int]],
+    position: int,
+) -> None:
+    op = instr.op
+    acc = instr.accumulator
+    if op is LinearOp.REDUCE_INIT:
+        assert isinstance(instr.attrs, ReduceInitAttrs)
+        attrs = instr.attrs
+        if instr.operands or result is not None or not attrs.axis_ids or len(set(attrs.axis_ids)) != len(attrs.axis_ids):
+            _fail("REDUCE_INIT has invalid operands, result, or axis_ids")
+        if type(attrs.op) is not ReduceOp or type(attrs.value_type) is not ValueType or attrs.value_type.shape or not _literal_ok(attrs.identity, attrs.value_type.dtype, exact=True):
+            _fail("REDUCE_INIT has invalid state type or identity")
+        assert acc is not None
+        if any(axis not in loop_positions or not any(item > position for item in loop_positions[axis]) for axis in attrs.axis_ids):
+            _fail("REDUCE_INIT axis_ids must name later serial loops")
+        if any(open_axis in attrs.axis_ids for open_axis, _, _ in open_loops):
+            _fail("REDUCE_INIT must occur outside its reduction loops")
+        accumulators[acc] = _ReduceAccumulatorState(
+            attrs.value_type, attrs.axis_ids, position, set()
+        )
+        return
+    if op is LinearOp.ARG_REDUCE_INIT:
+        assert isinstance(instr.attrs, ArgReduceInitAttrs)
+        attrs = instr.attrs
+        if instr.operands or result is not None or not attrs.axis_ids or len(set(attrs.axis_ids)) != len(attrs.axis_ids):
+            _fail("ARG_REDUCE_INIT has invalid operands, result, or axis_ids")
+        if type(attrs.value_type) is not ValueType or type(attrs.index_type) is not ValueType or attrs.value_type.shape or attrs.index_type.shape or _kind(attrs.index_type.dtype) != "integer" or not _literal_ok(attrs.value_identity, attrs.value_type.dtype, exact=True) or not _literal_ok(attrs.index_identity, attrs.index_type.dtype, exact=True) or attrs.tie_break is not TieBreak.FIRST:
+            _fail("ARG_REDUCE_INIT has invalid state types, identities, or tie break")
+        assert acc is not None
+        if any(axis not in loop_positions or not any(item > position for item in loop_positions[axis]) for axis in attrs.axis_ids):
+            _fail("ARG_REDUCE_INIT axis_ids must name later serial loops")
+        if any(open_axis in attrs.axis_ids for open_axis, _, _ in open_loops):
+            _fail("ARG_REDUCE_INIT must occur outside its reduction loops")
+        accumulators[acc] = _ArgReduceAccumulatorState(
+            attrs.value_type, attrs.index_type, attrs.axis_ids, position, set()
+        )
+        return
+    if acc is None or acc not in accumulators:
+        _fail("reduction instruction references an unknown accumulator")
+    state = accumulators[acc]
+    if state.finalized:
+        _fail("reduction accumulator was already finalized")
+    axes = state.axes
+    open_axis_ids = tuple(item[0] for item in open_loops)
+    if op in {LinearOp.REDUCE_UPDATE, LinearOp.ARG_REDUCE_UPDATE}:
+        if not all(axis in open_axis_ids for axis in axes) or open_axis_ids[-len(axes):] != axes:
+            _fail("reduction UPDATE must be inside every declared axis loop")
+        if op is LinearOp.REDUCE_UPDATE:
+            if not isinstance(state, _ReduceAccumulatorState) or len(operand_types) != 1 or operand_types[0] != state.value_type or result is not None:
+                _fail("REDUCE_UPDATE state or operand type is invalid")
+        else:
+            if not isinstance(state, _ArgReduceAccumulatorState) or len(operand_types) != 2 or operand_types[0] != state.value_type or operand_types[1] != state.index_type or result is not None:
+                _fail("ARG_REDUCE_UPDATE state or operand types are invalid")
+        state.updated = True
+        return
+    if state.opened_axes != set(axes):
+        _fail("reduction FINAL occurs before every declared axis loop has run")
+    if open_axis_ids and any(axis in open_axis_ids for axis in axes):
+        _fail("reduction FINAL must occur after its axis loops close")
+    if op is LinearOp.REDUCE_FINAL:
+        if not isinstance(state, _ReduceAccumulatorState) or instr.operands or result is None or result.type != state.value_type:
+            _fail("REDUCE_FINAL state, operands, or result type is invalid")
+    elif op is LinearOp.ARG_REDUCE_FINAL:
+        if not isinstance(state, _ArgReduceAccumulatorState) or instr.operands or result is None or result.type != state.index_type:
+            _fail("ARG_REDUCE_FINAL state, operands, or result type is invalid")
+    else:  # pragma: no cover
+        _fail("invalid reduction lifecycle opcode")
+    state.finalized = True

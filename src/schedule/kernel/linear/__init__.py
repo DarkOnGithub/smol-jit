@@ -1,0 +1,57 @@
+"""Stable public facade for the closed Linear Kernel IR."""
+
+from .lowering import linearize
+from .render import render_linear_kernel
+from .schema import (
+    ALU_RULES,
+    ALU_SEMANTIC_RULES,
+    OP_ATTRS,
+    AccumulatorId,
+    ALUAttrs,
+    ALUOp,
+    ALURule,
+    ALUSemanticRule,
+    ArgReduceAxisAttrs,
+    ArgReduceInitAttrs,
+    BoundsPolicy,
+    BroadcastAttrs,
+    CastAttrs,
+    CompareAttrs,
+    CompareOp,
+    ConstAttrs,
+    FloatingPointPolicy,
+    IntegerOverflowPolicy,
+    IotaAttrs,
+    LinearAttrs,
+    LinearInstr,
+    LinearKernelIR,
+    LinearOp,
+    LinearSemantics,
+    LoadAttrs,
+    LoopBeginAttrs,
+    NoAttrs,
+    ProgramIdAttrs,
+    ReduceAxisAttrs,
+    ReduceInitAttrs,
+    ReduceOp,
+    Result,
+    ScalarLiteral,
+    StoreAttrs,
+    TieBreak,
+    ValueId,
+    ValueType,
+)
+from .validate import validate_linear_kernel
+
+__all__ = [
+    "ALU_RULES", "ALU_SEMANTIC_RULES", "OP_ATTRS", "ALUAttrs", "ALUOp",
+    "ALURule", "ALUSemanticRule", "AccumulatorId", "ArgReduceAxisAttrs",
+    "ArgReduceInitAttrs", "BoundsPolicy", "BroadcastAttrs", "CastAttrs",
+    "CompareAttrs", "CompareOp", "ConstAttrs", "FloatingPointPolicy",
+    "IntegerOverflowPolicy", "IotaAttrs", "LinearAttrs", "LinearInstr",
+    "LinearKernelIR", "LinearOp", "LinearSemantics", "LoadAttrs",
+    "LoopBeginAttrs", "NoAttrs", "ProgramIdAttrs", "ReduceAxisAttrs",
+    "ReduceInitAttrs", "ReduceOp", "Result", "ScalarLiteral", "StoreAttrs",
+    "TieBreak", "ValueId", "ValueType", "linearize", "render_linear_kernel",
+    "validate_linear_kernel",
+]

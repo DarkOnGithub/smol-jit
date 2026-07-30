@@ -7,11 +7,13 @@ local checks which make hand-built kernels useful in tests and diagnostics.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Any, Iterable, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
+
 from core.tensor.dtypes import normalize_dtype
 
 if TYPE_CHECKING:
@@ -55,6 +57,7 @@ class RangeKind(Enum):
 
 class BoundsPolicy(Enum):
     ERROR = auto()
+    CLAMP = auto()
 
 
 class ReduceOp(Enum):
@@ -82,11 +85,11 @@ class Range:
                 f"range id must be a non-negative integer, got {self.id!r}"
             )
         if not isinstance(self.extent, int) or isinstance(self.extent, bool):
-            raise ValueError(f"range {self.id} extent must be an integer")
+            raise TypeError(f"range {self.id} extent must be an integer")
         if self.extent < 0:
             raise ValueError(f"range {self.id} extent must be non-negative")
         if not isinstance(self.kind, RangeKind):
-            raise ValueError(f"range {self.id} has invalid kind {self.kind!r}")
+            raise TypeError(f"range {self.id} has invalid kind {self.kind!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,14 +101,16 @@ class BoundsCheck:
     def __post_init__(self) -> None:
         if not _is_expr(self.index):
             raise TypeError("bounds check index must be an Expr")
+        if not isinstance(self.policy, BoundsPolicy):
+            raise TypeError(f"invalid bounds-check policy: {self.policy!r}")
         if (
             not isinstance(self.extent, int)
             or isinstance(self.extent, bool)
             or self.extent < 0
         ):
             raise ValueError("bounds check extent must be a non-negative integer")
-        if not isinstance(self.policy, BoundsPolicy):
-            raise ValueError(f"invalid bounds-check policy: {self.policy!r}")
+        if self.policy is BoundsPolicy.CLAMP and self.extent == 0:
+            raise ValueError("CLAMP bounds check extent must be positive")
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,7 +143,7 @@ class Reduce:
     def __post_init__(self) -> None:
         object.__setattr__(self, "ranges", tuple(self.ranges))
         if not isinstance(self.op, ReduceOp):
-            raise ValueError(f"invalid reduction operation: {self.op!r}")
+            raise TypeError(f"invalid reduction operation: {self.op!r}")
         if any(not isinstance(item, Range) for item in self.ranges):
             raise TypeError("reduction ranges must be Range records")
         if any(item.kind is not RangeKind.REDUCE for item in self.ranges):
@@ -169,7 +174,7 @@ class ArgReduce:
         if not _is_expr(self.value):
             raise TypeError("arg-reduction value must be an Expr")
         if not isinstance(self.tie_break, TieBreak):
-            raise ValueError(f"invalid arg-reduction tie break: {self.tie_break!r}")
+            raise TypeError(f"invalid arg-reduction tie break: {self.tie_break!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,7 +186,7 @@ class Expr:
 
     def __post_init__(self) -> None:
         if not isinstance(self.op, ExprOp):
-            raise ValueError(f"invalid expression operation: {self.op!r}")
+            raise TypeError(f"invalid expression operation: {self.op!r}")
         # np.dtype(None) silently means float64, which would violate the IR's
         # explicit-dtype contract, hence the separate check here.
         if self.dtype is None:
@@ -652,7 +657,7 @@ def _validate_kernel(kernel: RangeKernel) -> None:
     ranges: dict[int, Range] = {}
     for range_ in kernel.loop_ranges:
         if not isinstance(range_, Range):
-            raise ValueError("kernel loop_ranges must contain Range records")
+            raise TypeError("kernel loop_ranges must contain Range records")
         if range_.kind is not RangeKind.LOOP:
             raise ValueError(f"kernel range r{range_.id} is not a loop range")
         if range_.id in ranges:
@@ -696,7 +701,7 @@ def _validate_kernel(kernel: RangeKernel) -> None:
         roots.extend(store.indices)
     for root in roots:
         if not isinstance(root, Expr):
-            raise ValueError("kernel values and stores must contain Expr records")
+            raise TypeError("kernel values and stores must contain Expr records")
         _validate_expr(root, ranges, kernel.inputs, {}, False, set())
 
 
@@ -758,7 +763,7 @@ def _validate_expr(
     seen: set[tuple[int, tuple[int, ...], bool]],
 ) -> None:
     if not isinstance(expr.dtype, np.dtype):
-        raise ValueError("every expression must have an explicit np.dtype")
+        raise TypeError("every expression must have an explicit np.dtype")
     key = (id(expr), tuple(sorted(scopes)), lazy_branch)
     if key in seen:
         return
