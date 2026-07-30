@@ -71,6 +71,12 @@ def coords_for(map_coordinates, ranges):
     return values
 
 
+def walk_expr(expression: Expr):
+    yield expression
+    for child in expression.inputs:
+        yield from walk_expr(child)
+
+
 def test_contiguous_coordinates_keep_extent_one_and_zero_domains() -> None:
     mapping = contiguous_coordinates((2, 1, 0, 3), ExprFactory())
     assert tuple(item.extent for item in mapping.ranges) == (2, 0, 3)
@@ -99,6 +105,13 @@ def test_reshape_matches_independent_row_major_mapping(
     output = contiguous_coordinates(output_shape, factory)
     mapped = reshape_coordinates(
         output.coordinates, source_shape, output_shape, factory
+    )
+    assert not any(
+        item.op is ExprOp.DIV
+        and item.inputs[1].op is ExprOp.CONST
+        and item.inputs[1].arg == 1
+        for coordinate in mapped
+        for item in walk_expr(coordinate)
     )
     for values in itertools.product(*(range(extent) for extent in output_shape)):
         axes = dict(zip((r.id for r in output.ranges), values))

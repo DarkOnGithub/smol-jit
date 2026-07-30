@@ -63,7 +63,10 @@ class ElementwiseTensorMixin:
         # Local import breaks the Tensor/mixin import cycle during module load.
         from ..tensor import _where
 
-        return _where(source >= 0, positive, -positive)
+        sign = _where(source >= 0, 1, -1)
+        if sign.dtype != source.dtype:
+            sign = sign.cast(source.dtype)
+        return sign * positive
 
     def maximum(self: Tensor, other: Any) -> Tensor:
         """Compute the broadcasted elementwise maximum."""

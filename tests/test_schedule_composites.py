@@ -2,6 +2,7 @@ import pytest
 
 from core import Tensor
 from schedule import create_schedule
+from schedule.fusion.ir import ExprOp
 
 
 SPECIALIZED_OP_NAMES = {
@@ -46,6 +47,23 @@ def test_elementwise_composites_are_primitive_single_kernel(name, build) -> None
     graph_ops = {node.node.op.name for node in value.topo_sort()}
     assert graph_ops.isdisjoint(SPECIALIZED_OP_NAMES)
     assert schedule.render() == schedule.render()
+
+
+def test_linear_bias_gelu_has_exactly_one_logical_reduction() -> None:
+    x = _float_input("linear_bias_x", (2, 8))
+    weight = _float_input("linear_bias_weight", (16, 8))
+    bias = _float_input("linear_bias_bias", (16,))
+    value = (x.matmul(weight.transpose(1, 0)) + bias).gelu()
+    schedule = create_schedule(value)
+    schedule.validate()
+    assert len(schedule.kernels) == 1
+    reductions = [
+        expression
+        for expression in schedule.kernels[0].values
+        if expression.op is ExprOp.REDUCE
+    ]
+    assert len(reductions) == 1
+    assert schedule.render().count("reduce(") == 1
 
 
 def test_mean_and_stable_softmax_keep_reductions_in_one_kernel() -> None:

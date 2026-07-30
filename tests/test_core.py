@@ -106,14 +106,27 @@ def test_matmul_uses_ordinary_dtype_promotion() -> None:
 
 def test_tanh_and_gelu_are_available_composites() -> None:
     value = Tensor.input("value", (2, 4))
-    tanh_ops = ops(value.tanh())
+    tanh = value.tanh()
+    tanh_ops = ops(tanh)
     assert all(op.name != "TANH" for op in tanh_ops)
     assert all(op in GraphOp for op in tanh_ops)
     assert {GraphOp.MAXIMUM, GraphOp.EXP, GraphOp.GE, GraphOp.WHERE} <= set(tanh_ops)
+    assert tanh.node.op is GraphOp.MUL
+    where = next(node for node in tanh.topo_sort() if node.node.op is GraphOp.WHERE)
+    assert tuple(child.op for child in where.node.inputs) == (
+        GraphOp.GE,
+        GraphOp.CONST,
+        GraphOp.CONST,
+    )
+    assert tuple(child.attrs["value"] for child in where.node.inputs[1:]) == (1, -1)
+    assert tanh.node.inputs[0].op is GraphOp.CAST
+    assert tanh.node.inputs[0].dtype == value.dtype
 
     gelu_ops = ops(value.gelu())
     assert all(op.name != "TANH" for op in gelu_ops)
     assert {GraphOp.MAXIMUM, GraphOp.EXP, GraphOp.GE, GraphOp.WHERE} <= set(gelu_ops)
+    assert GraphOp.CAST in gelu_ops
+    assert GraphOp.MUL in gelu_ops
 
 
 def test_operations_live_in_their_family_mixins() -> None:

@@ -330,7 +330,9 @@ class _Linearizer:
                     f"axis r{range_.id} requires unavailable physical axis s{axis_id}"
                 )
             coordinate = self._cast(coordinate, np.dtype(np.int64))
-            if stride:
+            if stride == 1:
+                terms.append(coordinate)
+            elif stride:
                 scale = self._constant(stride, np.dtype(np.int64))
                 terms.append(self._alu(ALUOp.MUL, coordinate, scale, np.dtype(np.int64)))
         if not terms:

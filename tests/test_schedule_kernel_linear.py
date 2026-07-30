@@ -126,6 +126,52 @@ def test_linearize_scalar_kernel_is_closed_deterministic_and_dependency_first() 
     assert "TensorNode" not in render_linear_kernel(first)
 
 
+def test_linearize_axis_stride_one_preserves_coordinate_without_mul_one() -> None:
+    source = Tensor.input("linear_unit_stride", (2, 3), dtype="float32")
+    ir = linearize(schedule_one(single_kernel(source + 1), CSchedulePolicy()))
+    constants = {
+        instruction.result.id: cast(ConstAttrs, instruction.attrs).value
+        for instruction in ir.instructions
+        if instruction.op is LinearOp.CONST and instruction.result is not None
+    }
+    assert not any(
+        instruction.op is LinearOp.ALU
+        and isinstance(instruction.attrs, ALUAttrs)
+        and instruction.attrs.op is ALUOp.MUL
+        and any(constants.get(operand) == 1 for operand in instruction.operands)
+        for instruction in ir.instructions
+    )
+
+    values = {}
+    for row in range(2):
+        for column in range(3):
+            values.clear()
+            for instruction in ir.instructions:
+                if instruction.op is LinearOp.LOOP_BEGIN:
+                    assert isinstance(instruction.attrs, LoopBeginAttrs)
+                    assert instruction.result is not None
+                    values[instruction.result.id] = (
+                        row if instruction.attrs.axis_id == 0 else column
+                    )
+                elif instruction.op is LinearOp.CONST:
+                    assert instruction.result is not None
+                    values[instruction.result.id] = cast(ConstAttrs, instruction.attrs).value
+                elif instruction.op is LinearOp.ALU:
+                    assert instruction.result is not None
+                    if not all(item in values for item in instruction.operands):
+                        continue
+                    left, *right = (values[item] for item in instruction.operands)
+                    assert isinstance(instruction.attrs, ALUAttrs)
+                    if instruction.attrs.op is ALUOp.ADD:
+                        values[instruction.result.id] = left + right[0]
+                    elif instruction.attrs.op is ALUOp.MUL:
+                        values[instruction.result.id] = left * right[0]
+            load = next(item for item in ir.instructions if item.op is LinearOp.LOAD)
+            store = next(item for item in ir.instructions if item.op is LinearOp.STORE)
+            assert values[load.operands[0]] == row * 3 + column
+            assert values[store.operands[0]] == row * 3 + column
+
+
 def test_global_scheduled_kernels_linearize_independently_with_global_buffer_ids() -> None:
     source = Tensor.input("linear_global", (2, 3), dtype="float32")
     producer = source + 1

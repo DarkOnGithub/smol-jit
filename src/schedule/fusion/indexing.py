@@ -88,6 +88,8 @@ def _mul(factory: ExprFactory, left: Expr, right: int | Expr) -> Expr:
 
 
 def _div(factory: ExprFactory, left: Expr, right: int) -> Expr:
+    if right == 1:
+        return left
     return factory.div(left, _const(factory, right, left.dtype), dtype=left.dtype)
 
 
