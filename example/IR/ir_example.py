@@ -1,4 +1,4 @@
-"""Print the three IR stages for representative single-kernel examples.
+"""Print the three IR stages for representative kernel examples.
 
 Run ``python example/IR/ir_example.py`` for the default elementwise and
 reduction examples, or pass one or more ``--case`` options to inspect entries
@@ -26,7 +26,7 @@ from schedule.kernel import (  # noqa: E402
     linearize,
     render_linear_kernel,
     render_scheduled_kernel,
-    schedule_kernel,
+    schedule_global,
 )
 
 
@@ -42,32 +42,27 @@ def _render_case(name: str, builder: KernelBuilder) -> str:
     outputs = builder()
     schedule = create_schedule(outputs, use_cache=False)
     schedule.validate()
-    if len(schedule.kernels) != 1:
-        raise ValueError(
-            f"case {name!r} produces {len(schedule.kernels)} kernels; "
-            "the IR example requires exactly one kernel"
-        )
-
-    kernel = schedule.kernels[0]
-    input_ids = tuple(range(len(kernel.inputs)))
-    output_ids = tuple(range(100, 100 + len(kernel.outputs)))
-    scheduled = schedule_kernel(
-        kernel,
-        input_buffer_ids=input_ids,
-        output_buffer_ids=output_ids,
+    scheduled_kernels = schedule_global(
+        schedule,
         policy=SerialSchedulePolicy(),
     )
-    linear = linearize(scheduled)
-    return "\n".join(
-        (
-            f"=== Semantic RangeKernel IR: {name} ===",
-            render_kernel(kernel),
-            f"=== Scheduled kernel IR: {name} ===",
-            render_scheduled_kernel(scheduled),
-            f"=== Linear kernel IR: {name} ===",
-            render_linear_kernel(linear),
+    sections: list[str] = []
+    for index, (kernel, scheduled) in enumerate(
+        zip(schedule.kernels, scheduled_kernels, strict=True), 1
+    ):
+        linear = linearize(scheduled)
+        sections.extend(
+            (
+                f"---- Kernel {index} ----",
+                f"=== Semantic RangeKernel IR: {name} ===",
+                render_kernel(kernel),
+                f"=== Scheduled kernel IR: {name} ===",
+                render_scheduled_kernel(scheduled),
+                f"=== Linear kernel IR: {name} ===",
+                render_linear_kernel(linear),
+            )
         )
-    )
+    return "\n".join(sections)
 
 
 def main() -> None:
