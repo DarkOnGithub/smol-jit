@@ -1,0 +1,214 @@
+from collections.abc import Mapping
+from typing import cast
+
+from backends import BackendCapabilities, FusionCapabilities
+from core import Tensor
+from schedule import (
+    KernelLimits,
+    MaterializationReason,
+    create_schedule,
+)
+from schedule.scheduler import clear_schedule_cache, schedule_cache_info
+
+
+def _source(shape: tuple[int, ...] = (2, 3)) -> Tensor:
+    return Tensor.input("fanout_source", shape, dtype="float32")
+
+
+def test_compatible_diamond_and_same_shape_outputs_share_one_kernel() -> None:
+    source = _source((4,))
+    producer = source + 1
+    left = producer + 2
+    right = producer * 3
+    schedule = create_schedule((left, right))
+    schedule.validate()
+
+    assert len(schedule.kernels) == 1
+    assert schedule.kernels[0].outputs == (left.node, right.node)
+    assert not any(
+        boundary.reason is MaterializationReason.INCOMPATIBLE_FANOUT
+        for boundary in schedule.boundaries
+    )
+
+
+def test_shared_reduction_epilogues_remain_one_multi_output_kernel() -> None:
+    source = _source()
+    reduction = source.sum(1)
+    schedule = create_schedule((reduction + 1, reduction * 2))
+    schedule.validate()
+
+    assert len(schedule.kernels) == 1
+    assert len(schedule.kernels[0].outputs) == 2
+    text = schedule.render()
+    assert text.count("reduce(sum") >= 2
+
+
+def test_incompatible_diamond_records_reason_consumer_and_details() -> None:
+    source = _source()
+    producer = source + 1
+    row_sum = producer.sum(1)
+    column_max = producer.max(0)
+    schedule = create_schedule((row_sum, column_max))
+    schedule.validate()
+
+    assert len(schedule.kernels) == 3
+    boundaries = [
+        boundary
+        for boundary in schedule.boundaries
+        if boundary.reason is MaterializationReason.INCOMPATIBLE_FANOUT
+    ]
+    assert len(boundaries) == 1
+    boundary = boundaries[0]
+    assert boundary.node is producer.node
+    assert boundary.consumer is not None
+    assert isinstance(boundary.details, Mapping)
+    assert boundary.details == {}
+
+
+def test_different_loop_domains_and_incompatible_views_materialize_shared_producers() -> (
+    None
+):
+    source = _source()
+    different_domains = create_schedule((source.sum(1), source.sum(0)))
+    different_domains.validate()
+    assert len(different_domains.kernels) == 2
+    assert different_domains.dependencies == ((), ())
+
+    producer = _source((2, 3, 4)) + 1
+    reshaped = producer.reshape(6, 4).sum(1)
+    permuted = producer.permute(1, 0, 2).sum(1)
+    incompatible_views = create_schedule((reshaped, permuted))
+    incompatible_views.validate()
+    assert len(incompatible_views.kernels) == 3
+    assert any(
+        boundary.reason is MaterializationReason.INCOMPATIBLE_FANOUT
+        and boundary.consumer is not None
+        and isinstance(boundary.details, Mapping)
+        for boundary in incompatible_views.boundaries
+    )
+
+
+def test_dependency_order_and_rendering_are_stable() -> None:
+    source = _source()
+    producer = source + 1
+    schedule = create_schedule((producer.sum(1), producer.max(0)))
+    schedule.validate()
+
+    assert schedule.dependencies == ((), (0,), (0,))
+    assert all(
+        dependency < kernel_index
+        for kernel_index, dependencies in enumerate(schedule.dependencies)
+        for dependency in dependencies
+    )
+    assert schedule.render() == schedule.render()
+
+
+def test_source_only_and_mixed_requested_outputs_keep_sources_external() -> None:
+    source = _source((4,))
+    source_schedule = create_schedule(source)
+    source_schedule.validate()
+    assert source_schedule.kernels == ()
+    assert source_schedule.boundaries == ()
+    assert source_schedule.buffers[0].node is source.node
+    assert source_schedule.buffers[0].read_only
+
+    mixed = create_schedule((source, source + 1))
+    mixed.validate()
+    assert len(mixed.kernels) == 1
+    assert any(
+        buffer.node is source.node and buffer.read_only for buffer in mixed.buffers
+    )
+    assert all(boundary.node is not source.node for boundary in mixed.boundaries)
+
+
+def test_capabilities_record_deterministic_boundaries_and_features() -> None:
+    data = _source((2, 5, 4))
+    indices = Tensor.input("dynamic_indices", (2, 4), dtype="int64")
+    gather = data.gather(1, indices) + 1
+    no_dynamic = create_schedule(
+        gather,
+        capabilities=BackendCapabilities(
+            fusion=FusionCapabilities(dynamic_indexing=False)
+        ),
+    )
+    no_dynamic.validate()
+    dynamic_boundary = next(
+        boundary
+        for boundary in no_dynamic.boundaries
+        if boundary.reason is MaterializationReason.BACKEND_CAPABILITY
+    )
+    assert dynamic_boundary.details == {"feature": "dynamic_indexing"}
+
+    left = _source((2,))
+    right = Tensor.input("concat_right", (2,), dtype="float32")
+    no_predicates = create_schedule(
+        Tensor.concat((left, right)) + 1,
+        capabilities=BackendCapabilities(
+            fusion=FusionCapabilities(predicated_loads=False)
+        ),
+    )
+    no_predicates.validate()
+    assert any(
+        boundary.reason is MaterializationReason.BACKEND_CAPABILITY
+        and boundary.details == {"feature": "predicated_loads"}
+        for boundary in no_predicates.boundaries
+    )
+
+    no_compound = create_schedule(
+        _source().softmax() + 1,
+        capabilities=BackendCapabilities(
+            fusion=FusionCapabilities(compound_reductions=False)
+        ),
+    )
+    no_compound.validate()
+    assert any(
+        boundary.reason is MaterializationReason.BACKEND_CAPABILITY
+        and boundary.details == {"feature": "compound_reductions"}
+        for boundary in no_compound.boundaries
+    )
+
+
+def test_input_and_complexity_limits_materialize_with_evidence() -> None:
+    inputs = [Tensor.input(str(index), (2,), dtype="float32") for index in range(4)]
+    expression = (inputs[0] + inputs[1]) + (inputs[2] + inputs[3])
+    input_limited = create_schedule(expression, limits=KernelLimits(max_inputs=2))
+    input_limited.validate()
+    input_boundaries = [
+        boundary
+        for boundary in input_limited.boundaries
+        if boundary.reason is MaterializationReason.KERNEL_INPUT_LIMIT
+    ]
+    assert input_boundaries
+    assert all(
+        cast(int, boundary.details["limit"]) == 2
+        and cast(int, boundary.details["observed"])
+        > cast(int, boundary.details["limit"])
+        for boundary in input_boundaries
+    )
+
+    chain = _source((2,)) + 1 + 2 + 3
+    complexity_limited = create_schedule(chain, limits=KernelLimits(max_complexity=4))
+    complexity_limited.validate()
+    assert any(
+        boundary.reason is MaterializationReason.KERNEL_COMPLEXITY_LIMIT
+        and cast(int, boundary.details["limit"]) == 4
+        for boundary in complexity_limited.boundaries
+    )
+
+
+def test_cache_is_separated_by_capabilities_and_limits() -> None:
+    clear_schedule_cache()
+    source = _source((4,))
+    output = source + 1
+    baseline = create_schedule(output)
+    configured_capabilities = create_schedule(
+        output,
+        capabilities=BackendCapabilities(
+            fusion=FusionCapabilities(predicated_loads=False)
+        ),
+    )
+    configured_limits = create_schedule(output, limits=KernelLimits(max_inputs=1))
+
+    assert baseline is not configured_capabilities
+    assert baseline is not configured_limits
+    assert schedule_cache_info()["size"] == 3

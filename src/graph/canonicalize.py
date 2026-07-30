@@ -19,9 +19,9 @@ _COMMUTATIVE = frozenset({GraphOp.ADD, GraphOp.MUL, GraphOp.MAXIMUM, GraphOp.EQ}
 
 def canonicalize_graph(root: Any, *, constant_fold_limit: int = 4096) -> Any:
     """Rewrite and structurally CSE one graph output."""
-    return canonicalize_graph_outputs(
-        (root,), constant_fold_limit=constant_fold_limit
-    )[0]
+    return canonicalize_graph_outputs((root,), constant_fold_limit=constant_fold_limit)[
+        0
+    ]
 
 
 def canonicalize_graph_outputs(
@@ -33,9 +33,7 @@ def canonicalize_graph_outputs(
     non-input nodes across outputs without making separately canonicalized
     graphs object-identical.
     """
-    rewritten = rewrite_graph_outputs(
-        roots, constant_fold_limit=constant_fold_limit
-    )
+    rewritten = rewrite_graph_outputs(roots, constant_fold_limit=constant_fold_limit)
     records: dict[int, tuple[Any, tuple[Any, ...]]] = {}
     intern: dict[tuple[Any, ...], Any] = {}
 
@@ -77,10 +75,20 @@ def graph_cache_key(root: Any) -> tuple[Any, ...]:
     are stable for equivalent graphs within the same runtime and platform;
     they are not a persistent cross-architecture serialization format.
     """
-    root = canonicalize_graph(root)
+    return graph_cache_key_outputs((root,))[0]
+
+
+def graph_cache_key_outputs(roots: Sequence[Any]) -> tuple[tuple[Any, ...], ...]:
+    """Return deterministic keys for a canonicalized multi-output graph union.
+
+    One input-ordinal table is shared by every root.  Consequently the key
+    preserves cross-output sharing and distinguishes it from two duplicated
+    subgraphs, while remaining independent of TensorNode object identities.
+    """
+    canonical = canonicalize_graph_outputs(tuple(roots))
     keys: dict[int, tuple[Any, ...]] = {}
     input_ordinals: dict[int, int] = {}
-    for node in topological_order(root):
+    for node in _topological_order(canonical):
         if node.op is GraphOp.INPUT:
             input_ordinals.setdefault(id(node), len(input_ordinals))
         child_keys = tuple(keys[id(child)] for child in node.inputs)
@@ -91,7 +99,7 @@ def graph_cache_key(root: Any) -> tuple[Any, ...]:
             child_keys,
             input_ordinal=input_ordinals.get(id(node)),
         )
-    return keys[id(root)]
+    return tuple(keys[id(root)] for root in canonical)
 
 
 def _topological_order(roots: Iterable[Any]) -> tuple[Any, ...]:
@@ -122,7 +130,10 @@ def _node_key(
 ) -> tuple[Any, ...]:
     input_key = None
     if node.op is GraphOp.INPUT:
-        input_key = ("input", input_identity if input_identity is not None else input_ordinal)
+        input_key = (
+            "input",
+            input_identity if input_identity is not None else input_ordinal,
+        )
     return (
         "node",
         node.op.name,

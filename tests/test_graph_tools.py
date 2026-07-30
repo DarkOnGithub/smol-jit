@@ -15,6 +15,7 @@ from graph import (
     rewrite_graph_outputs,
     to_dot,
 )
+from graph.canonicalize import graph_cache_key_outputs
 
 
 def test_patterns_match_recursively_and_capture_by_identity() -> None:
@@ -22,7 +23,11 @@ def test_patterns_match_recursively_and_capture_by_identity() -> None:
     expression = (value + 1).neg()
     pattern = GraphPattern(
         GraphOp.NEG,
-        (GraphPattern(GraphOp.ADD, (GraphPattern(name="x"), GraphPattern(GraphOp.CONST))),),
+        (
+            GraphPattern(
+                GraphOp.ADD, (GraphPattern(name="x"), GraphPattern(GraphOp.CONST))
+            ),
+        ),
     )
 
     captures = match_pattern(expression.node, pattern)
@@ -70,7 +75,9 @@ def test_rewrite_is_bottom_up_and_preserves_distinct_inputs_and_sources() -> Non
     assert second is left.node
 
 
-def test_rewrite_preserves_metadata_on_rebuilt_nodes_and_folds_small_constants() -> None:
+def test_rewrite_preserves_metadata_on_rebuilt_nodes_and_folds_small_constants() -> (
+    None
+):
     value = Tensor.tensor([1, 2], dtype="int32")
     folded = rewrite_graph((value + Tensor.tensor([3, 4], dtype="int32")).node)
     assert folded.op is GraphOp.CONST
@@ -166,6 +173,28 @@ def test_graph_cache_key_is_repeatable_structural_and_hashable() -> None:
     assert graph_cache_key((shared + shared).node) != graph_cache_key(
         (distinct_left + distinct_right).node
     )
+
+
+def test_multi_output_graph_cache_key_shares_one_input_ordinal_table() -> None:
+    def build() -> tuple[object, object]:
+        source = Tensor.input("source", (2,), dtype="int32")
+        shared = source + 1
+        return (shared.node, (shared * 2).node)
+
+    first = graph_cache_key_outputs(build())
+    second = graph_cache_key_outputs(build())
+    assert first == second
+    assert hash(first)
+
+    source = Tensor.input("source", (2,), dtype="int32")
+    shared = source + 1
+    shared_key = graph_cache_key_outputs((shared.node, (shared * 2).node))
+    duplicated_left = Tensor.input("source", (2,), dtype="int32")
+    duplicated_right = Tensor.input("source", (2,), dtype="int32")
+    duplicated_key = graph_cache_key_outputs(
+        ((duplicated_left + 1).node, (duplicated_right * 2).node)
+    )
+    assert shared_key != duplicated_key
 
 
 def test_canonicalize_runs_safe_rewrites_before_cse() -> None:

@@ -1,3 +1,3 @@
-from .backend import Backend, DeviceLike
+from .backend import Backend, BackendCapabilities, DeviceLike, FusionCapabilities
 
-__all__ = ["Backend", "DeviceLike"]
+__all__ = ["Backend", "BackendCapabilities", "DeviceLike", "FusionCapabilities"]

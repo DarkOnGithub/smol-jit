@@ -56,6 +56,8 @@ class IndexingTensorMixin:
 
     def __getitem__(self: Tensor, index: Any) -> Tensor:
         """Lower basic integer, slice, ellipsis, and singleton insertion indexing."""
+        from ..tensor import Tensor
+
         values = index if isinstance(index, tuple) else (index,)
         if any(isinstance(value, Tensor) for value in values):
             raise TypeError("tensor indexing is represented by gather()")
@@ -71,12 +73,9 @@ class IndexingTensorMixin:
             [slice(None)] * (self.ndim - sum(value is not None for value in expanded))
         )
         slices: list[slice] = []
-        integer_axes: list[int] = []
         source_axis = 0
-        inserted: list[int] = []
         for value in expanded:
             if value is None:
-                inserted.append(len(slices))
                 continue
             if isinstance(value, (bool, np.bool_)):
                 raise TypeError("boolean indexing is not supported")
@@ -90,15 +89,19 @@ class IndexingTensorMixin:
                 if current < 0 or current >= dimension:
                     raise IndexError("index out of bounds")
                 slices.append(slice(current, current + 1))
-                integer_axes.append(source_axis)
             elif isinstance(value, slice):
                 slices.append(value)
             else:
                 raise TypeError(f"unsupported index: {value!r}")
             source_axis += 1
         result = self._slice(tuple(slices))
-        for axis in reversed(integer_axes):
-            result = result.squeeze(axis)
-        for axis in inserted:
-            result = result.unsqueeze(axis)
+        result_axis = 0
+        for value in expanded:
+            if value is None:
+                result = result.unsqueeze(result_axis)
+                result_axis += 1
+            elif isinstance(value, (int, np.integer)):
+                result = result.squeeze(result_axis)
+            else:
+                result_axis += 1
         return result
