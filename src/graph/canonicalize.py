@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from enum import Enum
 from typing import Any
@@ -11,8 +11,7 @@ import numpy as np
 
 from .ops import GraphOp
 from .rewrite import rewrite_graph_outputs
-from .traversal import topological_order
-
+from .traversal import topological_order_outputs
 
 _COMMUTATIVE = frozenset({GraphOp.ADD, GraphOp.MUL, GraphOp.MAXIMUM, GraphOp.EQ})
 
@@ -37,7 +36,7 @@ def canonicalize_graph_outputs(
     records: dict[int, tuple[Any, tuple[Any, ...]]] = {}
     intern: dict[tuple[Any, ...], Any] = {}
 
-    for node in _topological_order(rewritten):
+    for node in topological_order_outputs(rewritten):
         children = tuple(records[id(child)] for child in node.inputs)
         inputs = tuple(item[0] for item in children)
         child_keys = tuple(item[1] for item in children)
@@ -88,7 +87,7 @@ def graph_cache_key_outputs(roots: Sequence[Any]) -> tuple[tuple[Any, ...], ...]
     canonical = canonicalize_graph_outputs(tuple(roots))
     keys: dict[int, tuple[Any, ...]] = {}
     input_ordinals: dict[int, int] = {}
-    for node in _topological_order(canonical):
+    for node in topological_order_outputs(canonical):
         if node.op is GraphOp.INPUT:
             input_ordinals.setdefault(id(node), len(input_ordinals))
         child_keys = tuple(keys[id(child)] for child in node.inputs)
@@ -100,17 +99,6 @@ def graph_cache_key_outputs(roots: Sequence[Any]) -> tuple[tuple[Any, ...], ...]
             input_ordinal=input_ordinals.get(id(node)),
         )
     return tuple(keys[id(root)] for root in canonical)
-
-
-def _topological_order(roots: Iterable[Any]) -> tuple[Any, ...]:
-    seen: set[int] = set()
-    result: list[Any] = []
-    for root in roots:
-        for node in topological_order(root):
-            if id(node) not in seen:
-                seen.add(id(node))
-                result.append(node)
-    return tuple(result)
 
 
 def _replace_inputs(node: Any, inputs: tuple[Any, ...]) -> Any:

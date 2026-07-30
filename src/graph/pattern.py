@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .ops import GraphOp
+from .traversal import normalize_graph_outputs, topological_order_outputs
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,34 +74,9 @@ def find_matches(
     Multiple outputs are traversed in the order supplied.  Nodes are
     de-duplicated by object identity, matching ``TensorNode`` semantics.
     """
-    roots = _roots(outputs)
     matches: list[tuple[Any, dict[str, Any]]] = []
-    for node in _topological_order(roots):
+    for node in topological_order_outputs(normalize_graph_outputs(outputs)):
         captures = match_pattern(node, pattern)
         if captures is not None:
             matches.append((node, captures))
     return tuple(matches)
-
-
-def _roots(outputs: Any | Iterable[Any]) -> tuple[Any, ...]:
-    if hasattr(outputs, "inputs"):
-        return (outputs,)
-    return tuple(outputs)
-
-
-def _topological_order(roots: tuple[Any, ...]) -> tuple[Any, ...]:
-    seen: set[int] = set()
-    result: list[Any] = []
-
-    def visit(node: Any) -> None:
-        identity = id(node)
-        if identity in seen:
-            return
-        seen.add(identity)
-        for child in node.inputs:
-            visit(child)
-        result.append(node)
-
-    for root in roots:
-        visit(root)
-    return tuple(result)

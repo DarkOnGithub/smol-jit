@@ -8,17 +8,16 @@ from typing import Any, Final, cast
 
 import numpy as np
 
+from core.validation import require_integer
+
 ValueId = int
 AccumulatorId = int
 ScalarLiteral = int | float | bool
 
 
 def _int(value: object, name: str, *, non_negative: bool = False) -> int:
-    if not isinstance(value, int) or isinstance(value, bool):
-        raise TypeError(f"{name} must be an integer")
-    if non_negative and value < 0:
-        raise ValueError(f"{name} must be non-negative")
-    return value
+    """Validate a schema integer using the historical keyword spelling."""
+    return require_integer(value, name, nonnegative=non_negative)
 
 
 def _tuple_int(value: object, name: str) -> tuple[int, ...]:

@@ -13,7 +13,9 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Protocol, cast
 
-from ..fusion.ir import ArgReduce, Expr, ExprOp, Range, RangeKernel, Reduce, RangeKind
+from core.validation import require_integer
+
+from ..fusion.ir import ArgReduce, Expr, ExprOp, Range, RangeKernel, Reduce
 
 if TYPE_CHECKING:
     from ..ir import Schedule
@@ -26,11 +28,8 @@ class AxisBinding(Enum):
 
 
 def _integer(value: object, name: str, *, non_negative: bool = False) -> int:
-    if not isinstance(value, int) or isinstance(value, bool):
-        raise TypeError(f"{name} must be an integer")
-    if non_negative and value < 0:
-        raise ValueError(f"{name} must be non-negative")
-    return value
+    """Validate a scheduling integer using the historical keyword spelling."""
+    return require_integer(value, name, nonnegative=non_negative)
 
 
 def _tuple_ints(value: Iterable[object], name: str) -> tuple[int, ...]:
@@ -821,8 +820,10 @@ def render_scheduled_kernel(scheduled: ScheduledKernelIR) -> str:
         text = f"r{binding.range_id}={_binding_text(binding)}"
         binding_by_axis.setdefault(binding.axis_ids[0], []).append(text)
     lines = [
-        f"scheduled kernel inputs=[{', '.join(map(str, scheduled.input_buffer_ids))}] "
-        f"outputs=[{', '.join(map(str, scheduled.output_buffer_ids))}]"
+        (
+            f"scheduled kernel inputs=[{', '.join(map(str, scheduled.input_buffer_ids))}] "
+            f"outputs=[{', '.join(map(str, scheduled.output_buffer_ids))}]"
+        )
     ]
     for axis in scheduled.axes:
         binds = ""

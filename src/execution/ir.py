@@ -10,16 +10,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
+from core.validation import require_integer
+
 if TYPE_CHECKING:
     from schedule.memory import MemoryPlan
 
 
 def _integer(value: object, name: str) -> int:
-    if not isinstance(value, int) or isinstance(value, bool):
-        raise TypeError(f"{name} must be an integer")
-    if value < 0:
-        raise ValueError(f"{name} must be non-negative")
-    return value
+    """Validate an execution-plan integer as non-negative."""
+    return require_integer(value, name, nonnegative=True)
 
 
 class BufferRef:

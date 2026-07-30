@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any
 
+from .traversal import normalize_graph_outputs, topological_order_outputs
+
 
 def to_dot(outputs: Any | Iterable[Any]) -> str:
     """Return a dependency-free, deterministic Graphviz DOT representation.
@@ -12,8 +14,7 @@ def to_dot(outputs: Any | Iterable[Any]) -> str:
     Node identifiers are assigned from a dependency-before-user traversal, not
     from object addresses.  Object identity is used only for de-duplication.
     """
-    roots = _roots(outputs)
-    ordered = _topological_order(roots)
+    ordered = topological_order_outputs(normalize_graph_outputs(outputs))
     node_ids = {id(node): f"n{index}" for index, node in enumerate(ordered)}
 
     lines = ["digraph tensor_graph {", "  rankdir=LR;"]
@@ -31,28 +32,6 @@ def to_dot(outputs: Any | Iterable[Any]) -> str:
 
 
 graph_to_dot = to_dot
-
-
-def _roots(outputs: Any | Iterable[Any]) -> tuple[Any, ...]:
-    return (outputs,) if hasattr(outputs, "inputs") else tuple(outputs)
-
-
-def _topological_order(roots: tuple[Any, ...]) -> tuple[Any, ...]:
-    seen: set[int] = set()
-    result: list[Any] = []
-
-    def visit(node: Any) -> None:
-        identity = id(node)
-        if identity in seen:
-            return
-        seen.add(identity)
-        for child in node.inputs:
-            visit(child)
-        result.append(node)
-
-    for root in roots:
-        visit(root)
-    return tuple(result)
 
 
 def _node_label(node: Any) -> str:

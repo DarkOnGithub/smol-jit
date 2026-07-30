@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, cast
@@ -10,6 +9,8 @@ from typing import TYPE_CHECKING, Protocol, cast
 import numpy as np
 
 from core.tensor.dtypes import normalize_dtype
+from core.tensor.shape import numel
+from core.validation import require_integer
 from graph.ops import GraphOp
 
 from .ir import (
@@ -27,11 +28,8 @@ BufferId = int
 
 
 def _integer(value: object, name: str, *, nonnegative: bool = True) -> int:
-    if not isinstance(value, int) or isinstance(value, bool):
-        raise TypeError(f"{name} must be an integer")
-    if nonnegative and value < 0:
-        raise ValueError(f"{name} must be non-negative")
-    return value
+    """Validate a memory-plan integer, non-negative by default."""
+    return require_integer(value, name, nonnegative=nonnegative)
 
 
 def _device(value: object, name: str = "device") -> str:
@@ -55,16 +53,8 @@ def _shape(value: object) -> tuple[int, ...]:
     return tuple(_integer(extent, "shape extents") for extent in items)
 
 
-def _numel(shape: tuple[int, ...]) -> int:
-    if not shape:
-        return 1
-    if any(extent == 0 for extent in shape):
-        return 0
-    return math.prod(shape)
-
-
 def _value_size(shape: tuple[int, ...], dtype: np.dtype) -> int:
-    return _numel(shape) * dtype.itemsize
+    return numel(shape) * dtype.itemsize
 
 
 def _align_up(value: int, alignment: int) -> int:

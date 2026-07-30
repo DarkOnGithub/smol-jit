@@ -1,27 +1,20 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from core.tensor.tensor import TensorNode
 
 
+def normalize_graph_outputs(outputs: Any | Iterable[Any]) -> tuple[Any, ...]:
+    """Normalize one duck-typed graph node or an iterable of graph nodes."""
+    return (outputs,) if hasattr(outputs, "inputs") else tuple(outputs)
+
+
 def topological_order(root: TensorNode) -> tuple[TensorNode, ...]:
     """Return unique graph nodes in dependency-before-user order."""
-    seen: set[int] = set()
-    result: list[TensorNode] = []
-
-    def visit(node: TensorNode) -> None:
-        if id(node) in seen:
-            return
-        seen.add(id(node))
-        for child in node.inputs:
-            visit(child)
-        result.append(node)
-
-    visit(root)
-    return tuple(result)
+    return topological_order_outputs((root,))
 
 
 def topological_order_outputs(
