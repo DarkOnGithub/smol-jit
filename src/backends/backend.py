@@ -1,9 +1,14 @@
+from __future__ import annotations
+
 from abc import ABC
 from dataclasses import dataclass, field
-from typing import Literal, TypeAlias
+from typing import TYPE_CHECKING, Literal
 
+type DeviceLike = Literal["cpu", "gpu"]
 
-DeviceLike: TypeAlias = Literal["cpu", "gpu"]
+if TYPE_CHECKING:
+    from schedule.kernel.linear import LinearKernelIR
+    from schedule.kernel.scheduled import KernelSchedulePolicy
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,12 +43,16 @@ class BackendCapabilities:
 class Backend(ABC):
     _name: str
     _device: DeviceLike
+    schedule_policy: KernelSchedulePolicy | None
+    supports_parallel_compile: bool
 
     def __init__(
         self,
         name: str,
         device: DeviceLike,
         capabilities: BackendCapabilities | None = None,
+        schedule_policy: KernelSchedulePolicy | None = None,
+        supports_parallel_compile: bool = False,
     ) -> None:
         if capabilities is not None and not isinstance(
             capabilities, BackendCapabilities
@@ -54,6 +63,15 @@ class Backend(ABC):
         self._capabilities = (
             BackendCapabilities() if capabilities is None else capabilities
         )
+        if schedule_policy is not None:
+            if not isinstance(getattr(schedule_policy, "name", None), str):
+                raise TypeError("schedule_policy must expose a string name")
+            if not callable(getattr(schedule_policy, "plan_axes", None)):
+                raise TypeError("schedule_policy must provide plan_axes(kernel)")
+        if type(supports_parallel_compile) is not bool:
+            raise TypeError("supports_parallel_compile must be a bool")
+        self.schedule_policy = schedule_policy
+        self.supports_parallel_compile = supports_parallel_compile
 
     @property
     def backend_name(self) -> str:
@@ -66,3 +84,16 @@ class Backend(ABC):
     @property
     def capabilities(self) -> BackendCapabilities:
         return self._capabilities
+
+    def compile(self, kernel: LinearKernelIR) -> object:
+        """Compile one LinearKernelIR into an opaque backend resource."""
+        raise NotImplementedError("this backend does not implement compilation")
+
+    def validate_resource(self, resource: object, device: DeviceLike) -> None:
+        """Validate an opaque resource's selected-device contract."""
+        if device != self.device:
+            raise ValueError("resource device does not agree with backend device")
+
+    def clear(self, resource: object) -> None:
+        """Release one opaque compiled resource; the base backend owns nothing."""
+        return

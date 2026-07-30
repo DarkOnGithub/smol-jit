@@ -2,8 +2,9 @@
 
 ## Status
 
-This document describes the intended implementation. It is not a description of
-code that already exists.
+This document describes the fusion design and its implementation boundaries.
+The downstream memory and execution seams noted below are now implemented; the
+range-fusion design remains the plan for that layer.
 
 ## Decision
 
@@ -52,7 +53,8 @@ candidate discovery, scoring, specialized-pattern, and competing-plan layers.
 ## Non-goals for the first implementation
 
 - GPU thread/workgroup assignment, tiling, vectorization, or tensor cores.
-- Buffer reuse and lifetime-based memory planning.
+- Physical allocation calls and runtime view creation. Static lifetime and
+  arena-offset planning is provided by `schedule/memory.py`.
 - Fusion profitability search or autotuning.
 - Specialized matmul, softmax, normalization, or activation recognition.
 - Symbolic shapes; current shapes are concrete.
@@ -86,8 +88,10 @@ canonicalize all outputs together
   -> validate and return Schedule
 ```
 
-Lifetime analysis and physical allocation reuse remain later memory-planning
-passes. Code generation is also downstream from `create_schedule`.
+Static lifetime analysis and physical arena-offset reuse are provided by the
+implemented `schedule/memory.py` planner. Physical allocation and view creation
+remain downstream from scheduling. Code generation is also downstream from
+`create_schedule`.
 
 Relevant existing components to reuse:
 
@@ -108,7 +112,7 @@ src/schedule/
   __init__.py          # exports the stable create_schedule entry point
   scheduler.py         # orchestrates canonicalization through final Schedule
   ir.py                # shared Schedule, Buffer, dependency, boundary records
-  memory.py            # future lifetime and physical allocation planning
+  memory.py            # implemented one-device lifetime/arena-offset planning
 
   fusion/
     __init__.py
@@ -164,8 +168,10 @@ tied to any particular CPU/GPU execution model.
 
 Detailed follow-on plans:
 
+- `docs/memory-planning-plan.md`
 - `docs/scheduled-kernel-ir-plan.md`
 - `docs/linear-kernel-ir-plan.md`
+- `docs/execution-plan.md`
 
 ## Core data model
 
