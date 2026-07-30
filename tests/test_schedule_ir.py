@@ -229,3 +229,45 @@ def test_multi_output_traversal_keeps_shared_producers() -> None:
     assert order.count(shared) == 1
     assert compute_use_counts_outputs((left, right))[shared] == 2
     assert compute_users_outputs((left, right))[shared] == (left, right)
+
+
+def test_kernel_render_defines_shared_expression_once_and_uses_references() -> None:
+    factory = ExprFactory()
+    loop = Range(0, 4, RangeKind.LOOP)
+    source = Tensor.input("render_source", (4,), dtype="int32").node
+    output = Tensor.input("render_output", (4,), dtype="int32").node
+    index = factory.axis(loop, np.int32)
+    loaded = factory.load(source, (index,), dtype=np.int32)
+    shared = factory.add(loaded, factory.constant(1, np.int32))
+    value = factory.add(shared, shared)
+    kernel = RangeKernel(
+        (loop,), (source,), (output,), (Store(output, (index,), value),)
+    )
+
+    rendered = render_kernel(kernel)
+
+    # Nested rendering would contain two copies of the shared add and load.
+    # The kernel renderer emits each identity once.
+    assert rendered.count(" = add(") == 2
+    assert rendered.count("load(render_source") == 1
+    assert "e3 = add(e1, e2:int32)" in rendered
+    assert "e4 = add(e3, e3:int32)" in rendered
+
+
+def test_kernel_render_is_deterministic_for_equivalent_expression_dags() -> None:
+    def build() -> str:
+        factory = ExprFactory()
+        loop = Range(0, 4, RangeKind.LOOP)
+        source = Tensor.input("stable_source", (4,), dtype="int32").node
+        output = Tensor.input("stable_output", (4,), dtype="int32").node
+        index = factory.axis(loop, np.int32)
+        loaded = factory.load(source, (index,), dtype=np.int32)
+        shared = factory.add(loaded, factory.constant(1, np.int32))
+        value = factory.add(shared, shared)
+        return render_kernel(
+            RangeKernel(
+                (loop,), (source,), (output,), (Store(output, (index,), value),)
+            )
+        )
+
+    assert build() == build()

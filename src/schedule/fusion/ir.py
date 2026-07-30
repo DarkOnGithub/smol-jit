@@ -864,16 +864,104 @@ def _validate_expr(
 
 
 def render_kernel(kernel: RangeKernel) -> str:
+    """Render a kernel with one definition for each expression object.
+
+    ``render_expr`` intentionally remains a compact, standalone nested
+    renderer.  It is useful at call sites where the expression is small, but
+    using it for every kernel root duplicates every shared subtree once per
+    use.  Kernel diagnostics instead assign references by identity while
+    walking the roots in their stable, source order, then print each DAG node
+    exactly once.
+    """
+
+    def children(value: Expr) -> tuple[Expr, ...]:
+        if value.op is ExprOp.LOAD and isinstance(value.arg, Load):
+            load = value.arg
+            return load.indices + (
+                (load.predicate,) if load.predicate is not None else ()
+            ) + tuple(check.index for check in load.bounds_checks)
+        if value.op is ExprOp.REDUCE and isinstance(value.arg, Reduce):
+            return (value.arg.value, value.arg.identity)
+        if value.op is ExprOp.ARG_REDUCE and isinstance(value.arg, ArgReduce):
+            return (value.arg.value,)
+        return value.inputs
+
+    ordered: list[Expr] = []
+    seen: set[int] = set()
+
+    def visit(value: Expr) -> None:
+        identity = id(value)
+        if identity in seen:
+            return
+        seen.add(identity)
+        for child in children(value):
+            visit(child)
+        ordered.append(value)
+
+    roots = list(kernel.values)
+    for store in kernel.stores:
+        roots.extend(store.indices)
+        roots.append(store.value)
+    for root in roots:
+        visit(root)
+
+    references = {id(value): f"e{index}" for index, value in enumerate(ordered)}
+
+    def reference(value: Expr) -> str:
+        return references[id(value)]
+
+    def definition(value: Expr) -> str:
+        dtype = value.dtype.name
+        if value.op is ExprOp.CONST:
+            return f"const({value.arg!r}:{dtype})"
+        if value.op is ExprOp.AXIS:
+            return f"axis({_range_text(cast(Range, value.arg))}:{dtype})"
+        if value.op is ExprOp.LOAD:
+            load = value.arg
+            assert isinstance(load, Load)
+            coords = ", ".join(reference(item) for item in load.indices)
+            predicate = (
+                ""
+                if load.predicate is None
+                else f", predicate={reference(load.predicate)}"
+            )
+            checks = (
+                ""
+                if not load.bounds_checks
+                else ", bounds="
+                + ",".join(
+                    f"{reference(check.index)}<{check.extent}:{check.policy.name}"
+                    for check in load.bounds_checks
+                )
+            )
+            return f"load({_buffer_text(load.buffer)}; [{coords}]{predicate}{checks}:{dtype})"
+        if value.op is ExprOp.REDUCE:
+            reduction = value.arg
+            assert isinstance(reduction, Reduce)
+            ranges = ",".join(_range_text(item) for item in reduction.ranges)
+            identity = reference(reduction.identity)
+            return f"reduce({reduction.op.name.lower()} [{ranges}] {reference(reduction.value)} identity={identity}:{dtype})"
+        if value.op is ExprOp.ARG_REDUCE:
+            reduction = value.arg
+            assert isinstance(reduction, ArgReduce)
+            ranges = ",".join(_range_text(item) for item in reduction.ranges)
+            return f"arg_reduce([{ranges}] {reference(reduction.value)} tie={reduction.tie_break.name}:{dtype})"
+        if value.op is ExprOp.REF:
+            return f"ref({reference(value.inputs[0])}:{dtype})"
+        args = ", ".join(reference(item) for item in value.inputs)
+        return f"{value.op.name.lower()}({args}:{dtype})"
+
     ranges = ", ".join(_range_text(item) for item in kernel.loop_ranges)
     inputs = ", ".join(_buffer_text(item) for item in kernel.inputs)
     outputs = ", ".join(_buffer_text(item) for item in kernel.outputs)
     lines = [f"kernel loops=[{ranges}] inputs=[{inputs}] outputs=[{outputs}]"]
+    lines.extend(f"  {reference(value)} = {definition(value)}" for value in ordered)
     for index, value in enumerate(kernel.values):
-        lines.append(f"  value{index} = {render_expr(value)}")
+        lines.append(f"  value{index} = {reference(value)}")
     for store in kernel.stores:
-        indices = ", ".join(render_expr(item) for item in store.indices)
+        indices = ", ".join(reference(item) for item in store.indices)
         lines.append(
-            f"  store {_buffer_text(store.output)}[{indices}] = {render_expr(store.value)}"
+            f"  store {_buffer_text(store.output)}[{indices}] = {reference(store.value)}"
         )
     return "\n".join(lines)
 

@@ -73,7 +73,7 @@ def test_reductions_have_ordered_scopes_and_typed_identities() -> None:
         _lower(source.argmax(1))[0],
     )
     assert "reduce(sum" in sum_kernel.render()
-    assert "identity=const" in max_kernel.render()
+    assert "identity=e" in max_kernel.render()
     assert "arg_reduce" in argmax_kernel.render()
     assert "r1:3:reduce" in sum_kernel.render()
 
