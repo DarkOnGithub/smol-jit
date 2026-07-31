@@ -35,8 +35,9 @@ scalar backend, but never silently omitted.
 ## Exact scope and placement
 
 In scope are a concrete `CBackend`, deterministic C source generation,
-Clang capability probes and compilation, cache/shared-library lifecycle, an
-opaque resource, optional CPU launch glue, and exhaustive correctness tests.
+Clang capability probes and compilation, shared-library lifecycle, the
+mandatory host-CPU runtime boundary, opaque kernel and replay resources,
+optional profiling, and exhaustive correctness tests.
 Do not change the common execution plan to contain C handles or launch fields.
 
 Planned files:
@@ -49,16 +50,19 @@ src/backends/c/
   schedule.py                 # existing CSchedulePolicy
   backend.py                  # CBackend, options, resource boundary
   render.py                   # LinearKernelIR -> C source
-  compiler.py                 # probes, clang argv, cache, loading
+  compiler.py                 # probes, clang argv, temporary artifacts, loading
   replay.py                   # CReplay/CReplayResource generation and loading
-  runtime.py                  # only if a C physical-buffer launcher is needed
+  runtime.py                  # mandatory host-CPU physical-buffer launcher
+src/execution/errors.py       # backend-neutral launch-error type
+src/execution/profiling.py    # optional execution-observation result contract
 
 tests/test_backends_backend.py
 tests/test_backends_c_render.py
 tests/test_backends_c_compiler.py
 tests/test_backends_c_replay.py
-tests/test_backends_c_runtime.py # only if c/runtime.py is added
+tests/test_backends_c_runtime.py
 tests/test_backends_c_exhaustive.py
+tests/test_execution_profiling.py
 tests/test_execution_replay.py   # only if the common contract is split out
 ```
 
@@ -66,13 +70,13 @@ tests/test_execution_replay.py   # only if the common contract is split out
 `LinearKernelIR -> source` lowering pass. That makes source unit-testable and
 inspectable without a toolchain, lets it report C capability errors before
 starting a subprocess, and provides the canonical source/metadata identity
-needed to form a pre-compilation cache key. This is a separation-of-concerns
-decision, not a promise that execution works without Clang and not a required
-public source-rendering API. `compiler.py` owns executable discovery, flags,
-temporary paths, subprocesses, shared-library loading, and cache keys. A
-C-specific `runtime.py` is justified only when the existing
-`ExecutionRuntime.launch(resource, args)` needs host-pointer conversion; do
-not add a C abstraction to common execution merely for symmetry.
+needed for reproducible source and symbol names. This is a
+separation-of-concerns decision, not a promise that execution works without
+Clang and not a required public source-rendering API. `compiler.py` owns
+executable discovery, flags, source, symbols, private temporary paths,
+subprocesses, and shared-library loading. The mandatory `runtime.py` owns the
+host-pointer conversion required by `ExecutionRuntime.launch`; do not add a C
+abstraction to common execution merely for symmetry.
 
 The integration remains the existing one:
 
@@ -97,52 +101,63 @@ adding graph-level cases to its renderer.
 
 `src/backends/backend.py:43-99` currently owns constructor validation,
 capabilities, `schedule_policy`, `supports_parallel_compile`, a raising
-`compile`, device validation, and no-op `clear`. Refine it without importing
-Clang, C syntax, OpenMP, NumPy dtype lowering, or shared-library modules.
+`compile`, device validation, and no-op `clear`. Keep that public shape
+without importing Clang, C syntax, OpenMP, NumPy dtype lowering, or
+shared-library modules.
 
 Common ownership is limited to backend identity/device, immutable capabilities,
 schedule-policy validation, the generic
 `compile(LinearKernelIR) -> object` seam, the resource/device invariant, and
-neutral validation/release delegation. It must not own compiler flags, source,
-symbols, paths, `ctypes`, pointer ABI, C dtype tables, or OpenMP state.
+neutral validation/release seams. It must not own compiler flags, source,
+symbols, paths, `ctypes`, pointer ABI, C dtype tables, OpenMP state, or
+allocation. Do not add an `Allocator` field or protocol to `Backend`: the
+`ExecutionRuntime.allocate_arena`, `view`, and `free_arena` methods are the
+allocation boundary used by preparation and cleanup. A tiny
+`ArenaAllocator` protocol could be extracted in the future if multiple
+runtimes demonstrably need it, but that is not planned work. Allocation
+abstraction is separate from backend-selection convenience; this plan adds
+neither a backend registry nor an `Engine` façade.
 
-Use the following shape (the hook names may be adjusted, but the boundary is
-mandatory):
+`ExecutionRuntime` remains the backend-neutral structural `Protocol` in
+`src/execution/runtime.py`; it is the abstract execution and allocation
+contract rather than another compiler-backend base class. Each executable
+backend supplies a separate concrete implementation in its own package, such
+as `CExecutionRuntime` in `src/backends/c/runtime.py` and a future
+`TritonExecutionRuntime` in `src/backends/triton/runtime.py`. These classes
+conform to the protocol without requiring inheritance. `CBackend` compiles and
+validates kernel resources; `CExecutionRuntime` allocates host memory and
+launches those resources. Neither class inherits from or implements the other.
+
+Retain the following public seams (the exact annotations may be adjusted):
 
 ```python
 class Backend(ABC):
-    @abstractmethod
-    def compile(self, kernel: LinearKernelIR) -> object: ...
+    def compile(self, kernel: LinearKernelIR) -> object:
+        raise NotImplementedError("this backend does not implement compilation")
 
     def validate_resource(self, resource: object, device: DeviceLike) -> None:
         if device != self.device:
             raise ValueError("resource device does not agree with backend device")
-        self._validate_resource(resource, device)
-
-    def _validate_resource(self, resource: object, device: DeviceLike) -> None:
-        pass
+        return
 
     def clear(self, resource: object) -> None:
-        self._clear_resource(resource)
-
-    def _clear_resource(self, resource: object) -> None:
-        pass
+        return
 ```
 
-`CBackend` implements `compile`, `_validate_resource`, and `_clear_resource`,
-and optionally overrides the non-abstract `build_replay` hook.
-The common device check remains reusable by future Triton or other backends.
-`compile` validates the IR before dispatching to C rendering; capability
-errors name the opcode, instruction, dtype, shape, or semantic mode.
+`Backend.compile` remains a concrete raising seam, so existing capability-only
+or fake backend tests do not need an artificial abstract implementation.
+`CBackend` overrides `compile`, `validate_resource`, and `clear` directly; do
+not add protected forwarding hooks merely for symmetry. The common device
+check remains reusable by future Triton or other backends, while C validation
+adds exact resource/ABI checks. `CBackend.compile` validates the IR before
+dispatching to C rendering; capability errors name the opcode, instruction,
+dtype, shape, or semantic mode.
 
-Making `compile` abstract changes the currently accidental ability to
-instantiate `Backend("cpu", "cpu")`. Migrate the direct construction in
-`tests/test_schedule_scheduler.py:70-77` to a small capability-only test
-subclass (or neutral capability record) with an intentionally failing compile
-hook. Existing execution fakes are duck-typed and need not inherit `Backend`;
-subclasses must implement the new seam. Preserve constructor argument order,
-properties, device values, `supports_parallel_compile`, and the callable
-`validate_resource(resource, device)` API.
+Preserve direct construction of `Backend("cpu", "cpu")`, constructor argument
+order, properties, device values, `supports_parallel_compile`, and the
+callable `validate_resource(resource, device)` API. Backend tests should retain
+coverage of the raising base compile seam and direct C overrides. Existing
+execution fakes are duck-typed and need not inherit `Backend`.
 
 ## Optional replay contract
 
@@ -201,7 +216,8 @@ source/compiler adapter) and `CReplayResource` (the loaded native resource).
 `CReplay.build` accepts
 the validated `ExecutionPlan` and compiled-program manifests/resources and
 either returns a `CReplayResource` or reports an explicit unsupported-plan
-reason. Stage 1 supports only plans whose steps are all `KernelCall`. A plan
+reason. The initial replay implementation supports only plans whose steps are
+all `KernelCall`. A plan
 containing `BufferCopy` or `Synchronize` returns `None` with a diagnostic and
 uses the existing Python executor; it does not silently drop or reorder those
 steps. Native copy/barrier support can be added later without changing
@@ -212,8 +228,8 @@ the plan and compiled bundles, during `prepare` before ownership is transferred
 to `Executable`. It consumes only the immutable plan, its manifests, validated
 kernel resource identities/function pointers, C ABI/profile/compiler identity,
 and the static memory-plan binding facts needed to map refs. It owns the
-replay shared-library handle, native function table, and replay cache
-reference. It does not own kernel resources, the arena, input bindings,
+replay shared-library handle, native function table, and replay temporary
+artifact. It does not own kernel resources, the arena, input bindings,
 prepared constants, or Python step objects.
 
 Preparation must retain an optional replay resource on `Executable`. If replay
@@ -224,8 +240,8 @@ default) falls back on replay capability/compile failure, `replay="off"` never
 builds replay, and `replay="required"` reports the replay failure instead of
 falling back. If preparation later fails, clear the replay resource and any
 acquired kernel resources/arena exactly once. On `Executable.clear`, release
-replay handles and then the independently owned kernel resources; persistent
-cache files are never deleted by clear.
+replay handles and then the independently owned kernel resources; replay
+temporary artifacts are removed exactly once by their resource owner.
 
 When replay is present, `Executable.run` makes one call through the existing
 `ExecutionRuntime.launch` with the replay resource and one native binding
@@ -300,33 +316,35 @@ if it cannot prove concurrent/repeated calls are safe, `Executable` serializes
 replay as it does the existing ordered executor. No mutable per-run state may
 be stored in `CReplayResource`; all pointer arrays are invocation-local.
 
-`BufferCopy` and `Synchronize` are unsupported in Stage 1 replay and cause
-explicit replay fallback. The ordinary executor faithfully performs copies,
+`BufferCopy` and `Synchronize` are unsupported in the initial replay path and
+cause explicit replay fallback. The ordinary executor faithfully performs copies,
 barriers, and their existing validation. A later native implementation may
 add checked `memmove` for copies and CPU synchronous no-op/barrier semantics,
 but it must preserve step order and first-error behavior before enabling those
 variants.
 
-Replay cache identity is independent and acyclic. The key includes the ordered
-plan/manifests and logical buffer-binding metadata (never physical pointer
-addresses), per-kernel artifact IDs, replay ABI/schema, profile, target, and
-compiler identity. A kernel artifact ID is assigned by
-the per-kernel compiler from its own canonical source and flags; replay uses
-that ID rather than hashing a generated symbol back into its own source. The
-replay symbol is derived from the completed metadata key, not used to create
-that key. Cached replay artifacts are cache-owned; `clear` releases loaded
-handles/references but does not delete persistent cache entries.
+Replay identity is independent and acyclic. Its deterministic source and
+symbol metadata includes the ordered plan/manifests and logical buffer-binding
+metadata (never physical pointer addresses), per-kernel artifact identities,
+replay ABI/schema, profile, target, and compiler identity. A kernel artifact
+identity is assigned by the per-kernel compiler from its own canonical source
+and flags; replay uses that identity rather than hashing a generated symbol
+back into its own source. The replay symbol is derived from completed metadata
+and is never used to define that metadata. Replay compilation uses a private
+temporary artifact owned by `CReplayResource`, and that artifact is removed
+exactly once on successful clear or preparation rollback.
 
 ## C options, resource, and ABI
 
 `CBackend` targets `device == "cpu"` and uses `CSchedulePolicy()`. Keep
-`supports_parallel_compile=False` until concurrent Clang/cache tests pass;
+`supports_parallel_compile=False` until concurrent Clang subprocess tests
+pass;
 then it may be `True`, since only independent compiler processes are
 parallelized. This flag does not enable generated OpenMP.
 
 The C-only options record contains Clang path/discovery, target, language
 standard, strict/relaxed profile, OpenMP selection, optimization/diagnostic
-flags, cache directory, timeout, and replay mode (`auto`, `off`, or
+flags, timeout, and replay mode (`auto`, `off`, or
 `required`). Unknown flags are rejected by default;
 users cannot silently disable strict semantics or inject arbitrary linker
 behavior.
@@ -348,7 +366,7 @@ dtype, shape, byte-size, and memory-space bindings before invocation.
 
 The resource contains only C state: loaded library, validated symbol/callable,
 ABI version, ordered buffer metadata, compiler/target/profile identity, and an
-owned cache or temporary path. It does not retain graph objects or the
+owned temporary artifact path. It does not retain graph objects or the
 `LinearKernelIR`.
 
 Use a symbol such as `smol_c_kernel_<first_16_hex_sha256>`. Compute the digest
@@ -364,6 +382,56 @@ offset expressions; the C renderer does not rediscover graph shapes. `CONST`
 values are embedded as exactly representable typed literals. Do not add
 `restrict` or alignment claims unless a C-only alias proof exists and runtime
 enforces it.
+
+## Optional profiling contract
+
+Profiling is optional execution observation. It is not part of
+`ExecutionPlan`, `KernelCall`, resource identity, or normal kernel ABI
+semantics, and enabling it must not change values, ordering, or first-error
+behavior. Add a small backend-neutral result record in
+`src/execution/profiling.py` (or an equivalent C-specific adapter) with this
+shape:
+
+```text
+ProfileResult(
+    mode,                         # off, per_kernel, or replay
+    total_ns,                     # steady-state run wall time
+    dispatch_ns,                  # time in native dispatch calls
+    kernel_ns,                    # step -> duration and/or program -> durations
+    launch_count,                 # native launch calls made
+    completed,                    # true only after the requested run completes
+    error_status, error_step, error_program,
+)
+```
+
+`total_ns` starts at profiled `Executable.run` entry and ends when outputs are
+ready or the first error is translated. It includes ordinary per-run input
+validation, binding lookup, argument construction, and dispatch, but excludes
+compile, prepare, arena allocation, constant binding, and cleanup.
+`dispatch_ns` measures the caller/runtime-to-native dispatch spans, including
+argument marshalling and native entry overhead. `kernel_ns` measures each
+individual kernel invocation: in the ordinary path it is keyed by execution
+step and program ID; in replay it is recorded by the replay entry point for
+each internal kernel step. `launch_count` counts host-to-native entry calls: an
+ordinary run has one per launched kernel, while a replay run has exactly one
+regardless of how many internal kernel calls it observes. The
+completion and error fields identify whether execution completed and preserve
+the first nonzero status and its step/program when it did not.
+
+The normal ABI remains unchanged. A profiled ordinary call may use an
+instrumented native entry point, while profiled replay must use either a
+separate profiled native entry point or a fixed caller-owned timing buffer
+whose layout is validated before the call. The normal replay entry point
+never receives timing arguments. The native code writes only that caller-owned
+buffer, never Python objects or resource state, and returns the same first
+nonzero status as the unprofiled path.
+
+Do not compute launch overhead as `total_ns - sum(kernel_ns)`. An
+`launch_overhead_ns` field, if exposed later, may only be populated from a
+separately calibrated empty-call path with the same ABI and dispatch mode.
+Benchmarks require warmup executions and explicit repetitions; compile,
+prepare, allocation, and cleanup are measured separately and never included
+in steady-state run timing.
 
 ## Structured lowering
 
@@ -396,7 +464,8 @@ expressions/blocks for the final choice, but must not turn an inactive
 operation into an unconditional memory access. No separate source builder or
 branch IR may be invented.
 
-ALU dispatch is registry-driven through `ALU_RULES`:
+ALU lowering continues to use the existing `ALU_RULES` dispatch table; this is
+not a backend-selection registry or an `Engine` façade:
 
 - `ADD`, `SUB`, `MUL`: same-dtype arithmetic and defined integer wrapping;
 - `DIV`: project floor division, not C truncation, with explicit zero and
@@ -535,7 +604,7 @@ benchmarks, not correctness requirements. Strict mode must prevent implicit
 contraction/reassociation and fast math; a later explicit `INFERENCE_FAST`
 profile may use tested relaxed flags only when the IR selects it.
 
-## Compilation, cache, runtime, and lifecycle
+## Compilation, runtime, and lifecycle
 
 `compiler.py` must locate Clang, probe capabilities, render source, and invoke
 Clang with an argv list (`shell=False`), `-fPIC`, `-shared`, selected standard,
@@ -543,86 +612,167 @@ optimization, math/OpenMP link options, and a timeout. Capture stdout/stderr
 and expose diagnostics with kernel/program index, instruction/opcode, profile,
 and compiler identity.
 
-The cache key includes the canonical pre-symbol payload, schema/ABI version,
-Clang version, target, standard, flags, dtype probe results, and profile. Compile
-in a private unique directory, publish only after successful
-load/symbol/ABI validation, and use atomic rename/locking for concurrent
-writers. Failed/partial entries are not cache hits. A persistent cache artifact
-is cache-owned and is not deleted by `clear`; a non-cached temporary artifact is
-resource-owned and is removed exactly once. In both cases `clear` releases the
-resource's callable/library state exactly once. Platform-specific unload
-behavior must be documented and tested. A `CReplayResource` owns only its
-replay library and native function table; its kernel function pointers are
-borrowed from validated compiled-program resources and are cleared by their
-own owners.
+Compile each program in a private unique temporary directory owned by its
+resource. Keep the directory and shared-library path private until successful
+load, symbol, and ABI validation; remove the directory exactly once on
+successful `clear` or failed compilation/prepare rollback. There is no
+cross-run artifact reuse or persistent compilation state. In all cases,
+`clear` releases the resource's callable/library state exactly once.
+Platform-specific unload behavior must be documented and tested. A
+`CReplayResource` owns only its replay library, temporary artifact, and native
+function table; its kernel function pointers are borrowed from validated
+compiled-program resources and are cleared by their own owners.
 
 `Backend.validate_resource` checks CPU device, exact resource type, ABI version,
 callable symbol, and ordered buffer metadata. `ExecutionRuntime.launch` gets
-only the opaque resource and physical buffers. If necessary, C runtime glue
+only the opaque resource and physical buffers. The mandatory C runtime adapter
 checks host addresses, creates the ordered `void *` array, invokes the symbol,
-and translates its status. Common allocation, arena offsets, constants,
-metadata validation, repeated runs, and `Executable.clear` remain unchanged.
+and translates its status as specified below. Common allocation, arena
+offsets, constants, metadata validation, repeated runs, and `Executable.clear`
+remain on their existing public seams.
+
+### Mandatory host-CPU `runtime.py` boundary
+
+`src/backends/c/runtime.py` is required in the first implementation. It is
+the concrete `ExecutionRuntime` adapter for a synchronous host CPU shared
+library, not an optional convenience layer. Its `selected_device` is exactly
+`"cpu"`, and it owns no graph or compiler state.
+
+Physical inputs and constants accepted by this adapter are either an
+`np.ndarray` or an object that both exposes the existing external-buffer
+metadata (`shape`, `dtype`, `device`, `nbytes`, and permitted host
+`memory_space`) and exports a single-segment Python buffer. The dtype, shape,
+byte count, and device must exactly match the plan. A metadata-only object,
+GPU/device memory, object-dtype array, or unsupported buffer exporter is
+rejected before a native call. Read-only inputs and constants are accepted;
+arena output views are writable. The adapter does not silently copy a
+nonconforming input or constant to make it acceptable.
+
+Pointer extraction obtains a byte-level `memoryview`/buffer export and the
+stable address of that export. It requires C-contiguous storage: non-unit,
+negative, strided, or otherwise non-contiguous buffers are rejected even when
+their logical shape and byte count match. The adapter retains a strong
+reference to every exporter and memory view from extraction through the
+complete synchronous native call, so a pointer never refers to a temporary
+conversion. Caller-owned input/constant memory is not freed by the runtime.
+If constant binding creates a private normalized host copy, the prepared
+executable owns that copy until `clear` and releases it exactly once.
+
+Every non-empty pointer must be non-null and aligned for the validated C
+storage dtype (`alignof(uint8_t)`, `alignof(float)`, `alignof(double)`, and so
+on); arena bases are allocated at least to `alignof(max_align_t)` and every
+placement offset must preserve its dtype alignment. These are scalar C
+alignment requirements, not an unproven SIMD-alignment promise. A zero-byte
+binding uses the adapter's process-local non-dereferenceable sentinel and is
+never accessed by generated code; it does not require a meaningful data
+address.
+
+The runtime implements the existing allocation boundary exactly:
+
+* `allocate_arena(MemoryArena)` allocates one aligned host arena for a
+  non-zero plan, validates its device, size, and alignment, and returns an
+  owned `PhysicalArena`.
+* `view(arena, offset, size_bytes)` validates non-negative in-range bounds and
+  dtype-preserving placement facts supplied by the memory plan, returning a
+  C-contiguous writable `PhysicalBuffer` view. For a zero-size placement it
+  returns the validated zero-arena sentinel at offset zero.
+* `free_arena(arena)` releases only an arena allocated by this runtime and is
+  idempotent at the `Executable` ownership layer. Preparation rollback and
+  `Executable.clear` call it exactly once for each successful allocation.
+
+The zero arena is a permanent, validated sentinel object; it is never passed
+to the system allocator and is never dereferenced. A non-zero view cannot be
+made from it. A zero-size plan may therefore prepare and run without an
+allocation while retaining one uniform pointer-array ABI.
+
+The host CPU path is synchronous. After `launch` returns successfully, output
+views returned by `Executable.run` in `plan.outputs` order are immediately
+inspectable through their normal array/buffer interface; no device readback or
+second output list is needed. If a caller requests an array readback, it is a
+synchronous view/read of those same host bytes, not an implicit copy of an
+invalid or non-contiguous input. Launch failure returns no successful output
+contract.
+
+The generated function returns zero on success and a stable nonzero status on
+`ASSERT` or `BoundsPolicy.ERROR`. The adapter translates a nonzero status into
+the backend-neutral launch-error exception, preserving status, program, and
+step when known; a ctypes/signature/native-call failure is translated to the
+same launch-error family with a diagnostic cause. Replay returns immediately
+on the first nonzero kernel status, and translation preserves that first-error
+semantics rather than replacing it with a later cleanup or timing error.
+
+Physical alias validation has strict limits. The adapter may compare known
+pointer intervals and reject overlap where the supplied buffers expose enough
+address and size information, but it cannot prove non-aliasing for arbitrary
+foreign exporters, hidden subviews, allocator provenance, or accesses made by
+native code. Distinct Python objects do not prove distinct storage. The C
+renderer therefore emits no `restrict` or alias-dependent assumption, and
+OpenMP legality must rely on logical access proofs plus the explicit physical
+contract, never on a claim that runtime inspection validates every alias.
 
 Security and diagnostics requirements are strict: private temporary dirs,
 bounded source/output/compile time, no shell interpolation, sanitized numeric
 identifiers, validated literals/ranges, restricted compiler flags, and cleanup
 on success/failure/rollback. Never place addresses, arbitrary user strings,
-or object reprs in source or cache keys.
+or object reprs in generated source or deterministic identities.
 
 ## Stages and exit evidence
 
-### Stage 1: Backend seam and records
+### Stage 1: End-to-end scalar vertical slice
 
-Add the abstract compile seam, neutral hooks, optional `ReplayResource`/
-`build_replay` contract, migrate the bare-Backend test, and add C
-options/resource/errors/exports without invoking Clang.
+Keep the existing concrete `Backend.compile`, `validate_resource`, and `clear`
+seams; add direct CBackend overrides, C options/resources/errors/exports, the
+mandatory host-CPU runtime, Clang probing/argv compilation, temporary artifact
+ownership, and shared-library loading. Render and launch one float32 scalar
+elementwise kernel through `prepare` and `Executable.run`. The slice must run
+repeatedly, expose and inspect its output view, translate a deliberate kernel
+failure, and clean up arena, resource, library, and temporary artifacts on
+success and rollback. Do not add an allocator to `Backend` or a selection
+registry/Engine façade.
 
-**Exit:** common tests prove no C imports/state; fake execution backends and
-parallel compile coordination retain existing behavior.
+**Exit:** a real Clang smoke kernel compiles and launches through the same
+`ExecutionRuntime.launch` path used by the final backend; repeated execution,
+output access, first-error translation, failed preparation, and idempotent
+`Executable.clear` are tested. Existing backend and execution-fake tests retain
+their public seams.
 
-### Stage 2: Renderer and exhaustive dispatch
+### Stage 2: Exhaustive renderer, numeric, dtype, and bounds behavior
 
-Render scalar loops, SSA, constants, casts, compares, select, memory,
-assertions, every scalar ALU form, and serial reduction lifecycle. Add exact
-matrix/registry checks and explicit lane/program rejection tests.
+Expand the slice to scalar loops, SSA, constants, casts, compares, lazy
+select, memory, assertions, every scalar ALU form, serial reduction lifecycle,
+wrapping/floor arithmetic, ordered min/max, math policies, all
+integer/bool/f32/f64 mappings, fp16 probes/conversions, accumulator promotion,
+SUM/MAX, ARGMAX first ties, identities, and casts. Implement ERROR/CLAMP/IGNORE,
+masks/fallbacks, active lazy-select behavior, error status, loop nesting, and
+inactive out-of-bounds tests. Add bf16 toolchain probes and conversion helpers
+only as dormant readiness work until the common dtype layer can represent bf16
+numerically. Keep the exhaustive operation and ALU/compare matrices exact,
+with explicit lane/program rejection tests.
 
 **Exit:** every `LinearOp`, `ALUOp`, and `CompareOp` is executed or fails with
-the expected named capability error; repeated source is byte-identical.
+the expected named capability error; differential edge-case tests pass;
+inactive branches perform no invalid access/assertion; unsupported dtype/type
+probes fail before compilation; repeated source is byte-identical; strict
+flags do not include fast math; active errors are observable launch failures
+without signed-overflow UB.
 
-### Stage 3: Numeric/dtype correctness
+### Stage 3: Replay and profiling
 
-Implement wrapping/floor arithmetic, ordered min/max, math policies, all
-integer/bool/f32/f64 mappings, fp16 probes/conversions, accumulator promotion,
-SUM/MAX, ARGMAX first ties, identities, and casts. Add bf16 toolchain probes and
-conversion helpers only as dormant readiness work until the common dtype layer
-can represent bf16 numerically.
+Implement the optional `ReplayResource` contract and `CReplay`/
+`CReplayResource` after plan/program validation, retaining replay on
+`Executable` and dispatching one binding tuple through `ExecutionRuntime.launch`.
+Keep the per-kernel executor as correctness fallback/oracle, with explicit
+`BufferCopy`/`Synchronize` fallback. Implement the optional profiling result,
+ordinary and replay observation paths, separate profiled native entry or fixed
+caller-owned timing buffer, first-error/completion markers, warmup/repetition
+benchmark harness, resource validation/clear, and preparation rollback.
 
-**Exit:** differential edge-case tests pass; unsupported dtype/type probes fail
-before compilation; strict flags do not include fast math.
+**Exit:** replay and per-kernel execution agree on values and first nonzero
+errors; replay resources and temporary artifacts are released exactly once;
+profiled and unprofiled runs preserve normal ABI and semantics; timing fields
+obey the profiling contract and exclude compile/prepare/allocation.
 
-### Stage 4: Bounds and lazy predicates
-
-Implement ERROR/CLAMP/IGNORE, masks/fallbacks, active lazy-select behavior,
-error status, loop nesting, and inactive out-of-bounds tests.
-
-**Exit:** inactive branches perform no invalid access/assertion and active
-errors are observable launch failures without signed-overflow UB.
-
-### Stage 5: Clang, replay, and execution lifecycle
-
-Implement probes, argv compilation, diagnostics, cache, shared-library load,
-resource validation/clear, timeout/rollback, `CReplay`/`CReplayResource`, and C
-runtime glue if required. Build replay after plan/program validation, retain it
-on `Executable`, dispatch one binding tuple through `ExecutionRuntime.launch`,
-and retain the existing per-kernel executor as fallback/oracle. Integrate with
-`compile_kernels`, `prepare`, repeated `run`, and `clear`.
-
-**Exit:** a real Clang smoke kernel compiles/launches; success, cache hit,
-compile failure, replay fallback, preparation failure, and clear release
-resources exactly once. Replay and per-kernel execution agree on values and
-first nonzero errors.
-
-### Stage 6: Conservative OpenMP/vectorization
+### Stage 4: Conservative OpenMP/vectorization
 
 Add legality analysis, safe outer-loop pragma, serial fallback, OpenMP probe,
 and non-mandatory vectorizer diagnostics.
@@ -632,19 +782,27 @@ assertions, and uncertain cases remain serial; no offload is emitted.
 
 ## Required tests and explicit omissions
 
-Tests must cover the common ABC and migration, optional `build_replay` default,
-exact registry exhaustiveness,
-deterministic source/symbol/cache keys, every operation/ALU/compare form,
-scope/loops/constants/casts/select, all bounds/mask/error cases, integer and
-floating edge semantics, dtype/probe behavior, serial reductions and ARGMAX,
-strict/fast profiles, Clang diagnostics/timeouts/cache/cleanup, ABI and runtime
-argument order, repeated execution, and OpenMP legality/serial fallback.
+Tests must cover the concrete common backend seams and direct C overrides,
+exact operation/ALU/compare exhaustiveness, deterministic source/symbol
+identity, every operation/ALU/compare form, scope/loops/constants/casts/select,
+all bounds/mask/error cases, integer and floating edge semantics, dtype/probe
+behavior, serial reductions and ARGMAX, strict/fast profiles, Clang
+diagnostics/timeouts/temporary-artifact cleanup, ABI and runtime argument
+order, repeated execution, output inspection, and OpenMP legality/serial
+fallback. Runtime tests must cover accepted ndarray/buffer exporters, metadata
+and device rejection, non-contiguous rejection, pointer lifetime, alignment,
+arena bounds, zero-arena sentinel, output views, status translation, rollback,
+and the limits of physical alias validation.
 Replay tests must cover immutable plan reuse, kernel-call-only eligibility,
 explicit `BufferCopy`/`Synchronize` fallback, exact input/constant/arena
 binding order, static arena offsets and zero-arena sentinel, function-table
 order, first nonzero status propagation, parity with per-kernel execution,
-cache-key acyclicity/artifact identity, repeated runs, reentrancy policy,
-preparation rollback, and idempotent replay/kernel cleanup.
+artifact identity, repeated runs, reentrancy policy, preparation rollback, and
+idempotent replay/kernel cleanup. Profiling tests must cover mode selection,
+total/dispatch/per-step/per-program timing fields, launch counts,
+completion/error markers, normal-ABI preservation, replay timing-buffer
+validation, first-error timing, calibrated-only launch overhead, and warmup/
+repetition exclusion of compile/prepare/allocation.
 Vectorizer diagnostics must not require identical SIMD output across targets.
 
 Initially omit a `lang` builder, C syntax in common IR, lane C values,
@@ -652,7 +810,8 @@ program-grid ABI, `IOTA`, lane-axis reductions, dynamic shapes/strides,
 parallel reductions, atomics/scatter conflict handling, offload, unproven
 `restrict`, default `-ffast-math`, arbitrary flags, shell commands, and
 C-specific records in common execution plans, and native replay for
-`BufferCopy`/`Synchronize` in Stage 1. These are deliberate omissions, not
+`BufferCopy`/`Synchronize` in the initial replay implementation. These are
+deliberate omissions, not
 untracked operation gaps; unsupported valid IR forms and replay step variants
 have explicit diagnostics/tests and use the ordinary executor where required.
 
@@ -675,8 +834,13 @@ have explicit diagnostics/tests and use the ordinary executor where required.
 > exact per-kernel pointer arrays from static offsets, calls kernels in plan
 > order, and propagates the first nonzero status. Ineligible plans explicitly
 > fall back to the existing per-kernel executor, and replay produces identical
-> results/errors while preserving input/constant/output order, alias checks,
-> zero-arena behavior, repeated-run, and clear/rollback semantics.
+> results/errors while preserving input/constant/output order, only the alias
+> diagnostics physically permitted by the runtime contract, zero-arena
+> behavior, repeated-run, and clear/rollback semantics. Optional profiling
+> reports total, dispatch, per-step/per-program kernel timing, launch count,
+> and completion/error markers without changing the normal ABI or execution
+> semantics; its steady-state measurements exclude compile, prepare,
+> allocation, and cleanup and never infer launch overhead by subtraction.
 
 This does not require portable fp16 support on every Clang target, bf16 before
 the common dtype contract can represent it, identical SIMD output, or a future
