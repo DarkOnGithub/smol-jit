@@ -123,25 +123,50 @@ class BoundsPolicy(Enum):
     IGNORE = auto()
 
 
-class IntegerOverflowPolicy(Enum):
-    WRAP = auto()
+class MemoryProofKind(Enum):
+    """Producer evidence consumed by backends before emitting memory access."""
 
-
-class FloatingPointPolicy(Enum):
-    STRICT_IEEE = auto()
-    INFERENCE_FAST = auto()
+    ERROR_ASSERT = auto()
+    CLAMP_OFFSET = auto()
+    IGNORE_MASK = auto()
+    SCHEDULE_BOUNDS = auto()
 
 
 @dataclass(frozen=True, slots=True)
-class LinearSemantics:
-    integer_overflow: IntegerOverflowPolicy = IntegerOverflowPolicy.WRAP
-    floating_point: FloatingPointPolicy = FloatingPointPolicy.STRICT_IEEE
+class LinearMemoryProof:
+    """Closed proof that one linear memory instruction is safe to emit.
+
+    Linear LOAD/STORE attrs intentionally contain no extents.  The linearizer
+    therefore records which explicit assert, clamped offset, mask, or schedule
+    extent proof established safety instead of asking a renderer to rediscover
+    graph bounds.
+    """
+
+    instruction_id: int
+    buffer_id: int
+    bounds: BoundsPolicy
+    kind: MemoryProofKind
+    extent: int
+    guard_instruction_id: int | None = None
 
     def __post_init__(self) -> None:
-        if type(self.integer_overflow) is not IntegerOverflowPolicy:
-            raise TypeError("integer_overflow must be an IntegerOverflowPolicy")
-        if type(self.floating_point) is not FloatingPointPolicy:
-            raise TypeError("floating_point must be a FloatingPointPolicy")
+        _int(self.instruction_id, "memory proof instruction ID", non_negative=True)
+        _int(self.buffer_id, "memory proof buffer ID", non_negative=True)
+        if type(self.bounds) is not BoundsPolicy:
+            raise TypeError("memory proof bounds must be a BoundsPolicy")
+        if type(self.kind) is not MemoryProofKind:
+            raise TypeError("memory proof kind must be a MemoryProofKind")
+        _int(self.extent, "memory proof element extent", non_negative=True)
+        if self.guard_instruction_id is not None:
+            _int(self.guard_instruction_id, "memory proof guard instruction ID", non_negative=True)
+
+    @property
+    def element_extent(self) -> int:
+        return self.extent
+
+    @property
+    def buffer_extent(self) -> int:
+        return self.extent
 
 
 class LinearAttrs:
@@ -161,6 +186,11 @@ class LoopBeginAttrs(LinearAttrs):
     start: int
     stop: int
     step: int
+    parallel_candidate: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.parallel_candidate) is not bool:
+            raise TypeError("LOOP_BEGIN parallel_candidate must be a bool")
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,15 +318,14 @@ class LinearKernelIR:
     output_buffer_ids: tuple[int, ...]
     program_rank: int
     instructions: tuple[LinearInstr, ...]
-    semantics: LinearSemantics
+    memory_proofs: tuple[LinearMemoryProof, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "input_buffer_ids", _tuple_int(self.input_buffer_ids, "input buffer IDs"))
         object.__setattr__(self, "output_buffer_ids", _tuple_int(self.output_buffer_ids, "output buffer IDs"))
         _int(self.program_rank, "program_rank", non_negative=True)
         object.__setattr__(self, "instructions", tuple(self.instructions))
-        if type(self.semantics) is not LinearSemantics:
-            raise TypeError("semantics must be a LinearSemantics record")
+        object.__setattr__(self, "memory_proofs", tuple(self.memory_proofs))
 
     def validate(self) -> None:
         from .validate import validate_linear_kernel
@@ -320,26 +349,24 @@ class ALUSemanticRule:
     accepted_kinds: tuple[str, ...]
     result_kind: str
     domain_behavior: str
-    overflow_policy: str
-    floating_point_policy: str
     lane_wise: bool = True
 
 
 _INTEGER_FLOAT = ("integer", "floating")
 ALU_RULES: Final[dict[ALUOp, ALUSemanticRule]] = {
-    ALUOp.ADD: ALUSemanticRule(2, _INTEGER_FLOAT, "same", "defined arithmetic", "WRAP for integers", "STRICT_IEEE/INFERENCE_FAST"),
-    ALUOp.SUB: ALUSemanticRule(2, _INTEGER_FLOAT, "same", "defined arithmetic", "WRAP for integers", "STRICT_IEEE/INFERENCE_FAST"),
-    ALUOp.MUL: ALUSemanticRule(2, _INTEGER_FLOAT, "same", "defined arithmetic", "WRAP for integers", "STRICT_IEEE/INFERENCE_FAST"),
-    ALUOp.DIV: ALUSemanticRule(2, _INTEGER_FLOAT, "same", "integer floor; IEEE floating", "WRAP for MIN_INT/-1", "STRICT_IEEE/INFERENCE_FAST"),
-    ALUOp.MOD: ALUSemanticRule(2, _INTEGER_FLOAT, "same", "floor remainder; zero float divisor is NaN", "WRAP for integers", "STRICT_IEEE/INFERENCE_FAST"),
-    ALUOp.NEG: ALUSemanticRule(1, _INTEGER_FLOAT, "same", "signed negation", "WRAP for integers", "STRICT_IEEE/INFERENCE_FAST"),
-    ALUOp.EXP: ALUSemanticRule(1, ("floating",), "same", "IEEE domain/infinity behavior", "not applicable", "reference/1-ULP or native fast"),
-    ALUOp.LOG: ALUSemanticRule(1, ("floating",), "same", "positive domain; zero=-inf; negative=NaN", "not applicable", "reference/1-ULP or native fast"),
-    ALUOp.RSQRT: ALUSemanticRule(1, ("floating",), "same", "1/sqrt with selected domain policy", "not applicable", "reference/1-ULP or native fast"),
-    ALUOp.SIN: ALUSemanticRule(1, ("floating",), "same", "infinity=NaN", "not applicable", "reference/1-ULP or native fast"),
-    ALUOp.COS: ALUSemanticRule(1, ("floating",), "same", "infinity=NaN", "not applicable", "reference/1-ULP or native fast"),
-    ALUOp.MAXIMUM: ALUSemanticRule(2, ("boolean", "integer", "floating"), "same", "ordered; NaN propagates; second wins equality", "WRAP for integer inputs", "STRICT_IEEE/INFERENCE_FAST"),
-    ALUOp.MINIMUM: ALUSemanticRule(2, ("boolean", "integer", "floating"), "same", "ordered; NaN propagates; second wins equality", "WRAP for integer inputs", "STRICT_IEEE/INFERENCE_FAST"),
+    ALUOp.ADD: ALUSemanticRule(2, _INTEGER_FLOAT, "same", "defined arithmetic"),
+    ALUOp.SUB: ALUSemanticRule(2, _INTEGER_FLOAT, "same", "defined arithmetic"),
+    ALUOp.MUL: ALUSemanticRule(2, _INTEGER_FLOAT, "same", "defined arithmetic"),
+    ALUOp.DIV: ALUSemanticRule(2, _INTEGER_FLOAT, "same", "integer floor; IEEE floating"),
+    ALUOp.MOD: ALUSemanticRule(2, _INTEGER_FLOAT, "same", "floor remainder; zero float divisor is NaN"),
+    ALUOp.NEG: ALUSemanticRule(1, _INTEGER_FLOAT, "same", "signed negation"),
+    ALUOp.EXP: ALUSemanticRule(1, ("floating",), "same", "IEEE domain/infinity behavior"),
+    ALUOp.LOG: ALUSemanticRule(1, ("floating",), "same", "positive domain; zero=-inf; negative=NaN"),
+    ALUOp.RSQRT: ALUSemanticRule(1, ("floating",), "same", "1/sqrt"),
+    ALUOp.SIN: ALUSemanticRule(1, ("floating",), "same", "infinity=NaN"),
+    ALUOp.COS: ALUSemanticRule(1, ("floating",), "same", "infinity=NaN"),
+    ALUOp.MAXIMUM: ALUSemanticRule(2, ("boolean", "integer", "floating"), "same", "ordered; NaN propagates; second wins equality"),
+    ALUOp.MINIMUM: ALUSemanticRule(2, ("boolean", "integer", "floating"), "same", "ordered; NaN propagates; second wins equality"),
 }
 # A descriptive alias makes the table easy to discover without creating a
 # second mutable source of truth.

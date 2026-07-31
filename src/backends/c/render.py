@@ -1,0 +1,925 @@
+"""Deterministic scalar C lowering for :mod:`schedule.kernel.linear`.
+
+This module intentionally has no compiler or runtime dependency.  The object
+returned by :func:`render_c_kernel` is the complete, immutable identity of a
+rendered kernel and is suitable for the compiler/resource boundary.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from contextlib import contextmanager
+from dataclasses import dataclass, fields
+from enum import Enum
+from math import isinf, isnan
+from typing import Any, Callable, cast
+
+import numpy as np
+
+from core.tensor.dtypes import reduction_accumulator_dtype
+from schedule.kernel.linear.schema import (
+    ALUAttrs,
+    ALUOp,
+    ArgReduceInitAttrs,
+    BoundsPolicy,
+    CastAttrs,
+    CompareAttrs,
+    CompareOp,
+    ConstAttrs,
+    LinearInstr,
+    LinearKernelIR,
+    LinearMemoryProof,
+    LinearOp,
+    LoadAttrs,
+    LoopBeginAttrs,
+    NoAttrs,
+    ReduceInitAttrs,
+    ReduceOp,
+    Result,
+    StoreAttrs,
+    MemoryProofKind,
+    ValueType,
+)
+from schedule.kernel.linear.validate import parallel_access_facts, validate_linear_kernel
+
+
+ABI_VERSION = "smol-c-scalar-v1"
+F16 = np.dtype(np.float16)
+F32 = np.dtype(np.float32)
+F64 = np.dtype(np.float64)
+C_STATUS_OK = 0
+C_STATUS_ASSERT = 1
+C_STATUS_DIVIDE_BY_ZERO = 2
+C_STATUS_CAST = 3
+C_STATUS_BOUNDS = 4
+_I64_MIN = -(1 << 63)
+_I64_MAX = (1 << 63) - 1
+_BINARY_SYMBOLS = {
+    ALUOp.ADD: "+", ALUOp.SUB: "-", ALUOp.MUL: "*", ALUOp.DIV: "/",
+}
+_FLOAT_FUNCTIONS = {
+    4: {ALUOp.EXP: "expf", ALUOp.LOG: "logf", ALUOp.SIN: "sinf", ALUOp.COS: "cosf"},
+    8: {ALUOp.EXP: "exp", ALUOp.LOG: "log", ALUOp.SIN: "sin", ALUOp.COS: "cos"},
+}
+_FLOAT_HELPERS = {
+    4: {ALUOp.MOD: "f32_mod", ALUOp.MAXIMUM: "f32_max", ALUOp.MINIMUM: "f32_min"},
+    8: {ALUOp.MOD: "f64_mod", ALUOp.MAXIMUM: "f64_max", ALUOp.MINIMUM: "f64_min"},
+}
+
+
+class _CWriter:
+    """Private deterministic C formatter; it is not an IR or public API."""
+
+    def __init__(self) -> None:
+        self.preamble: list[str] = []
+        self.includes: list[str] = []
+        self._include_set: set[str] = set()
+        self.declarations: list[str] = []
+        self.helpers: dict[str, str] = {}
+        self.lines: list[str] = []
+        self.indent = 0
+
+    def preamble_line(self, text: str) -> None:
+        self.preamble.append(text)
+
+    def include(self, header: str) -> None:
+        line = f"#include <{header}>"
+        if line not in self._include_set:
+            self._include_set.add(line)
+            self.includes.append(line)
+
+    def declaration(self, text: str) -> None:
+        self.declarations.append(text)
+
+    def helper(self, name: str, source: str) -> None:
+        self.helpers.setdefault(name, source.rstrip("\n"))
+
+    def line(self, text: str = "") -> None:
+        self.lines.append("  " * self.indent + text)
+
+    def extend(self, lines: list[str]) -> None:
+        self.lines.extend(lines)
+
+    @contextmanager
+    def block(self, header: str):
+        self.line(f"{header} {{")
+        self.indent += 1
+        try:
+            yield
+        finally:
+            self.indent -= 1
+            self.line("}")
+
+    def render(self) -> str:
+        sections: list[str] = [*self.preamble, *self.includes, "", *self.declarations, ""]
+        for helper in self.helpers.values():
+            sections.extend([helper, ""])
+        sections.extend(self.lines)
+        return "\n".join(sections).rstrip("\n") + "\n"
+
+
+class CCapabilityError(RuntimeError):
+    """A validated Linear IR feature which the scalar C lane cannot lower."""
+
+    def __init__(self, opcode: str, reason: str) -> None:
+        self.opcode = opcode
+        self.reason = reason
+        super().__init__(f"C renderer cannot lower {opcode}: {reason}")
+
+
+@dataclass(frozen=True, slots=True)
+class CBufferMetadata:
+    """The ordered, logical buffer facts needed by a C resource."""
+
+    buffer_id: int
+    dtype: np.dtype
+    extent: int | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "dtype", np.dtype(self.dtype))
+        if self.extent is not None and (type(self.extent) is not int or self.extent < 0):
+            raise ValueError("buffer metadata extent must be a non-negative integer")
+
+@dataclass(frozen=True, slots=True)
+class RenderedCKernel:
+    """Immutable source and ABI metadata for one rendered Linear kernel."""
+
+    source: str
+    symbol: str
+    abi_version: str
+    input_buffers: tuple[CBufferMetadata, ...]
+    output_buffers: tuple[CBufferMetadata, ...]
+    source_identity: str
+    parallelized: bool = False
+
+# These are deliberately explicit and exhaustive.  They are tables, rather
+# than fallback chains, so adding an IR enum member makes the renderer tests
+# fail until its capability is consciously decided.
+LINEAR_OP_RENDERERS: dict[LinearOp, str] = {
+    LinearOp.LOOP_BEGIN: "loop_begin",
+    LinearOp.LOOP_END: "loop_end",
+    LinearOp.PROGRAM_ID: "reject_program_id",
+    LinearOp.IOTA: "reject_iota",
+    LinearOp.CONST: "const",
+    LinearOp.BROADCAST: "reject_broadcast",
+    LinearOp.ALU: "alu",
+    LinearOp.CAST: "cast",
+    LinearOp.COMPARE: "compare",
+    LinearOp.SELECT: "select",
+    LinearOp.LOAD: "load",
+    LinearOp.STORE: "store",
+    LinearOp.ASSERT: "assert",
+    LinearOp.REDUCE_INIT: "reduce_init",
+    LinearOp.REDUCE_UPDATE: "reduce_update",
+    LinearOp.REDUCE_FINAL: "reduce_final",
+    LinearOp.ARG_REDUCE_INIT: "arg_reduce_init",
+    LinearOp.ARG_REDUCE_UPDATE: "arg_reduce_update",
+    LinearOp.ARG_REDUCE_FINAL: "arg_reduce_final",
+    LinearOp.REDUCE_AXIS: "reject_reduce_axis",
+    LinearOp.ARG_REDUCE_AXIS: "reject_arg_reduce_axis",
+}
+C_ALU_DISPATCH: dict[ALUOp, str] = {op: op.name.lower() for op in ALUOp}
+C_COMPARE_DISPATCH: dict[CompareOp, str] = {op: op.name.lower() for op in CompareOp}
+def _cap(op: LinearOp | ALUOp | CompareOp | str, reason: str) -> None:
+    name = op if isinstance(op, str) else op.name
+    raise CCapabilityError(name, reason)
+
+
+def _ctype(dtype: np.dtype) -> str:
+    dtype = np.dtype(dtype)
+    if dtype.kind == "b":
+        return "uint8_t"
+    if dtype.kind == "i":
+        return f"int{dtype.itemsize * 8}_t"
+    if dtype.kind == "u":
+        return f"uint{dtype.itemsize * 8}_t"
+    if dtype == F16:
+        return "_Float16"
+    if dtype == F32:
+        return "float"
+    if dtype == F64:
+        return "double"
+    _cap(f"dtype {dtype.name}", "no safe scalar C representation")
+    raise AssertionError  # _cap always raises
+
+
+def _check_dtype(dtype: np.dtype, where: str) -> None:
+    dtype = np.dtype(dtype)
+    if not dtype.isnative and dtype.itemsize > 1:
+        _cap(where, f"dtype {dtype.name} has non-native byte order")
+    if dtype.kind not in {"b", "i", "u", "f"}:
+        _cap(where, f"dtype {dtype.name} is not numeric")
+    if dtype.kind in {"i", "u"} and dtype.itemsize not in {1, 2, 4, 8}:
+        _cap(where, f"integer dtype {dtype.name} has no exact C mapping")
+    if dtype.kind == "f" and dtype.itemsize not in {2, 4, 8}:
+        _cap(where, f"floating dtype {dtype.name} has no exact C mapping")
+    _ctype(dtype)
+
+
+def _scalar_type(value_type: ValueType, op: LinearOp | str) -> str:
+    if value_type.shape:
+        _cap(op, f"lane-shaped value {value_type.shape} has no scalar representation")
+    _check_dtype(value_type.dtype, str(op))
+    return _ctype(value_type.dtype)
+
+
+def _canonical(value: object) -> object:
+    if isinstance(value, np.dtype):
+        return {"dtype": value.str}
+    if isinstance(value, Enum):
+        return {"enum": f"{type(value).__name__}.{value.name}"}
+    if isinstance(value, (bool, int, str)) or value is None:
+        return value
+    if isinstance(value, float):
+        if isnan(value):
+            return "float:nan"
+        if isinf(value):
+            return "float:+inf" if value > 0 else "float:-inf"
+        return f"float:{value.hex()}"
+    if isinstance(value, tuple):
+        return [_canonical(item) for item in value]
+    if hasattr(value, "__dataclass_fields__"):
+        instance = cast(Any, value)
+        return {
+            field.name: _canonical(getattr(instance, field.name))
+            for field in fields(instance)
+        }
+    raise TypeError(f"cannot canonicalize {type(value).__name__}")
+
+
+def _literal(value: object, dtype: np.dtype) -> str:
+    """Return an exactly typed, portable-enough C literal."""
+    dtype = np.dtype(dtype)
+    if dtype.kind == "b":
+        return "((uint8_t)1)" if bool(value) else "((uint8_t)0)"
+    if dtype.kind in {"i", "u"}:
+        number = int(cast(Any, value))
+        info = np.iinfo(dtype)
+        prefix = f"{'INT' if dtype.kind == 'i' else 'UINT'}{dtype.itemsize * 8}"
+        if number == int(info.min) and dtype.kind == "i":
+            token = f"{prefix}_MIN"
+        elif number == int(info.max):
+            token = f"{prefix}_MAX"
+        elif number < 0:
+            token = f"(-{prefix}_C({-number}))"
+        else:
+            token = str(number)
+        return f"(({_ctype(dtype)}){token})"
+    converted = np.asarray(value, dtype=dtype)[()].item()
+    if isnan(float(converted)):
+        token = "NAN"
+    elif isinf(float(converted)):
+        token = "INFINITY" if float(converted) > 0 else "(-INFINITY)"
+    else:
+        token = float(converted).hex()
+    return f"(({_ctype(dtype)}){token})"
+
+
+def _c_i64_literal(value: int) -> str:
+    """Emit a boundary-safe C int64 literal without overflowing a token."""
+    if value == _I64_MIN:
+        return "INT64_MIN"
+    if value == _I64_MAX:
+        return "INT64_MAX"
+    if value < 0:
+        return f"(-INT64_C({-value}))"
+    return f"INT64_C({value})"
+
+
+def _neutral_helper_sources() -> dict[str, str]:
+    """Definitions for helpers selected while lowering individual expressions."""
+    helpers = {
+        "floor_i64": """static inline int64_t floor_i64(int64_t a, int64_t b, int32_t *status) {
+  if (b == 0) { *status = STATUS_DIV0; return 0; }
+  if (a == INT64_MIN && b == -1) return INT64_MIN;
+  int64_t q = a / b, r = a % b;
+  if (r != 0 && ((r < 0) != (b < 0))) --q;
+  return q;
+}""",
+        "mod_i64": """static inline int64_t mod_i64(int64_t a, int64_t b, int32_t *status) {
+  if (b == 0) { *status = STATUS_DIV0; return 0; }
+  if (a == INT64_MIN && b == -1) return 0;
+  int64_t r = a % b;
+  if (r != 0 && ((r < 0) != (b < 0))) r += b;
+  return r;
+}""",
+        "udiv_u64": """static inline uint64_t udiv_u64(uint64_t a, uint64_t b, int32_t *status) {
+  if (b == 0) { *status = STATUS_DIV0; return 0; }
+  return a / b;
+}""",
+        "umod_u64": """static inline uint64_t umod_u64(uint64_t a, uint64_t b, int32_t *status) {
+  if (b == 0) { *status = STATUS_DIV0; return 0; }
+  return a % b;
+}""",
+        "f32_mod": """static inline float f32_mod(float a, float b) {
+  float r = fmodf(a, b);
+  if (r == 0.0f) return copysignf(0.0f, b);
+  if (r != 0.0f && ((signbit(r) != 0) != (signbit(b) != 0))) r += b;
+  return r;
+}""",
+        "f64_mod": """static inline double f64_mod(double a, double b) {
+  double r = fmod(a, b);
+  if (r == 0.0) return copysign(0.0, b);
+  if (r != 0.0 && ((signbit(r) != 0) != (signbit(b) != 0))) r += b;
+  return r;
+}""",
+        "f32_max": """static inline float f32_max(float a, float b) {
+  if (isnan(a)) return a; if (isnan(b)) return b;
+  if (a < b) return b; if (a > b) return a; return b;
+}""",
+        "f32_min": """static inline float f32_min(float a, float b) {
+  if (isnan(a)) return a; if (isnan(b)) return b;
+  if (a < b) return a; if (a > b) return b; return b;
+}""",
+        "f64_max": """static inline double f64_max(double a, double b) {
+  if (isnan(a)) return a; if (isnan(b)) return b;
+  if (a < b) return b; if (a > b) return a; return b;
+}""",
+        "f64_min": """static inline double f64_min(double a, double b) {
+  if (isnan(a)) return a; if (isnan(b)) return b;
+  if (a < b) return a; if (a > b) return b; return b;
+}""",
+    }
+    for bits in (8, 16, 32, 64):
+        signed, unsigned = f"int{bits}_t", f"uint{bits}_t"
+        lower = f"x < -0x1p{bits - 1}" if bits == 64 else f"x <= -0x1p{bits - 1} - 1.0"
+        helpers[f"float_to_i{bits}"] = f"""static inline {signed} float_to_i{bits}(double x, int32_t *status) {{
+  if (!isfinite(x) || {lower} || x >= 0x1p{bits - 1}) {{ *status = STATUS_CAST; return 0; }}
+  return ({signed})x;
+}}"""
+        helpers[f"float_to_u{bits}"] = f"""static inline {unsigned} float_to_u{bits}(double x, int32_t *status) {{
+  if (!isfinite(x) || x < 0.0 || x >= 0x1p{bits}) {{ *status = STATUS_CAST; return 0; }}
+  return ({unsigned})x;
+}}"""
+    return helpers
+
+
+HELPER_SOURCES = _neutral_helper_sources()
+
+
+class _Renderer:
+    def __init__(self, kernel: LinearKernelIR) -> None:
+        self.kernel = kernel
+        self.writer = _CWriter()
+        self.writer.indent = 1
+        self.values: dict[int, str] = {}
+        self.types: dict[int, np.dtype] = {}
+        self.buffers: dict[int, np.dtype | None] = {}
+        self.buffer_extents: dict[int, int] = {}
+        self.loop_counter = 0
+        self.accumulators: dict[int, tuple[str, ...]] = {}
+        self.proofs = {proof.instruction_id: proof for proof in kernel.memory_proofs}
+        self.parallel_facts = parallel_access_facts(kernel)
+        self.parallelized = self.parallel_facts is not None
+        self.producers: dict[int, LinearInstr] = {}
+        self.constants: dict[int, object] = {}
+        for instr in kernel.instructions:
+            if instr.result is not None:
+                self.producers[instr.result.id] = instr
+            if instr.op is LinearOp.CONST and instr.result is not None and isinstance(instr.attrs, ConstAttrs):
+                self.constants[instr.result.id] = instr.attrs.value
+        self.reduce_defs = {
+            instr.accumulator: instr
+            for instr in kernel.instructions
+            if instr.op is LinearOp.REDUCE_INIT and instr.accumulator is not None
+        }
+        self.handlers = {
+            LinearOp.LOOP_BEGIN: self._render_loop_begin,
+            LinearOp.LOOP_END: self._render_loop_end,
+            LinearOp.CONST: self._render_const,
+            LinearOp.CAST: self._render_cast,
+            LinearOp.ALU: self._render_alu,
+            LinearOp.COMPARE: self._render_compare,
+            LinearOp.SELECT: self._render_select,
+            LinearOp.LOAD: self._render_load,
+            LinearOp.STORE: self._render_store,
+            LinearOp.ASSERT: self._render_assert,
+            LinearOp.REDUCE_INIT: self._render_reduce_init,
+            LinearOp.REDUCE_UPDATE: self._render_reduce_update,
+            LinearOp.REDUCE_FINAL: self._render_reduce_final,
+            LinearOp.ARG_REDUCE_INIT: self._render_arg_reduce_init,
+            LinearOp.ARG_REDUCE_UPDATE: self._render_arg_reduce_update,
+            LinearOp.ARG_REDUCE_FINAL: self._render_arg_reduce_final,
+        }
+        self.rejected = {
+            LinearOp.PROGRAM_ID: "scalar ABI has no program-grid argument",
+            LinearOp.IOTA: "lane-shaped values have no scalar representation",
+            LinearOp.BROADCAST: "scalar backend has no lane value",
+            LinearOp.REDUCE_AXIS: "lane-axis reduction has no scalar representation",
+            LinearOp.ARG_REDUCE_AXIS: "lane-axis reduction has no scalar representation",
+        }
+
+    def _helper(self, name: str) -> None:
+        self.writer.helper(name, HELPER_SOURCES[name])
+
+    def line(self, text: str = "") -> None:
+        self.writer.line(text)
+
+    def _expr(self, value_id: int) -> str:
+        return self.values[value_id]
+
+    def _dtype(self, value_id: int) -> np.dtype:
+        return self.types[value_id]
+
+    def _register_buffer(self, buffer_id: int, dtype: np.dtype) -> None:
+        previous = self.buffers.get(buffer_id)
+        if previous is not None and previous != dtype:
+            _cap(f"buffer {buffer_id}", "inconsistent access dtypes")
+        self.buffers[buffer_id] = np.dtype(dtype)
+
+    def _memory_proof(self, instr: LinearInstr, attrs: LoadAttrs | StoreAttrs) -> LinearMemoryProof:
+        proof = self.proofs.get(instr.id)
+        if proof is None:
+            _cap(instr.op, "memory access has no conservative producer bounds proof")
+        assert proof is not None
+        if proof.buffer_id != attrs.buffer_id or proof.bounds is not attrs.bounds:
+            _cap(instr.op, "memory access proof does not match buffer or bounds policy")
+        if proof.extent > _I64_MAX:
+            _cap(instr.op, "buffer element extent does not fit the scalar pointer ABI")
+        previous_extent = self.buffer_extents.get(proof.buffer_id)
+        if previous_extent is not None and previous_extent != proof.extent:
+            _cap(instr.op, "buffer has inconsistent producer extents")
+        self.buffer_extents[proof.buffer_id] = proof.extent
+        if attrs.bounds.name == "ERROR" and proof.kind not in {
+            MemoryProofKind.ERROR_ASSERT,
+            MemoryProofKind.SCHEDULE_BOUNDS,
+        }:
+            _cap(instr.op, "ERROR access proof is not an assert or schedule proof")
+        if attrs.bounds.name == "CLAMP" and proof.kind is not MemoryProofKind.CLAMP_OFFSET:
+            _cap(instr.op, "CLAMP access lacks a producer-clamped offset proof")
+        if attrs.bounds.name == "IGNORE" and (
+            proof.kind is not MemoryProofKind.IGNORE_MASK or not attrs.has_mask
+        ):
+            _cap(instr.op, "IGNORE access lacks a producer mask proof")
+        return proof
+
+    def _memory_offset(self, instr: LinearInstr, value_id: int) -> tuple[str, np.dtype]:
+        dtype = self._dtype(value_id)
+        if dtype.kind not in {"i", "u"}:
+            _cap(instr.op, "memory offset must be an integer scalar")
+        name = f"offset_{instr.id}"
+        ctype = "uint64_t" if dtype.kind == "u" else "int64_t"
+        self.line(f"{ctype} {name} = ({ctype})({self._expr(value_id)});")
+        return name, dtype
+
+    def _parallel_memory(self, instr: LinearInstr) -> bool:
+        return self.parallelized and self.parallel_facts is not None and instr.id in self.parallel_facts.memory_instruction_ids
+
+    @staticmethod
+    def _memory_valid(offset: str, dtype: np.dtype, extent: str) -> str:
+        if dtype.kind == "u":
+            return f"({offset} < {extent})"
+        return f"({offset} >= INT64_C(0) && {offset} < {extent})"
+
+    def _check_select_dependencies(self) -> None:
+        """Reject trapping work which linear SSA would otherwise evaluate eagerly."""
+        visited: set[int] = set()
+
+        def walk(value_id: int) -> None:
+            if value_id in visited:
+                return
+            visited.add(value_id)
+            instr = self.producers.get(value_id)
+            if instr is None:
+                return
+            if instr.op is LinearOp.ALU and isinstance(instr.attrs, ALUAttrs):
+                dtype = instr.result.type.dtype if instr.result is not None else np.dtype(np.int64)
+                if instr.attrs.op in {ALUOp.DIV, ALUOp.MOD} and dtype.kind in {"i", "u"}:
+                    divisor = self.constants.get(instr.operands[1]) if len(instr.operands) > 1 else None
+                    if divisor is None or int(cast(Any, divisor)) == 0:
+                        _cap(
+                            LinearOp.SELECT,
+                            "inactive branch depends on dynamic integer DIV/MOD",
+                        )
+            if instr.op is LinearOp.CAST and instr.result is not None and instr.operands:
+                source = self.producers.get(instr.operands[0])
+                source_dtype = source.result.type.dtype if source and source.result else None
+                if source_dtype is not None and source_dtype.kind == "f" and instr.result.type.dtype.kind in {"i", "u"}:
+                    _cap(LinearOp.SELECT, "inactive branch depends on a checked floating-to-integer CAST")
+            if instr.op is LinearOp.LOAD and isinstance(instr.attrs, LoadAttrs):
+                proof = self._memory_proof(instr, instr.attrs)
+                if not instr.attrs.has_mask:
+                    _cap(LinearOp.SELECT, "inactive branch depends on an unpredicated LOAD")
+                if instr.attrs.bounds is not BoundsPolicy.IGNORE or proof.kind is not MemoryProofKind.IGNORE_MASK:
+                    _cap(LinearOp.SELECT, "inactive branch depends on an ERROR/CLAMP masked LOAD")
+            for operand in instr.operands:
+                walk(operand)
+
+        for instr in self.kernel.instructions:
+            if instr.op is LinearOp.SELECT and len(instr.operands) == 3:
+                walk(instr.operands[1])
+                walk(instr.operands[2])
+
+    def _cast_expr(self, expression: str, source: np.dtype, destination: np.dtype) -> str:
+        source, destination = np.dtype(source), np.dtype(destination)
+        if source == destination:
+            return expression
+        if destination.kind == "b":
+            return f"((uint8_t)(({expression}) != 0))"
+        if source.kind == "f" and destination.kind == "i":
+            bits = destination.itemsize * 8
+            self._helper(f"float_to_i{bits}")
+            return f"float_to_i{bits}((double)({expression}), &status)"
+        if source.kind == "f" and destination.kind == "u":
+            bits = destination.itemsize * 8
+            self._helper(f"float_to_u{bits}")
+            return f"float_to_u{bits}((double)({expression}), &status)"
+        return f"(({_ctype(destination)})({expression}))"
+
+    def _alu_expr(self, op: ALUOp, dtype: np.dtype, args: tuple[str, ...]) -> str:
+        dtype = np.dtype(dtype)
+        ctype = _ctype(dtype)
+        if dtype.kind in {"i", "u"}:
+            if op in {ALUOp.ADD, ALUOp.SUB, ALUOp.MUL, ALUOp.NEG, ALUOp.DIV, ALUOp.MOD}:
+                if op in {ALUOp.DIV, ALUOp.MOD}:
+                    if dtype.kind == "i":
+                        name = "floor_i64" if op is ALUOp.DIV else "mod_i64"
+                        self._helper(name)
+                        return f"(({ctype}){name}((int64_t)({args[0]}), (int64_t)({args[1]}), &status))"
+                    name = "udiv_u64" if op is ALUOp.DIV else "umod_u64"
+                    self._helper(name)
+                    return f"(({ctype}){name}((uint64_t)({args[0]}), (uint64_t)({args[1]}), &status))"
+                if op is ALUOp.NEG:
+                    return f"(({ctype})(-({args[0]})))"
+                symbol = _BINARY_SYMBOLS[op]
+                return f"(({ctype})(({args[0]}) {symbol} ({args[1]})))"
+            if op is ALUOp.MAXIMUM:
+                return f"(({args[0]} < {args[1]}) ? {args[1]} : {args[0]})"
+            if op is ALUOp.MINIMUM:
+                return f"(({args[0]} < {args[1]}) ? {args[0]} : {args[1]})"
+        if dtype.kind == "b":
+            symbol = {ALUOp.MAXIMUM: "||", ALUOp.MINIMUM: "&&"}.get(op)
+            if symbol:
+                return f"((uint8_t)(({args[0]}) {symbol} ({args[1]})))"
+        if dtype.kind == "f":
+            widened = dtype == F16
+            math_width = 4 if widened or dtype == F32 else 8
+            values = tuple(f"((float){arg})" for arg in args) if widened else args
+            helper = _FLOAT_HELPERS[math_width].get(op)
+            if helper:
+                self._helper(helper)
+                expression = f"{helper}({values[0]}, {values[1]})"
+                return f"((_Float16){expression})" if widened else expression
+            if op is ALUOp.RSQRT:
+                function = "sqrtf" if math_width == 4 else "sqrt"
+                expression = f"(1.0{'f' if math_width == 4 else ''} / {function}({values[0]}))"
+            else:
+                function = _FLOAT_FUNCTIONS[math_width].get(op)
+                symbol = _BINARY_SYMBOLS.get(op)
+                expression = f"{function}({values[0]})" if function else (
+                    f"({values[0]} {symbol} {values[1]})" if symbol else f"(-({values[0]}))"
+                )
+            return f"((_Float16){expression})" if widened else expression
+        _cap(op, f"dtype {dtype.name} is not scalar-renderable")
+        raise AssertionError
+
+    def _load_expr(self, buffer_id: int, dtype: np.dtype, offset: str) -> str:
+        name = self._buffer_name(buffer_id, input_buffer=True)
+        if dtype.kind == "b":
+            return f"((uint8_t)({name}[{offset}] != 0))"
+        return f"{name}[{offset}]"
+
+    def _store_statement(self, buffer_id: int, dtype: np.dtype, offset: str, value: str) -> str:
+        name = self._buffer_name(buffer_id, input_buffer=False)
+        if dtype.kind == "b":
+            return f"{name}[{offset}] = (uint8_t)(({value}) != 0);"
+        return f"{name}[{offset}] = {value};"
+
+    def _buffer_name(self, buffer_id: int, *, input_buffer: bool) -> str:
+        role = "in" if input_buffer else "out"
+        return f"{role}_{buffer_id}"
+
+    def _value_declaration(self, result: Result, expression: str) -> None:
+        dtype = np.dtype(result.type.dtype)
+        ctype = _scalar_type(result.type, "SSA")
+        self.types[result.id] = dtype
+        self.values[result.id] = f"v_{result.id}"
+        self.line(f"{ctype} v_{result.id} = {expression};")
+        if not self.parallelized:
+            self.line("if (status != 0) return status;")
+
+    def render_instruction(self, instr: LinearInstr) -> None:
+        op = instr.op
+        if instr.result is not None:
+            _scalar_type(instr.result.type, op)
+        handler = self.handlers.get(op)
+        if handler is not None:
+            handler(instr)
+            return
+        if op in self.rejected:
+            _cap(op, self.rejected[op])
+        _cap(op, "renderer dispatch is incomplete")
+
+    def _render_loop_begin(self, instr: LinearInstr) -> None:
+        attrs = instr.attrs
+        assert isinstance(attrs, LoopBeginAttrs) and instr.result is not None
+        if not all(-(2**63) <= value < 2**63 for value in (attrs.start, attrs.stop, attrs.step)):
+            _cap(instr.op, "loop bounds must fit the scalar C control type")
+        dtype = np.dtype(instr.result.type.dtype)
+        info = np.iinfo(dtype)
+        low = attrs.start if attrs.step > 0 else attrs.stop + 1
+        high = attrs.stop - 1 if attrs.step > 0 else attrs.start
+        if low < info.min or high > info.max:
+            _cap(instr.op, f"loop induction range does not fit {dtype.name}")
+        control = f"loop_{self.loop_counter}"
+        self.loop_counter += 1
+        start, stop, step = map(_c_i64_literal, (attrs.start, attrs.stop, attrs.step))
+        condition = f"{control} < {stop}" if attrs.step > 0 else f"{control} > {stop}"
+        parallel = self.parallelized and attrs.parallel_candidate
+        if parallel:
+            update = f"{control}++"
+        elif attrs.step > 0:
+            update = f"({control} > INT64_MAX - {step} ? {stop} : {control} + {step})"
+        else:
+            update = f"({control} < INT64_MIN - {step} ? {stop} : {control} + {step})"
+        if parallel:
+            self.line("#pragma omp parallel for")
+        header = f"for (int64_t {control} = {start}; {condition}; {update if parallel else f'{control} = {update}'})"
+        self.line(f"{header} {{")
+        self.writer.indent += 1
+        self.types[instr.result.id] = dtype
+        self.values[instr.result.id] = f"(({_ctype(dtype)}){control})"
+
+    def _render_loop_end(self, instr: LinearInstr) -> None:
+        del instr
+        self.writer.indent -= 1
+        self.line("}")
+
+    def _render_const(self, instr: LinearInstr) -> None:
+        attrs = instr.attrs
+        assert isinstance(attrs, ConstAttrs) and instr.result is not None
+        self._value_declaration(instr.result, _literal(attrs.value, instr.result.type.dtype))
+
+    def _render_cast(self, instr: LinearInstr) -> None:
+        attrs = instr.attrs
+        assert isinstance(attrs, CastAttrs) and instr.result is not None
+        self._value_declaration(
+            instr.result,
+            self._cast_expr(self._expr(instr.operands[0]), self._dtype(instr.operands[0]), attrs.dtype),
+        )
+
+    def _render_alu(self, instr: LinearInstr) -> None:
+        attrs = instr.attrs
+        assert isinstance(attrs, ALUAttrs) and instr.result is not None
+        self._value_declaration(
+            instr.result,
+            self._alu_expr(attrs.op, instr.result.type.dtype, tuple(self._expr(item) for item in instr.operands)),
+        )
+
+    def _render_compare(self, instr: LinearInstr) -> None:
+        attrs = instr.attrs
+        assert isinstance(attrs, CompareAttrs) and instr.result is not None
+        left, right = (self._expr(item) for item in instr.operands)
+        symbol = {CompareOp.EQ: "==", CompareOp.LT: "<", CompareOp.LE: "<=", CompareOp.GT: ">", CompareOp.GE: ">="}[attrs.op]
+        self._value_declaration(instr.result, f"((uint8_t)({left} {symbol} {right}))")
+
+    def _render_select(self, instr: LinearInstr) -> None:
+        assert isinstance(instr.attrs, NoAttrs) and instr.result is not None
+        condition, yes, no = (self._expr(item) for item in instr.operands)
+        self._value_declaration(instr.result, f"(({condition}) ? ({yes}) : ({no}))")
+
+    def _emit_memory_bounds(
+        self,
+        instr: LinearInstr,
+        attrs: LoadAttrs | StoreAttrs,
+        proof: LinearMemoryProof,
+        offset: str,
+        offset_dtype: np.dtype,
+        emit: Callable[[], None],
+        *,
+        skip_parallel_error: bool,
+    ) -> None:
+        extent = _c_i64_literal(proof.extent)
+        if proof.extent == 0 and attrs.bounds in {BoundsPolicy.ERROR, BoundsPolicy.CLAMP}:
+            self.line("return STATUS_BOUNDS;")
+            return
+        valid = self._memory_valid(offset, offset_dtype, extent)
+        if attrs.bounds is BoundsPolicy.ERROR:
+            if not (skip_parallel_error and self._parallel_memory(instr)):
+                self.line(f"if (!{valid}) return STATUS_BOUNDS;")
+            emit()
+        elif attrs.bounds is BoundsPolicy.CLAMP:
+            if offset_dtype.kind == "u":
+                self.line(f"if ({offset} >= {extent}) {offset} = {extent} - INT64_C(1);")
+            else:
+                self.line(f"if ({offset} < INT64_C(0)) {offset} = INT64_C(0);")
+                self.line(f"if ({offset} >= {extent}) {offset} = {extent} - INT64_C(1);")
+            emit()
+        elif attrs.bounds is BoundsPolicy.IGNORE:
+            with self.writer.block(f"if ({valid})"):
+                emit()
+        else:
+            _cap(instr.op, "unsupported memory bounds policy")
+
+    def _memory_access(
+        self,
+        instr: LinearInstr,
+        attrs: LoadAttrs | StoreAttrs,
+        *,
+        load: bool,
+    ) -> None:
+        result = instr.result
+        if load:
+            assert result is not None
+        proof = self._memory_proof(instr, attrs)
+        dtype = np.dtype(result.type.dtype) if load and result is not None else self._dtype(instr.operands[1])
+        self._register_buffer(attrs.buffer_id, dtype)
+        self.line(f"/* {'LOAD' if load else 'STORE'} bounds={attrs.bounds.name}: flat offset/predicate are authoritative IR values */")
+        offset, offset_dtype = self._memory_offset(instr, instr.operands[0])
+        value = self._expr(instr.operands[1]) if not load else ""
+
+        def emit() -> None:
+            if load:
+                self.line(f"v_{result.id} = {self._load_expr(attrs.buffer_id, dtype, offset)};")  # type: ignore[union-attr]
+            else:
+                self.line(self._store_statement(attrs.buffer_id, dtype, offset, value))
+
+        if load:
+            initial = (
+                self._expr(instr.operands[2])
+                if attrs.has_mask
+                else _literal(False if dtype.kind == "b" else 0, dtype)
+            )
+            self.types[result.id] = dtype  # type: ignore[union-attr]
+            self.values[result.id] = f"v_{result.id}"  # type: ignore[union-attr]
+            self.line(f"{_ctype(dtype)} v_{result.id} = {initial};")  # type: ignore[union-attr]
+
+        def emit_access() -> None:
+            self._emit_memory_bounds(
+                instr,
+                attrs,
+                proof,
+                offset,
+                offset_dtype,
+                emit,
+                skip_parallel_error=not load or not attrs.has_mask,
+            )
+
+        if attrs.has_mask:
+            mask = self._expr(instr.operands[1] if load else instr.operands[2])
+            with self.writer.block(f"if ({mask})"):
+                emit_access()
+        else:
+            emit_access()
+            if load and not self.parallelized:
+                self.line("if (status != 0) return status;")
+
+    def _render_load(self, instr: LinearInstr) -> None:
+        attrs = instr.attrs
+        assert isinstance(attrs, LoadAttrs) and instr.result is not None
+        self._memory_access(instr, attrs, load=True)
+
+    def _render_store(self, instr: LinearInstr) -> None:
+        attrs = instr.attrs
+        assert isinstance(attrs, StoreAttrs)
+        self._memory_access(instr, attrs, load=False)
+
+    def _render_assert(self, instr: LinearInstr) -> None:
+        self.line(f"if (!({self._expr(instr.operands[0])})) return STATUS_ASSERT;")
+
+    def _render_reduce_init(self, instr: LinearInstr) -> None:
+        attrs = instr.attrs
+        assert isinstance(attrs, ReduceInitAttrs) and instr.accumulator is not None
+        dtype = reduction_accumulator_dtype(attrs.value_type.dtype)
+        _check_dtype(dtype, instr.op.name)
+        name = f"acc_{instr.accumulator}"
+        self.accumulators[instr.accumulator] = (name,)
+        self.line(f"{_ctype(dtype)} {name} = {_literal(attrs.identity, dtype)};")
+
+    def _render_reduce_update(self, instr: LinearInstr) -> None:
+        assert instr.accumulator is not None
+        name = self.accumulators[instr.accumulator][0]
+        source = self._dtype(instr.operands[0])
+        init = self.reduce_defs[instr.accumulator]
+        assert isinstance(init.attrs, ReduceInitAttrs)
+        accumulator_dtype = reduction_accumulator_dtype(source)
+        candidate = self._cast_expr(self._expr(instr.operands[0]), source, accumulator_dtype)
+        op = ALUOp.ADD if init.attrs.op is ReduceOp.SUM else ALUOp.MAXIMUM
+        self.line(f"{name} = {self._alu_expr(op, accumulator_dtype, (name, candidate))};")
+        self.line("if (status != 0) return status;")
+
+    def _render_reduce_final(self, instr: LinearInstr) -> None:
+        assert instr.accumulator is not None and instr.result is not None
+        name = self.accumulators[instr.accumulator][0]
+        init = self.reduce_defs[instr.accumulator]
+        assert isinstance(init.attrs, ReduceInitAttrs)
+        self._value_declaration(instr.result, self._cast_expr(name, reduction_accumulator_dtype(init.attrs.value_type.dtype), instr.result.type.dtype))
+
+    def _render_arg_reduce_init(self, instr: LinearInstr) -> None:
+        attrs = instr.attrs
+        assert isinstance(attrs, ArgReduceInitAttrs) and instr.accumulator is not None
+        dtype = reduction_accumulator_dtype(attrs.value_type.dtype)
+        _check_dtype(dtype, instr.op.name)
+        value_name, index_name = f"arg_{instr.accumulator}_value", f"arg_{instr.accumulator}_index"
+        self.accumulators[instr.accumulator] = (value_name, index_name)
+        self.line(f"{_ctype(dtype)} {value_name} = {_literal(attrs.value_identity, dtype)};")
+        self.line(f"{_ctype(attrs.index_type.dtype)} {index_name} = {_literal(attrs.index_identity, attrs.index_type.dtype)};")
+
+    def _render_arg_reduce_update(self, instr: LinearInstr) -> None:
+        assert instr.accumulator is not None
+        value_name, index_name = self.accumulators[instr.accumulator]
+        source = self._dtype(instr.operands[0])
+        dtype = reduction_accumulator_dtype(source)
+        candidate = self._cast_expr(self._expr(instr.operands[0]), source, dtype)
+        with self.writer.block(f"if ({candidate} > {value_name})"):
+            self.line(f"{value_name} = {candidate};")
+            self.line(f"{index_name} = {self._expr(instr.operands[1])};")
+        self.line("if (status != 0) return status;")
+
+    def _render_arg_reduce_final(self, instr: LinearInstr) -> None:
+        assert instr.accumulator is not None and instr.result is not None
+        self._value_declaration(instr.result, self.accumulators[instr.accumulator][1])
+
+    def source(self, symbol: str) -> str:
+        writer = _CWriter()
+        writer.preamble_line(
+            "/* c-scalar-v1; source_identity=__SOURCE_ID__ */"
+        )
+        for include in ("stdint.h", "stdbool.h", "stddef.h", "limits.h", "math.h"):
+            writer.include(include)
+        if self.parallelized:
+            writer.include("omp.h")
+        for name, value in (
+            ("STATUS_OK", str(C_STATUS_OK)),
+            ("STATUS_ASSERT", str(C_STATUS_ASSERT)),
+            ("STATUS_DIV0", str(C_STATUS_DIVIDE_BY_ZERO)),
+            ("STATUS_CAST", str(C_STATUS_CAST)),
+            ("STATUS_BOUNDS", str(C_STATUS_BOUNDS)),
+        ):
+            writer.declaration(f"#define {name} {value}")
+        for name, source in self.writer.helpers.items():
+            writer.helper(name, source)
+        writer.line(f"int32_t {symbol}(void *const buffers[]) {{")
+        writer.indent = 1
+        writer.line("int32_t status = STATUS_OK;")
+        for buffer_ids, input_buffer, index_offset in (
+            (self.kernel.input_buffer_ids, True, 0),
+            (self.kernel.output_buffer_ids, False, len(self.kernel.input_buffer_ids)),
+        ):
+            for index, buffer_id in enumerate(buffer_ids):
+                dtype = self.buffers.get(buffer_id)
+                if dtype is None:
+                    continue
+                storage = "_Float16" if dtype == F16 else _ctype(dtype)
+                qualifier = "const " if input_buffer else ""
+                name = self._buffer_name(buffer_id, input_buffer=input_buffer)
+                writer.line(
+                    f"{qualifier}{storage} *{name} = ({qualifier}{storage} *)buffers[{index_offset + index}];"
+                )
+        writer.extend(self.writer.lines)
+        writer.line("return status;")
+        writer.line("}")
+        return writer.render()
+
+
+def render_c_kernel(kernel: LinearKernelIR) -> RenderedCKernel:
+    """Validate and deterministically render one scalar ``LinearKernelIR``.
+
+    OpenMP is a fixed property of this Linux backend; the pragma is emitted
+    only for a schedule-marked parallel candidate.
+    """
+    validate_linear_kernel(kernel)
+    renderer = _Renderer(kernel)
+    renderer._check_select_dependencies()
+    for instr in kernel.instructions:
+        renderer.render_instruction(instr)
+    for buffer_id in (*kernel.input_buffer_ids, *kernel.output_buffer_ids):
+        if buffer_id not in renderer.buffers:
+            _cap(f"buffer {buffer_id}", "dtype cannot be inferred from any LOAD/STORE access")
+    body = renderer.source("kernel___SYMBOL__")
+    canonical_ir = json.dumps(
+        {"kernel": _canonical(kernel)},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    identity_payload = (ABI_VERSION + "\n" + canonical_ir + "\n" + body).encode("utf-8")
+    digest = hashlib.sha256(identity_payload).hexdigest()
+    symbol = f"kernel_{digest[:16]}"
+    source = body.replace("kernel___SYMBOL__", symbol).replace("__SOURCE_ID__", digest)
+    # Include a canonical IR digest in metadata without making the symbol
+    # depend on its own final spelling.
+    input_metadata = tuple(
+        CBufferMetadata(item, cast(np.dtype, renderer.buffers[item]), renderer.buffer_extents[item])
+        for item in kernel.input_buffer_ids
+    )
+    output_metadata = tuple(
+        CBufferMetadata(item, cast(np.dtype, renderer.buffers[item]), renderer.buffer_extents[item])
+        for item in kernel.output_buffer_ids
+    )
+    return RenderedCKernel(
+        source=source,
+        symbol=symbol,
+        abi_version=ABI_VERSION,
+        input_buffers=input_metadata,
+        output_buffers=output_metadata,
+        source_identity=digest,
+        parallelized=renderer.parallelized,
+    )
+
+
+__all__ = [
+    "ABI_VERSION", "C_STATUS_OK", "C_STATUS_ASSERT", "C_STATUS_DIVIDE_BY_ZERO", "C_STATUS_CAST", "C_STATUS_BOUNDS",
+    "CCapabilityError", "CBufferMetadata", "RenderedCKernel", "render_c_kernel",
+    "LINEAR_OP_RENDERERS", "C_ALU_DISPATCH", "C_COMPARE_DISPATCH",
+]

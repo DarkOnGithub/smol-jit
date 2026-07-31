@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import cast
 
@@ -39,10 +40,11 @@ from .schema import (
     LinearAttrs,
     LinearInstr,
     LinearKernelIR,
+    LinearMemoryProof,
     LinearOp,
-    LinearSemantics,
     LoadAttrs,
     LoopBeginAttrs,
+    MemoryProofKind,
     NoAttrs,
     ProgramIdAttrs,
     ReduceAxisAttrs,
@@ -79,6 +81,14 @@ _SOURCE_COMPARE: dict[ExprOp, CompareOp] = {
 }
 
 
+def _buffer_extent(buffer: object) -> int:
+    """Return the exact flat element count carried by a scheduled buffer."""
+    shape = tuple(getattr(buffer, "shape", ()))
+    if any(type(dim) is not int or dim < 0 for dim in shape):
+        raise ValueError("linearization requires a non-negative scheduled buffer shape")
+    return math.prod(shape) if shape else 1
+
+
 @dataclass(slots=True)
 class _ReductionWork:
     expression: SourceExpr
@@ -106,6 +116,7 @@ class _Linearizer:
             binding.range_id: binding for binding in scheduled.bindings
         }
         self.instructions: list[LinearInstr] = []
+        self.memory_proofs: list[LinearMemoryProof] = []
         self.next_instruction_id = 0
         self.next_value_id = 0
         self.next_accumulator_id = 0
@@ -595,17 +606,18 @@ class _Linearizer:
             predicate = self._and(predicate, self._lower_expr(load.predicate, active))
         tail = self._tail_for(load.indices)
         predicate = self._and(predicate, tail)
+        guard_instruction_id: int | None = None
         if bounds is not None:
             assertion = bounds if predicate is None else self._or(self._not(predicate), bounds)
             self._emit(LinearOp.ASSERT, None, (assertion,), NoAttrs())
+            guard_instruction_id = self.instructions[-1].id
         memory_mask = predicate
-        linear_bounds = (
-            BoundsPolicy.CLAMP
-            if has_clamp
-            else BoundsPolicy.ERROR
-            if bounds is not None or tail is None
-            else BoundsPolicy.IGNORE
-        )
+        if has_clamp:
+            linear_bounds = BoundsPolicy.CLAMP
+        elif bounds is not None or tail is None:
+            linear_bounds = BoundsPolicy.ERROR
+        else:
+            linear_bounds = BoundsPolicy.IGNORE
         has_mask = memory_mask is not None
         result_type = ValueType(expression.dtype, self.value_types[offset].shape)
         operands = [offset]
@@ -613,23 +625,46 @@ class _Linearizer:
             assert memory_mask is not None
             operands.append(memory_mask)
             operands.append(self._zero(expression.dtype, result_type.shape))
+        input_buffer_id = self._buffer_id(
+            load.buffer,
+            self.source.inputs,
+            self.scheduled.input_buffer_ids,
+            "input",
+        )
+        input_extent = _buffer_extent(load.buffer)
         result = self._emit(
             LinearOp.LOAD,
             result_type,
             tuple(operands),
             LoadAttrs(
-                self._buffer_id(
-                    load.buffer,
-                    self.source.inputs,
-                    self.scheduled.input_buffer_ids,
-                    "input",
-                ),
+                input_buffer_id,
                 linear_bounds,
                 has_mask,
                 has_mask,
             ),
         )
         assert result is not None
+        memory_instruction_id = self.instructions[-1].id
+        if linear_bounds is BoundsPolicy.CLAMP:
+            proof_kind = MemoryProofKind.CLAMP_OFFSET
+        elif linear_bounds is BoundsPolicy.ERROR and bounds is not None:
+            proof_kind = MemoryProofKind.ERROR_ASSERT
+        elif linear_bounds is BoundsPolicy.ERROR:
+            proof_kind = MemoryProofKind.SCHEDULE_BOUNDS
+        elif linear_bounds is BoundsPolicy.IGNORE:
+            proof_kind = MemoryProofKind.IGNORE_MASK
+        else:
+            proof_kind = MemoryProofKind.SCHEDULE_BOUNDS
+        self.memory_proofs.append(
+            LinearMemoryProof(
+                memory_instruction_id,
+                input_buffer_id,
+                linear_bounds,
+                proof_kind,
+                input_extent,
+                guard_instruction_id if proof_kind is MemoryProofKind.ERROR_ASSERT else None,
+            )
+        )
         return result
 
     def _lower_store(self, store: SourceStore) -> None:
@@ -667,10 +702,19 @@ class _Linearizer:
             )
             operands = (offset, value, mask)
         self._emit(LinearOp.STORE, None, operands, attrs)
+        self.memory_proofs.append(
+            LinearMemoryProof(
+                self.instructions[-1].id,
+                attrs.buffer_id,
+                attrs.bounds,
+                MemoryProofKind.IGNORE_MASK if mask is not None else MemoryProofKind.SCHEDULE_BOUNDS,
+                _buffer_extent(store.output),
+            )
+        )
 
     def _begin_loop(self, axis_id: int) -> _LinearLoopFrame:
         axis = self.axis_by_id[axis_id]
-        attrs = LoopBeginAttrs(axis_id, 0, axis.extent, 1)
+        attrs = LoopBeginAttrs(axis_id, 0, axis.extent, 1, axis.parallel_candidate)
         result = self._emit(
             LinearOp.LOOP_BEGIN, ValueType(np.dtype(np.int64)), (), attrs
         )
@@ -920,7 +964,7 @@ class _Linearizer:
             self.scheduled.output_buffer_ids,
             len(program_axes),
             tuple(self.instructions),
-            LinearSemantics(),
+            tuple(self.memory_proofs),
         )
         result.validate()
         return result

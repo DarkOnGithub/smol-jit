@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from core import Tensor
+from core.tensor import where
 
 from _schedule_kernel_helpers import (
     nested_for_axis_ids,
@@ -36,6 +37,39 @@ def test_c_policy_is_serial_and_feeds_the_common_body_scheduler() -> None:
     scheduled.validate_scheduled_kernel(ir)
     assert nested_for_axis_ids(ir.body) == tuple(axis.id for axis in plan.axes)
     assert statements_of_type(ir, scheduled.WriteStore) == (scheduled.WriteStore(0),)
+
+
+def test_c_policy_marks_only_a_direct_positive_one_dimensional_output_loop() -> None:
+    source = Tensor.input("c_policy_candidate", (16,), dtype="float32")
+    plan = CSchedulePolicy().plan_axes(single_kernel(source + 1))
+    assert tuple(axis.parallel_candidate for axis in plan.axes) == (True,)
+    assert plan.axes[0].binding is scheduled.AxisBinding.SERIAL
+
+
+@pytest.mark.parametrize("value", [
+    Tensor.input("c_policy_unsafe_2d", (2, 8), dtype="float32") + 1,
+    Tensor.input("c_policy_unsafe_scalar", (), dtype="float32") + 1,
+    Tensor.input("c_policy_unsafe_reduce", (2, 8), dtype="float32").sum(1),
+])
+def test_c_policy_keeps_unsafe_shapes_and_reductions_serial(value) -> None:
+    plan = CSchedulePolicy().plan_axes(single_kernel(value))
+    assert all(not axis.parallel_candidate for axis in plan.axes)
+
+
+def test_c_policy_rejects_predicated_and_gathered_accesses_as_candidates() -> None:
+    left = Tensor.input("c_policy_predicate_left", (8,), dtype="float32")
+    right = Tensor.input("c_policy_predicate_right", (8,), dtype="float32")
+    predicate = Tensor.input("c_policy_predicate_mask", (8,), dtype="bool")
+    assert all(
+        not axis.parallel_candidate
+        for axis in CSchedulePolicy().plan_axes(single_kernel(where(predicate, left, right))).axes
+    )
+    data = Tensor.input("c_policy_gather_data", (8, 4), dtype="float32")
+    indices = Tensor.input("c_policy_gather_indices", (8,), dtype="int64")
+    assert all(
+        not axis.parallel_candidate
+        for axis in CSchedulePolicy().plan_axes(single_kernel(data.gather(1, indices))).axes
+    )
 
 
 def test_c_policy_keeps_reduction_ranges_serial_and_store_after_reduction() -> None:

@@ -1,0 +1,268 @@
+from __future__ import annotations
+
+import ctypes
+import os
+import shutil
+from dataclasses import dataclass
+from typing import Any, cast
+
+import numpy as np
+import pytest
+
+from backends.c import CBackend, CBufferMetadata, CKernelResource, COptions
+from backends.c.runtime import CHostBuffer, CExecutionRuntime
+import backends.c.compiler as compiler
+from execution import LaunchError, build_execution_plan, compile_schedule, prepare
+from schedule import create_schedule, plan_memory
+from schedule.memory import MemoryArena
+
+
+def _resource(
+    callback, *, status: int = 0, extent: int = 1, parallelized: bool = False
+) -> CKernelResource:
+    function_type = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p))
+
+    def invoke(buffers):
+        if status:
+            return status
+        if extent == 0:
+            return 0
+        source = ctypes.cast(buffers[0], ctypes.POINTER(ctypes.c_float))
+        destination = ctypes.cast(buffers[1], ctypes.POINTER(ctypes.c_float))
+        destination[0] = source[0] + 1.0
+        return 0
+
+    function = function_type(invoke if callback is None else callback)
+    function.restype = ctypes.c_int32
+    function.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    resource = CKernelResource(
+        symbol="kernel_runtime",
+        input_buffers=(CBufferMetadata(0, np.dtype("float32"), extent=extent),),
+        output_buffers=(CBufferMetadata(1, np.dtype("float32"), extent=extent),),
+        compiler_identity="clang|test|native",
+        target="native",
+        config_identity=compiler._config_identity(compiler.COptions()),
+        artifact_identity="1" * 64,
+        callable=function,
+        source="#pragma omp parallel for\n" if parallelized else "",
+        parallelized=parallelized,
+    )
+    return resource
+
+
+@dataclass
+class Exporter:
+    data: object
+    shape: tuple[int, ...] = (1,)
+    dtype: object = np.dtype("float32")
+    device: str = "cpu"
+    memory_space: str = "cpu"
+
+    @property
+    def nbytes(self) -> int:
+        return memoryview(cast(Any, self.data)).nbytes
+
+
+@dataclass
+class ClaimedExporter:
+    data: object
+    claimed_nbytes: int
+    shape: tuple[int, ...] = (1,)
+    dtype: object = np.dtype("float32")
+    device: str = "cpu"
+    memory_space: str = "cpu"
+
+    @property
+    def nbytes(self) -> int:
+        return self.claimed_nbytes
+
+
+@dataclass
+class SizeOnlyExporter:
+    data: object
+    size_bytes: int
+    shape: tuple[int, ...] = (1,)
+    dtype: object = np.dtype("float32")
+    device: str = "cpu"
+    memory_space: str = "cpu"
+
+
+def test_launch_accepts_readonly_ndarray_and_preserves_output_order() -> None:
+    runtime = CExecutionRuntime()
+    resource = _resource(None)
+    source = np.array([2.0], dtype=np.float32)
+    source.flags.writeable = False
+    destination = np.zeros(1, dtype=np.float32)
+    runtime.launch(resource, (source, destination))
+    assert destination[0] == pytest.approx(3.0)
+    resource.clear()
+
+
+def test_generic_exporter_requires_canonical_nbytes_metadata() -> None:
+    runtime = CExecutionRuntime()
+    resource = _resource(None)
+    with pytest.raises(TypeError, match="nbytes"):
+        runtime.launch(
+            resource,
+            (SizeOnlyExporter(np.zeros(1, dtype=np.float32), 4), np.zeros(1, dtype=np.float32)),
+        )
+    resource.clear()
+
+
+def test_parallelized_kernel_rejects_input_output_alias_before_native_call() -> None:
+    called = []
+
+    def callback(_buffers):
+        called.append(True)
+        return 0
+
+    runtime = CExecutionRuntime()
+    resource = _resource(callback, parallelized=True)
+    values = np.array([2.0], dtype=np.float32)
+    with pytest.raises(ValueError, match="input/output"):
+        runtime.launch(resource, (values, values))
+    assert called == []
+    resource.clear()
+
+
+def test_launch_accepts_zero_copy_generic_readonly_exporter_and_rejects_output() -> None:
+    runtime = CExecutionRuntime()
+    resource = _resource(None)
+    source_array = np.array([4.0], dtype=np.float32)
+    source_array.flags.writeable = False
+    source = Exporter(source_array)
+    destination = np.zeros(1, dtype=np.float32)
+    runtime.launch(resource, (source, destination))
+    assert destination[0] == pytest.approx(5.0)
+    with pytest.raises(ValueError, match="read-only|writable"):
+        runtime.launch(resource, (source, source))
+    resource.clear()
+
+
+def test_launch_rejects_noncontiguous_wrong_dtype_and_bad_device() -> None:
+    runtime = CExecutionRuntime()
+    resource = _resource(None, extent=2)
+    with pytest.raises(ValueError, match="C-contiguous"):
+        runtime.launch(resource, (np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)[::2], np.zeros(2, np.float32)))
+    with pytest.raises(ValueError, match="dtype"):
+        runtime.launch(resource, (np.zeros(2, dtype=np.float64), np.zeros(2, np.float32)))
+    with pytest.raises(ValueError, match="device"):
+        runtime.launch(resource, (Exporter(np.zeros(2, np.float32), shape=(2,), device="gpu"), np.zeros(2, np.float32)))
+    resource.clear()
+
+
+def test_generic_exporter_claimed_span_cannot_overstate_actual_span_or_copy() -> None:
+    runtime = CExecutionRuntime()
+    resource = _resource(None)
+    readonly = np.array([1.0], dtype=np.float32)
+    readonly.flags.writeable = False
+    for data in (readonly, bytearray(4)):
+        claimed = ClaimedExporter(data, shape=(1,), claimed_nbytes=8)
+        with pytest.raises(ValueError, match="nbytes|span"):
+            runtime.launch(resource, (claimed, np.zeros(1, np.float32)))
+        with pytest.raises(ValueError, match="nbytes|span"):
+            runtime.copy(
+                claimed,
+                np.zeros(1, np.float32),
+                source_offset=0,
+                destination_offset=0,
+                nbytes=0,
+            )
+    resource.clear()
+
+
+def test_zero_byte_generic_buffers_use_the_process_sentinel() -> None:
+    runtime = CExecutionRuntime()
+    resource = _resource(None, extent=0)
+    readonly = np.empty(0, dtype=np.float32)
+    readonly.flags.writeable = False
+    writable = ClaimedExporter(bytearray(), shape=(0,), claimed_nbytes=0)
+    runtime.launch(resource, (readonly, writable))
+    runtime.copy(writable, np.empty(0, dtype=np.float32), source_offset=0, destination_offset=0, nbytes=0)
+    runtime.copy(readonly, np.empty(0, dtype=np.float32), source_offset=0, destination_offset=0, nbytes=0)
+    resource.clear()
+
+
+def test_status_and_ctypes_failures_translate_to_launch_error() -> None:
+    runtime = CExecutionRuntime()
+    failing = _resource(None, status=7)
+    with pytest.raises(LaunchError) as caught:
+        runtime.launch(failing, (np.zeros(1, np.float32), np.zeros(1, np.float32)))
+    assert caught.value.status == 7
+    failing.clear()
+
+    class FailingCallable:
+        restype = ctypes.c_int32
+        argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+
+        def __call__(self, _args):
+            raise RuntimeError("ctypes dispatch failure")
+
+    bad = _resource(None)
+    object.__setattr__(bad, "callable", FailingCallable())
+    with pytest.raises(LaunchError, match="ctypes dispatch failure"):
+        runtime.launch(bad, (np.zeros(1, np.float32), np.zeros(1, np.float32)))
+    bad.clear()
+
+
+def test_arena_alignment_bounds_zero_copy_and_overlap_safe_copy() -> None:
+    runtime = CExecutionRuntime()
+    arena = runtime.allocate_arena(MemoryArena("cpu", 16, 32))
+    view = runtime.view(arena, offset=0, size_bytes=16, dtype=np.float32, shape=(4,))
+    assert isinstance(view, CHostBuffer)
+    assert view.ctypes.data % np.dtype(np.float32).alignment == 0
+    view.array[:] = [1, 2, 3, 4]
+    with pytest.raises(ValueError, match="bounds"):
+        runtime.view(arena, offset=24, size_bytes=16, dtype=np.float32, shape=(4,))
+    runtime.copy(view, view, source_offset=0, destination_offset=4, nbytes=12)
+    assert np.asarray(view).tolist() == [1, 1, 2, 3]
+    runtime.free_arena(arena)
+    with pytest.raises(ValueError, match="freed"):
+        runtime.view(arena, offset=0, size_bytes=0)
+    zero = runtime.zero_arena
+    empty = runtime.view(zero, offset=0, size_bytes=0, dtype=np.float32, shape=(0,))
+    assert isinstance(empty, CHostBuffer)
+    with pytest.raises(ValueError, match="nonzero"):
+        runtime.view(zero, offset=0, size_bytes=4)
+
+
+def test_synchronize_and_constant_binding_are_synchronous_noops() -> None:
+    runtime = CExecutionRuntime()
+    constant = np.array([1.0], dtype=np.float32)
+    assert runtime.bind_constant(constant) is constant
+    assert runtime.synchronize() is None
+
+
+@pytest.mark.skipif(shutil.which("clang") is None, reason="requires clang")
+def test_real_compile_prepare_run_repeatedly_and_clear_lifecycle() -> None:
+    from core import Tensor
+
+    source = Tensor.input("phase2_runtime_source", (2, 2), dtype="float32")
+    schedule = create_schedule(source + 1, use_cache=False)
+    memory_plan = plan_memory(schedule)
+    backend = CBackend(COptions(clang_path=shutil.which("clang")))
+    compiled = compile_schedule(schedule, backend=backend)
+    artifact = getattr(compiled[0].resource, "artifact_path", None)
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    runtime = CExecutionRuntime()
+    executable = prepare(
+        plan,
+        schedule=schedule,
+        runtime=runtime,
+        memory_plan=memory_plan,
+        compiled=compiled,
+        backend=backend,
+        constants=(),
+    )
+    try:
+        first = np.arange(4, dtype=np.float32).reshape(2, 2)
+        first.flags.writeable = False
+        output = executable.run((first,))[0]
+        assert np.asarray(output).tolist() == [[1.0, 2.0], [3.0, 4.0]]
+        second = executable.run((np.zeros((2, 2), dtype=np.float32),))[0]
+        assert np.asarray(second).tolist() == [[1.0, 1.0], [1.0, 1.0]]
+    finally:
+        executable.clear()
+        executable.clear()
+    assert artifact is not None
+    assert not os.path.exists(artifact)

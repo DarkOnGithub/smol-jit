@@ -44,7 +44,6 @@ def render_linear_kernel(kernel: LinearKernelIR) -> str:
     validate_linear_kernel(kernel)
     lines = [
         f"linear kernel inputs=[{', '.join(map(str, kernel.input_buffer_ids))}] outputs=[{', '.join(map(str, kernel.output_buffer_ids))}] program_rank={kernel.program_rank}",
-        f"  semantics integer_overflow={kernel.semantics.integer_overflow.name} floating_point={kernel.semantics.floating_point.name}",
     ]
     for instr in kernel.instructions:
         result = "" if instr.result is None else f"%{instr.result.id}:{_render_value(instr.result.type)} = "

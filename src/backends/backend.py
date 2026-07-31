@@ -94,6 +94,27 @@ class Backend(ABC):
         if device != self.device:
             raise ValueError("resource device does not agree with backend device")
 
+    def validate_compiled_program(
+        self, manifest: object, resource: object, device: DeviceLike
+    ) -> None:
+        """Validate an ordered manifest/resource pair before ownership transfer.
+
+        Backends which do not need a resource-specific manifest check inherit
+        this no-op seam; keeping the arguments opaque avoids an execution
+        package import cycle.
+        """
+        return
+
+    def build_replay(self, plan: object, compiled: object, **context: object) -> object | None:
+        """Optionally construct one backend replay resource for an execution plan."""
+        return None
+
+    def clear_replay(self, resource: object) -> None:
+        """Release an optional replay resource; the base backend owns nothing."""
+        clearer = getattr(resource, "clear", None)
+        if callable(clearer):
+            clearer()
+
     def clear(self, resource: object) -> None:
         """Release one opaque compiled resource; the base backend owns nothing."""
         return

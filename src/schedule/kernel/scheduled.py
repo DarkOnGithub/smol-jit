@@ -47,12 +47,15 @@ class ScheduledAxis:
     id: int
     extent: int
     binding: AxisBinding
+    parallel_candidate: bool = False
 
     def __post_init__(self) -> None:
         _integer(self.id, "scheduled axis id", non_negative=True)
         _integer(self.extent, f"scheduled axis {self.id} extent", non_negative=True)
         if not isinstance(self.binding, AxisBinding):
             raise TypeError(f"scheduled axis {self.id} has an invalid binding")
+        if type(self.parallel_candidate) is not bool:
+            raise TypeError(f"scheduled axis {self.id} parallel_candidate must be a bool")
 
 
 @dataclass(frozen=True, slots=True)
@@ -636,6 +639,37 @@ def _validate_axis_plan(kernel: RangeKernel, plan: AxisPlan) -> None:
     for range_id, range_ in logical.items():
         if binding_map[range_id].extent != range_.extent:
             raise ValueError(f"binding extent for range r{range_id} does not match source range")
+    _validate_parallel_candidates(kernel, plan.axes, binding_map)
+
+
+def _validate_parallel_candidates(
+    kernel: RangeKernel,
+    axes: tuple[ScheduledAxis, ...],
+    bindings: dict[int, RangeBinding],
+) -> None:
+    candidates = tuple(axis for axis in axes if axis.parallel_candidate)
+    if len(candidates) > 1:
+        raise ValueError("scheduled axis plan may contain at most one parallel candidate")
+    if not candidates:
+        return
+    candidate = candidates[0]
+    if candidate.binding is not AxisBinding.SERIAL:
+        raise ValueError("parallel candidate must retain SERIAL coordinate binding")
+    if candidate.extent <= 0:
+        raise ValueError("parallel candidate extent must be positive")
+    logical_ids = tuple(range_.id for range_ in kernel.loop_ranges)
+    if not logical_ids or candidate.id != logical_ids[0]:
+        raise ValueError("parallel candidate must be the outermost logical loop axis")
+    reduction_ids = {
+        range_.id
+        for reduction in _discover_reductions(kernel)
+        for range_ in _reduction_metadata(reduction).ranges
+    }
+    if candidate.id in reduction_ids:
+        raise ValueError("reduction axes cannot be parallel candidates")
+    binding = bindings.get(candidate.id)
+    if binding is None or candidate.id not in binding.axis_ids:
+        raise ValueError("parallel candidate must bind its logical loop axis")
 
 
 def _flatten_statements(block: Block) -> tuple[tuple[ScheduledStmt, int], ...]:
@@ -795,6 +829,7 @@ def validate_scheduled_kernel(scheduled: ScheduledKernelIR) -> None:
     for range_id, range_ in logical_ranges.items():
         if binding_map[range_id].extent != range_.extent:
             raise ValueError(f"binding extent for range r{range_id} does not match its logical range")
+    _validate_parallel_candidates(source, axes, binding_map)
 
     loop_axes = _serial_loop_axes(source, axes, binding_map)
     _validate_body(scheduled, reductions, binding_map, axis_map, loop_axes)

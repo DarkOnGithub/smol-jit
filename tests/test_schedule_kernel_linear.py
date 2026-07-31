@@ -30,13 +30,10 @@ from schedule.kernel.linear import (
     CompareAttrs,
     CompareOp,
     ConstAttrs,
-    FloatingPointPolicy,
-    IntegerOverflowPolicy,
     IotaAttrs,
     LinearInstr,
     LinearKernelIR,
     LinearOp,
-    LinearSemantics,
     LoadAttrs,
     LoopBeginAttrs,
     NoAttrs,
@@ -65,10 +62,9 @@ def ins(number, op, result, operands, attrs, accumulator=None):
     return LinearInstr(number, op, result, tuple(operands), attrs, accumulator)
 
 
-def kernel(instructions, *, inputs=(), outputs=(), rank=0, semantics=None):
+def kernel(instructions, *, inputs=(), outputs=(), rank=0):
     return LinearKernelIR(
         tuple(inputs), tuple(outputs), rank, tuple(instructions),
-        LinearSemantics() if semantics is None else semantics,
     )
 
 
@@ -357,7 +353,7 @@ def test_every_alu_variant_has_a_complete_rule_and_correct_arity(op: ALUOp) -> N
     assert rule.arity in {1, 2}
     assert rule.accepted_kinds
     assert rule.result_kind == "same"
-    assert rule.domain_behavior and rule.overflow_policy and rule.floating_point_policy
+    assert rule.domain_behavior
     assert rule.lane_wise
 
 
@@ -538,11 +534,8 @@ def test_clamp_bounds_require_positive_extent_and_match_a_load_index() -> None:
         linearize(scheduled)
 
 
-def test_semantic_policies_are_explicit_and_closed() -> None:
-    for policy in (FloatingPointPolicy.STRICT_IEEE, FloatingPointPolicy.INFERENCE_FAST):
-        kernel((), semantics=LinearSemantics(IntegerOverflowPolicy.WRAP, policy)).validate()
-    with pytest.raises((TypeError, ValueError)):
-        LinearSemantics(IntegerOverflowPolicy.WRAP, cast(Any, "fast"))
+def test_integer_wrapping_is_a_fixed_linear_contract() -> None:
+    kernel(()).validate()
 
 
 def test_reduction_accumulator_lifecycle_scope_identity_and_lane_reductions() -> None:

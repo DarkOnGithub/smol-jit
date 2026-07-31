@@ -19,16 +19,15 @@ from .schema import (
     CompareAttrs,
     CompareOp,
     ConstAttrs,
-    FloatingPointPolicy,
-    IntegerOverflowPolicy,
     IotaAttrs,
     LinearAttrs,
     LinearInstr,
     LinearKernelIR,
+    LinearMemoryProof,
     LinearOp,
-    LinearSemantics,
     LoadAttrs,
     LoopBeginAttrs,
+    MemoryProofKind,
     NoAttrs,
     ProgramIdAttrs,
     ReduceAxisAttrs,
@@ -41,17 +40,16 @@ from .schema import (
     ValueId,
     ValueType,
 )
-from .validate import validate_linear_kernel
+from .validate import LinearParallelFacts, parallel_access_facts, validate_linear_kernel
 
 __all__ = [
     "ALU_RULES", "ALU_SEMANTIC_RULES", "OP_ATTRS", "ALUAttrs", "ALUOp",
     "ALURule", "ALUSemanticRule", "AccumulatorId", "ArgReduceAxisAttrs",
     "ArgReduceInitAttrs", "BoundsPolicy", "BroadcastAttrs", "CastAttrs",
-    "CompareAttrs", "CompareOp", "ConstAttrs", "FloatingPointPolicy",
-    "IntegerOverflowPolicy", "IotaAttrs", "LinearAttrs", "LinearInstr",
-    "LinearKernelIR", "LinearOp", "LinearSemantics", "LoadAttrs",
-    "LoopBeginAttrs", "NoAttrs", "ProgramIdAttrs", "ReduceAxisAttrs",
+    "CompareAttrs", "CompareOp", "ConstAttrs", "IotaAttrs", "LinearAttrs", "LinearInstr",
+    "LinearKernelIR", "LinearOp", "LoadAttrs",
+    "LinearMemoryProof", "LoopBeginAttrs", "MemoryProofKind", "NoAttrs", "ProgramIdAttrs", "ReduceAxisAttrs",
     "ReduceInitAttrs", "ReduceOp", "Result", "ScalarLiteral", "StoreAttrs",
     "TieBreak", "ValueId", "ValueType", "linearize", "render_linear_kernel",
-    "validate_linear_kernel",
+    "LinearParallelFacts", "parallel_access_facts", "validate_linear_kernel",
 ]

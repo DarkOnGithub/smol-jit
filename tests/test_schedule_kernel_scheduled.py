@@ -8,19 +8,16 @@ import numpy as np
 import pytest
 
 from core import Tensor
-from core.tensor import where
 from schedule import create_schedule
 from schedule.kernel import resolve_buffer_ids, schedule_global
 from schedule.fusion.ir import (
     ArgReduce,
-    BoundsCheck,
     ExprFactory,
     ExprOp,
     Range,
     RangeKind,
     Reduce,
     ReduceOp,
-    Store,
     TieBreak,
 )
 
@@ -94,6 +91,41 @@ def test_records_are_immutable_and_axis_plan_is_a_policy_boundary() -> None:
     kernel = single_kernel(Tensor.input("policy_source", (8,), dtype="float32") + 1)
     with pytest.raises((ValueError, TypeError, KeyError), match="binding|range|0"):
         schedule_one(kernel, MalformedPolicy())
+
+
+def test_parallel_candidate_validation_requires_one_outer_serial_nonreduction_axis() -> None:
+    kernel = single_kernel(Tensor.input("candidate_validation", (2, 8), dtype="float32") + 1)
+    baseline = schedule_one(kernel)
+    forged_inner = replace(
+        baseline,
+        axes=tuple(
+            replace(axis, parallel_candidate=index == 1)
+            for index, axis in enumerate(baseline.axes)
+        ),
+    )
+    with pytest.raises(ValueError, match="outermost"):
+        forged_inner.validate()
+
+    forged_binding = replace(
+        baseline,
+        axes=tuple(
+            replace(
+                axis,
+                parallel_candidate=index == 0,
+                binding=AxisBinding.PROGRAM if index == 0 else axis.binding,
+            )
+            for index, axis in enumerate(baseline.axes)
+        ),
+    )
+    with pytest.raises(ValueError, match="SERIAL"):
+        forged_binding.validate()
+
+    forged_many = replace(
+        baseline,
+        axes=tuple(replace(axis, parallel_candidate=True) for axis in baseline.axes),
+    )
+    with pytest.raises(ValueError, match="at most one"):
+        forged_many.validate()
 
 
 def test_policy_contract_rejects_affine_binding_that_can_escape_without_a_mask() -> None:

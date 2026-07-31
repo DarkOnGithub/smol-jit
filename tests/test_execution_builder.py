@@ -20,7 +20,7 @@ from execution import (
 from schedule import MemoryPlan, plan_memory
 from schedule.fusion import RangeKernel
 from schedule.ir import Materialization, MaterializationReason, Schedule, SymbolicBuffer
-from schedule.kernel.linear import LinearKernelIR, LinearSemantics
+from schedule.kernel.linear import LinearKernelIR
 from schedule.kernel.scheduled import SerialSchedulePolicy
 
 
@@ -67,7 +67,7 @@ class CompileBackend:
 
 def _linear_kernels(count: int) -> tuple[LinearKernelIR, ...]:
     return tuple(
-        LinearKernelIR((), (index,), 0, (), LinearSemantics())
+        LinearKernelIR((), (index,), 0, ())
         for index in range(count)
     )
 

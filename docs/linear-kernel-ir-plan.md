@@ -20,8 +20,8 @@ fully scalar and emit canonical loops that Clang/GCC can autovectorize.
 
 The C and Triton packages may already provide scheduling policies, but their
 renderers/runtimes are later consumers. Triton is expected to generate readable
-Python `@triton.jit` source. This document preserves the common linear semantics
-without implementing either renderer.
+Python `@triton.jit` source. This document defines the common typed numeric and
+memory contract without implementing either renderer.
 
 ## Responsibilities
 
@@ -35,8 +35,7 @@ Linear IR must:
 6. Make memory masks, fallback values, and bounds behavior explicit.
 7. Expand serial reductions into accumulator lifecycle instructions.
 8. Preserve lane reductions as explicit high-level reduction instructions.
-9. Contain only numeric buffer IDs, closed attrs, primitive values, and explicit
-   semantic options.
+9. Contain only numeric buffer IDs, closed attrs, and primitive values.
 
 It must not contain:
 
@@ -159,6 +158,13 @@ class BoundsPolicy(Enum):
     ERROR = auto()
     CLAMP = auto()
     IGNORE = auto()
+
+
+class MemoryProofKind(Enum):
+    ERROR_ASSERT = auto()
+    CLAMP_OFFSET = auto()
+    IGNORE_MASK = auto()
+    SCHEDULE_BOUNDS = auto()
 ```
 
 `LinearAttrs` is a closed marker base for frozen dataclass records. Every
@@ -201,13 +207,23 @@ class LinearInstr:
     attrs: LinearAttrs
     accumulator: AccumulatorId | None = None
 
+
+@dataclass(frozen=True, slots=True)
+class LinearMemoryProof:
+    instruction_id: int
+    buffer_id: int
+    bounds: BoundsPolicy
+    kind: MemoryProofKind
+    extent: int
+    guard_instruction_id: int | None = None
+
 @dataclass(frozen=True, slots=True)
 class LinearKernelIR:
     input_buffer_ids: tuple[int, ...]
     output_buffer_ids: tuple[int, ...]
     program_rank: int
     instructions: tuple[LinearInstr, ...]
-    semantics: LinearSemantics
+    memory_proofs: tuple[LinearMemoryProof, ...] = ()
 ```
 
 Scalar values use SSA. Serial reductions additionally use explicit
@@ -217,46 +233,24 @@ may occur: `*_INIT` creates it, `*_UPDATE` and `*_FINAL` reference it, and all
 other instructions must set the field to `None`. Accumulator IDs are not SSA
 operands and never appear in `operands`.
 
-### Semantic options
+### Numeric contract
 
-Result-changing numeric policy is part of the closed IR contract, not a backend
-hint. These are the concrete Stage 1 records:
+Numeric behavior is not selected by a field on `LinearKernelIR`. Integer
+arithmetic has one fixed IR contract:
 
-```python
-class IntegerOverflowPolicy(Enum):
-    WRAP = auto()  # fixed-width modular integer arithmetic
+- `ADD`, `SUB`, `MUL`, and `NEG` wrap at the declared fixed-width signed or
+  unsigned integer type using modular two's-complement/unsigned behavior;
+- integer `DIV` is floor division, and integer `MOD` is
+  `a - floor(a / b) * b`;
+- integer division and modulo by zero are invalid; signed `MIN_INT / -1` produces
+  `MIN_INT` under the fixed wrapping contract.
 
-
-class FloatingPointPolicy(Enum):
-    STRICT_IEEE = auto()  # primitive arithmetic: round-to-nearest-even, no contraction
-    INFERENCE_FAST = auto()  # explicit inference-only relaxed numeric semantics
-
-
-@dataclass(frozen=True, slots=True)
-class LinearSemantics:
-    integer_overflow: IntegerOverflowPolicy = IntegerOverflowPolicy.WRAP
-    floating_point: FloatingPointPolicy = FloatingPointPolicy.STRICT_IEEE
-```
-
-`IntegerOverflowPolicy` remains a deliberately closed single-member enum, while
-`FloatingPointPolicy` is a closed enum with exactly the two supported modes
-shown above; no speculative policy members are added. The enum wrappers give
-backend capability checks stable policy identities and preserve a stable schema
-for future extension. Thus `LinearSemantics()` constructs the explicit baseline
-record without redundant arguments. Under `STRICT_IEEE`, primitive floating-point arithmetic
-keeps strict IEEE behavior and transcendental functions retain the project
-reference/1-ULP contract; strict `RSQRT` and large-argument float64 `SIN`/`COS`
-may require a selected math library or software fallback. Under
-`INFERENCE_FAST`, the IR explicitly permits contraction/FMA, reassociation,
-reciprocal/rsqrt approximations, backend-native transcendental implementations,
-and relaxed NaN/infinity/signed-zero behavior. Fast semantics never apply to a
-strict kernel implicitly. A backend must reject a kernel whose selected mode it
-cannot meet rather than silently weakening it. Every `INFERENCE_FAST` backend
-path must pass project inference conformance tests with operation/model-
-appropriate tolerances; inference use alone does not make every fast-math
-transformation safe. `LinearKernelIR.semantics`
-remains required; these defaults only avoid repeating baseline values while
-constructing that explicit record.
+Floating operations retain their declared dtype and documented operation/domain
+behavior, but floating optimization is a backend choice rather than an IR
+mode. A backend may select contraction, reassociation, math-library, or
+approximation behavior through its own options and must document and test that
+choice. The C backend's sole floating optimization switch is `COptions.fast_math`.
+The IR therefore does not encode a strict-versus-relaxed floating mode.
 
 ## Minimum operation vocabulary
 
@@ -287,6 +281,7 @@ class LoopBeginAttrs(LinearAttrs):
     start: int
     stop: int
     step: int
+    parallel_candidate: bool = False
 ```
 
 The loop uses half-open, Python-`range`-style iteration. Its induction value is
@@ -298,6 +293,11 @@ for negative `step`, it is empty when `start <= stop`. `start`, `stop`, and
 nonzero. Initial schedules use `start=0` and `step=1`. `LOOP_END`
 takes the matching induction result as its operand and must close the most
 recent open loop.
+
+`parallel_candidate` is set only by the schedule's proven direct independent
+loop form. Validation recomputes the associated memory proof and rejects any
+candidate that does not satisfy the narrow parallel contract; it is not a
+general backend request.
 
 `LOOP_END` uses `NoAttrs`. `axis_id` is the stable scheduled-axis/scope ID and
 is unique among open loops. `PROGRAM_ID` and `IOTA` have these closed attrs:
@@ -387,8 +387,8 @@ class CompareAttrs(LinearAttrs):
 scalar literal in `ConstAttrs`; the result dtype is authoritative for literal
 conversion. `ALU` has the arity and dtype rules of `ALUAttrs.op`, returns one
 value of the declared result type, and has no implicit promotion. `CAST` has
-one operand, preserves its shape, and returns the `CastAttrs.dtype` (with the
-explicit cast policy of the source IR). `COMPARE` has two same-shaped,
+one operand, preserves its shape, and returns the `CastAttrs.dtype` according to
+the source IR's explicit cast rules. `COMPARE` has two same-shaped,
 same-dtype operands, returns a boolean value of that shape, and uses
 `CompareAttrs.op`; floating NaNs compare unordered, so every listed comparison
 returns false when either operand is NaN. `SELECT` uses `NoAttrs` and the closed operand order
@@ -405,36 +405,32 @@ The current planned `ALU` variants are the binary operations `ADD`, `SUB`,
 `MUL`, `DIV`, `MOD`, `MAXIMUM`, and `MINIMUM`, and the unary operations `NEG`,
 `EXP`, `LOG`, `RSQRT`, `SIN`, and `COS`. The enum's definition is the
 authoritative closed table: for every variant it must state its arity, accepted
-input dtypes, result dtype, domain/error behavior, overflow policy, floating
-point policy, and lane-wise behavior. Validation rejects an arity, dtype, or
-result mismatch; it does not infer missing rules. The baseline rules require
+input dtypes, result dtype, domain/error behavior, fixed integer wrap/floor
+rules, floating operation behavior, and lane-wise behavior. Validation rejects
+an arity, dtype, or result mismatch; it does not infer missing rules. The baseline rules require
 same-dtype operands and result for the integer and floating binary variants;
 `MAXIMUM`/`MINIMUM` additionally accept boolean operands, and the unary
 arithmetic variants accept the corresponding integer or floating dtype.
 Transcendental variants accept floating dtypes only. There is no implicit
 dtype promotion in Linear IR.
 
-The initial semantic table must be precise and target-independent:
+The numeric table is precise and target-independent for integer behavior:
 
 - `ADD`, `SUB`, and `MUL` perform elementwise arithmetic in the declared result
-  dtype. Integer overflow follows `LinearSemantics.integer_overflow`; the
-  baseline policy is fixed-width two's-complement/unsigned modular wrapping.
-  Floating-point operations round each result to the declared dtype using
-  strict IEEE round-to-nearest-even behavior.
+  dtype. Integer results use fixed-width two's-complement/unsigned modular
+  wrapping. Floating results use the declared dtype and the selected backend
+  floating optimization.
 - `DIV` is elementwise division. Integer quotient is floor division, matching
-  the existing Python/NumPy indexing convention; signed `MIN_INT / -1` is
-  reduced under the selected integer overflow policy (the baseline wrapping
-  result is `MIN_INT`). Integer division by zero is invalid. Floating-point division follows strict IEEE behavior, including
-  infinities and NaNs for zero or zero-over-zero, without observable traps.
+  the existing Python/NumPy indexing convention; signed `MIN_INT / -1` produces
+  `MIN_INT`. Integer division by zero is invalid. Floating division uses the
+  declared dtype and backend-selected floating optimization.
 - `MOD` is the remainder paired with that integer floor quotient (`a -
   floor(a/b) * b`) and follows the existing Python/NumPy convention. Its
-  integer divisor must be nonzero. Floating-point `MOD` uses the same
-  floor-remainder definition and declared-dtype rounding; a zero divisor
-  produces NaN and other NaN/domain cases follow the explicit floating-point
-  policy.
-- `NEG` is unary negation in the declared dtype. Integer negation follows the
-  selected overflow policy; floating-point negation preserves IEEE signed
-  zero, infinities, and NaNs.
+  integer divisor must be nonzero. Floating `MOD` uses the same floor-remainder
+  definition and declared dtype; a zero divisor produces NaN.
+- `NEG` is unary negation in the declared dtype. Integer negation uses the same
+  fixed-width modular rule; floating negation preserves the declared operation's
+  signed-zero, infinity, and NaN behavior.
 - `MAXIMUM` and `MINIMUM` are ordered, elementwise binary operations with no
   reassociation. If either floating operand is NaN, the result is NaN;
   otherwise the numerically larger/smaller operand wins, with the second
@@ -444,22 +440,20 @@ The initial semantic table must be precise and target-independent:
   The implementation must lock NaN, signed-zero, and boolean cases in tests
   rather than delegate those choices to a target.
 - `EXP`, `LOG`, `RSQRT`, `SIN`, and `COS` are the corresponding mathematical
-  unary functions. Under `STRICT_IEEE`, they retain the project reference/1-ULP
-  contract; under `INFERENCE_FAST`, backend-native or approximate
-  implementations are permitted. `RSQRT(x)` means `1 / sqrt(x)`; zero, infinity,
-  negative, and NaN inputs use the selected policy's domain behavior. `LOG`
+  unary functions. Their implementation and floating optimization are selected
+  by the backend. `RSQRT(x)` means `1 / sqrt(x)`; zero, infinity, negative, and
+  NaN inputs use the operation's documented domain behavior. `LOG`
   maps positive zero to negative infinity and negative inputs to NaN; `EXP`
   maps negative infinity to zero and positive infinity to positive infinity;
   `SIN`/`COS` map infinities to NaN. Integer operands are invalid for these
   variants unless a future enum rule explicitly permits them.
 
 `ALU` operands have identical shapes and the declared dtype rules; a scalar
-and lane operand must use `BROADCAST` first. Under `STRICT_IEEE`, the
-implementation must not introduce implicit FMA/contraction, reassociation,
-algebraic identities, or fast-math behavior, and reduction update order is
-observable. Under `INFERENCE_FAST`, those relaxations are explicit semantics,
-not backend discretion. Both modes must retain their documented operation
-and model-level conformance requirements.
+and lane operand must use `BROADCAST` first. The IR has no floating optimization
+mode: contraction, reassociation, algebraic identities, and math approximations
+are controlled by the consuming backend. Reduction update order remains part of
+the instruction stream and must be preserved unless that backend explicitly
+documents a permitted optimization.
 
 `SELECT` is elementwise for lane values. Its condition must be boolean and have
 the result shape or scalar shape.
@@ -800,20 +794,15 @@ The eventual C renderer should favor:
 - `restrict` only when the runtime enforces non-aliasing;
 - `-O3` as a normal optimization mode.
 
-For `IntegerOverflowPolicy.WRAP`, C codegen must avoid C signed-overflow UB
-(for example by using unsigned modular operations and explicit casts) and must
-implement the specified division/modulo rules rather than inheriting accidental
-language behavior. Triton codegen likewise must emulate or prove support for
-the selected integer policy; unsupported policy is a compile-time rejection.
+The C renderer must implement the fixed integer wrap and floor division/modulo
+contract without relying on C signed-overflow or accidental division behavior;
+`-fwrapv` is part of the C compilation contract and helpers cover cases that it
+does not define. Triton codegen must provide the same fixed integer behavior.
 
-Floating-point reductions must preserve the selected numeric policy. Do not
-enable fast-math silently: reassociation changes strict semantics. For explicit
-`INFERENCE_FAST`, C may map the mode to suitable fast-math compiler flags as a
-deliberate backend choice; the IR does not mandate one exact flag set. The
-backend must still pass project inference conformance tests with
-operation/model-appropriate tolerances, and must reject the kernel if it cannot
-meet the selected mode. Fast math is not assumed safe merely because the model
-is used for inference.
+Floating optimization is selected by the consuming backend, not by Linear IR.
+For C, `COptions.fast_math` is the sole switch and determines the compiler's
+floating optimization flags. Floating reductions and transcendental operations
+must meet the backend's documented conformance requirements.
 
 Explicit C SIMD intrinsics can be added later as another scheduling/rendering
 policy without changing Linear IR.
@@ -835,10 +824,8 @@ ARG_REDUCE_AXIS   -> Triton arg-reduction logic
 
 Do not include Triton imports, source templates, launch grids, autotuning
 records, or block-size selection in the initial Linear IR implementation.
-For explicit `INFERENCE_FAST`, Triton may use corresponding native or
-approximate operations as a deliberate backend choice. It must meet the
-project's inference conformance tolerances or reject the kernel; it must never
-silently apply fast behavior to `STRICT_IEEE`.
+Triton may choose native or approximate floating operations as a deliberate
+backend configuration and must meet its documented conformance requirements.
 
 ## Validation invariants
 
@@ -861,10 +848,11 @@ Keep `validate_linear_kernel()` beside the records initially. Verify:
 8. Every scalar-to-lane conversion is an explicit, shape-correct `BROADCAST`;
    scalar masks remain whole-value conditions.
 9. Every `ALU` variant has a declared arity, dtype rule, and complete numeric
-   semantic policy; integer division/modulo by zero is rejected when provable.
-10. `LinearSemantics` contains recognized `WRAP` and exactly one of the closed
-    `STRICT_IEEE`/`INFERENCE_FAST` floating policies.
-11. Memory buffer IDs are declared by the kernel.
+   numeric contract; integer division/modulo by zero is rejected when provable.
+10. Floating behavior is selected by the backend; the IR carries no numeric
+    optimization mode.
+11. Memory buffer IDs are declared by the kernel, and every memory proof is a
+    canonical `LinearMemoryProof` matching one `LOAD`/`STORE` instruction.
 12. Load/store offsets have integer dtype.
 13. Masks are boolean, scalar or exact-value-shape, and their composed
     predicate/bounds behavior follows the documented lazy rules.
@@ -908,20 +896,19 @@ The renderer is diagnostic text, not C or Triton source.
 ### Stage 1: Closed records and validator
 
 Add `ValueType`, result/instruction/kernel records, the explicit `LinearOp`,
-ALU/compare/reduction/policy enums, `LinearSemantics`, `AccumulatorId`, every
-closed attrs record, validation, and deterministic rendering.
+ALU/compare/reduction enums, `AccumulatorId`, every closed attrs record,
+memory proofs, validation, and deterministic rendering.
 
 Exit evidence: hand-built scalar and lane kernels validate; malformed SSA,
-scope, type, mask, loop-bound, accumulator lifecycle, buffer, ALU, policy, and
-semantics cases fail precisely.
+scope, type, mask, loop-bound, accumulator lifecycle, buffer, ALU, and memory
+proof cases fail precisely.
 
 ### Stage 2: Scalar expression linearization
 
 Lower constants, axis bindings, explicit `BROADCAST`, ALU, casts, comparisons,
 selects, `REF`, loads, stores, and serial loops. Preserve expression identity
-sharing and implement the complete ALU semantic table. Strict kernels preserve
-no-contraction/no-reassociation semantics; fast behavior is available only
-through explicit `INFERENCE_FAST`.
+sharing and implement the complete ALU numeric table. Keep backend floating
+optimization out of the IR construction path.
 
 Exit evidence: every non-reduction current `ExprOp` has an exhaustive lowering
 rule; integer overflow/division/modulo and floating-point edge cases are
@@ -935,7 +922,7 @@ assertions, composed masks, and fallback values without evaluating inactive
 branches.
 
 Exit evidence: concat and both gather conventions never issue an undefined
-out-of-range load in the linear semantics.
+out-of-range load under the linear memory contract.
 
 ### Stage 4: Serial reductions
 
@@ -985,9 +972,9 @@ compiled = backend.compile(linear)
 - `CONST`, `CAST`, `COMPARE`, `SELECT` operand order, `PROGRAM_ID`, and `IOTA`
   contracts;
 - loop nesting, closed bounds, empty/reverse trips, and induction values;
-- exhaustive ALU arity/type/semantic rules, integer overflow/division/modulo,
-  floating-point NaN/infinity/signed-zero behavior, and no-FMA/no-reassociation
-  guarantees;
+- exhaustive ALU arity/type/numeric rules, fixed integer wrapping and
+  floor-division/modulo behavior, and floating-point NaN/infinity/signed-zero
+  behavior;
 - flat address calculation for every rank;
 - masked loads/stores and fallback values;
 - ERROR/CLAMP/IGNORE bounds policies;
@@ -1000,8 +987,7 @@ compiled = backend.compile(linear)
 - PROGRAM_ID/IOTA and tail masks;
 - lane reductions and axis/result-shape rules;
 - `REF` ValueId reuse and explicit cast fallback;
-- both `STRICT_IEEE` and `INFERENCE_FAST` primitive/math-function policies,
-  inference conformance tolerances, and backend rejection of unsupported modes;
+- backend-specific floating optimization configuration and conformance tests;
 - C-policy scheduled kernels linearize to scalar loop instructions;
 - Triton-policy scheduled kernels linearize to program/lane instructions;
 - absence of `TensorNode`, `Expr`, and other preceding IR objects;
@@ -1030,5 +1016,5 @@ The completion criterion is:
 > scalar-loop C renderer and a later blocked Triton Python renderer.
 
 This criterion is for IR construction, not universal backend support: a backend
-may reject a validated stream when it cannot meet its explicit numeric policy
-or other required semantics.
+may reject a validated stream when it cannot meet its configured floating
+optimization or other required capability.

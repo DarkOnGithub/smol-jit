@@ -108,6 +108,14 @@ def _validate_backend_device(backend: object, selected_device: object) -> None:
         raise ValueError("backend device does not agree with selected device")
 
 
+def _validate_compiled_manifest(
+    backend: object, manifest: CompiledProgramManifest, resource: object, device: object
+) -> None:
+    validator = getattr(backend, "validate_compiled_program", None)
+    if callable(validator):
+        validator(manifest, resource, device)
+
+
 def build_execution_plan(
     schedule: Schedule,
     memory_plan: MemoryPlan,
@@ -159,7 +167,15 @@ def build_execution_plan(
         validator = getattr(backend, "validate_resource", None)
         if not callable(validator):
             raise TypeError("backend must provide callable validate_resource(resource, device)")
-        validator(bundle.resource, selected_device)
+        try:
+            validator(bundle.resource, selected_device)
+            _validate_compiled_manifest(
+                backend, bundle.manifest, bundle.resource, selected_device
+            )
+        except Exception:
+            for owned in compiled:
+                _compile_clear(backend, owned.resource)
+            raise
 
     input_refs = tuple(
         InputRef(logical_id, index)
@@ -244,17 +260,18 @@ def _wrap_compiled_results(
 ) -> tuple[CompiledProgram, ...]:
     """Wrap successful resources, rolling all of them back on coordinator errors."""
     try:
-        return tuple(
-            CompiledProgram(
-                CompiledProgramManifest(
-                    index,
-                    kernels[index].input_buffer_ids,
-                    kernels[index].output_buffer_ids,
-                ),
-                resources[index],
+        bundles: list[CompiledProgram] = []
+        for index in range(len(kernels)):
+            manifest = CompiledProgramManifest(
+                index,
+                kernels[index].input_buffer_ids,
+                kernels[index].output_buffer_ids,
             )
-            for index in range(len(kernels))
-        )
+            _validate_compiled_manifest(
+                backend, manifest, resources[index], getattr(backend, "device", "cpu")
+            )
+            bundles.append(CompiledProgram(manifest, resources[index]))
+        return tuple(bundles)
     except Exception:
         # Wrapping is coordinator work, so a failure here has no worker future
         # left to reconcile.  Clear raw resources in stable kernel order; clear

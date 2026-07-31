@@ -9,8 +9,10 @@ from execution import (
     BufferCopy,
     CompiledProgram,
     CompiledProgramManifest,
+    ConstantRef,
     Executable,
     InputRef,
+    LaunchError,
     Synchronize,
     build_execution_plan,
     prepare,
@@ -62,6 +64,19 @@ class FakeBackend:
 
     def clear(self, resource):
         self.cleared.append(resource)
+
+
+class FakeReplay:
+    def __init__(self):
+        self.cleared = False
+
+    def clear(self):
+        self.cleared = True
+
+
+class ReplayBackend(FakeBackend):
+    def build_replay(self, plan, compiled, **context):
+        return FakeReplay()
 
 
 class FakeRuntime:
@@ -170,6 +185,9 @@ def test_prepare_runs_repeatedly_and_clears_idempotently() -> None:
     executable.clear()
     assert len(runtime.freed) == 1
     assert backend.cleared == ["program-0", "program-1"]
+    assert executable._views == {}
+    assert executable._constants == ()
+    assert executable._compiled == ()
     with pytest.raises(RuntimeError, match="cleared"):
         executable.run((first,))
 
@@ -216,6 +234,49 @@ def test_prepare_binds_constants_once_and_dispatches_copy_and_barrier() -> None:
     assert len(runtime.copies) == 2
     assert runtime.synchronizations == 2
     assert runtime.launches[0][1][1][0] == "constant"
+
+
+def test_run_profiled_uses_constant_size_for_constant_to_arena_copy() -> None:
+    source = Tensor.input("runtime_profile_constant_source", (2,), dtype="float32").node
+    constant = Tensor.constant(np.ones((2,), dtype=np.float32)).node
+    output = (Tensor._wrap(source) + 1).node
+    schedule = Schedule(
+        (RangeKernel((), (source, constant), (output,), ()),),
+        ((),),
+        (
+            SymbolicBuffer(source, read_only=True),
+            SymbolicBuffer(constant, read_only=True),
+            SymbolicBuffer(output, owner=0),
+        ),
+        (Materialization(output, MaterializationReason.REQUESTED_OUTPUT),),
+    )
+    memory_plan = plan_memory(schedule)
+    compiled = (CompiledProgram(CompiledProgramManifest(0, (0, 1), (2,)), "program-0"),)
+    backend = FakeBackend()
+    base = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    plan = replace(
+        base,
+        steps=base.steps
+        + (BufferCopy(ConstantRef(1, 0), ArenaBufferRef(2, 0), 4, 0, 4),),
+    )
+    runtime = FakeRuntime()
+    executable = prepare(
+        plan,
+        schedule=schedule,
+        runtime=runtime,
+        memory_plan=memory_plan,
+        compiled=compiled,
+        backend=backend,
+        constants=(FakeBuffer((2,), np.dtype("float32")),),
+    )
+
+    _, profile = executable.run_profiled((FakeBuffer((2,), np.dtype("float32")),))
+
+    assert profile.completed
+    assert len(runtime.copies) == 1
+    assert runtime.copies[0][0] == runtime.bound_constants[0]
+    assert runtime.copies[0][2:] == (4, 0, 4)
+    executable.clear()
 
 
 def test_prepare_uses_zero_arena_for_zero_size_without_allocating_or_freeing() -> None:
@@ -323,3 +384,100 @@ def test_run_rejects_external_copy_source_overflow_before_dispatch() -> None:
     with pytest.raises(ValueError, match="source binding"):
         executable.run((FakeBuffer((4,), np.dtype("float32")),))
     assert runtime.copies == []
+
+
+def test_launch_error_gets_first_step_and_program_context() -> None:
+    schedule, memory_plan = _chain()
+    compiled = _compiled()
+    backend = FakeBackend(2)
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+
+    class FailingRuntime(FakeRuntime):
+        def launch(self, program, args):
+            raise LaunchError("native status", status=13)
+
+    executable = prepare(
+        plan,
+        schedule=schedule,
+        runtime=FailingRuntime(),
+        memory_plan=memory_plan,
+        compiled=compiled,
+        backend=backend,
+        constants=(),
+    )
+    with pytest.raises(LaunchError) as caught:
+        executable.run((FakeBuffer((4,), np.dtype("float32")),))
+    assert caught.value.status == 13
+    assert caught.value.step == 0
+    assert caught.value.program == 0
+    executable.clear()
+
+
+def test_run_profiled_times_normal_launches_and_warmup_repetitions() -> None:
+    schedule, memory_plan = _chain()
+    compiled = _compiled()
+    backend = FakeBackend(2)
+    runtime = FakeRuntime()
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    executable = prepare(
+        plan,
+        schedule=schedule,
+        runtime=runtime,
+        memory_plan=memory_plan,
+        compiled=compiled,
+        backend=backend,
+        constants=(),
+    )
+    outputs, profile = executable.run_profiled((FakeBuffer((4,), np.dtype("float32")),))
+    assert len(outputs) == 1
+    assert profile.mode == "per_kernel"
+    assert profile.launch_count == 2
+    assert profile.completed
+    assert tuple((item.step, item.program) for item in profile.kernel_ns) == ((0, 0), (1, 1))
+    steady = executable.run_profiled_repeated(
+        (FakeBuffer((4,), np.dtype("float32")),), warmup=2, repetitions=3
+    )
+    assert len(steady) == 3
+    assert len(runtime.launches) == 2 + (2 * 2) + (2 * 3)
+    with pytest.raises(ValueError):
+        executable.run_profiled_repeated((), repetitions=0)
+    executable.clear()
+
+
+def test_run_profiled_bypasses_replay_and_reports_normal_launches() -> None:
+    schedule, memory_plan = _chain()
+    compiled = _compiled()
+    backend = ReplayBackend(2)
+    runtime = FakeRuntime()
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    executable = prepare(plan, schedule=schedule, runtime=runtime, memory_plan=memory_plan,
+                         compiled=compiled, backend=backend, constants=())
+    assert executable.replay_enabled
+    _, profile = executable.run_profiled((FakeBuffer((4,), np.dtype("float32")),))
+    assert profile.mode == "per_kernel"
+    assert profile.launch_count == 2
+    assert len(runtime.launches) == 2
+    executable.clear()
+
+
+def test_profiled_normal_launch_error_preserves_status_and_partial_timing() -> None:
+    schedule, memory_plan = _chain()
+    compiled = _compiled()
+    backend = FakeBackend(2)
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+
+    class FailingRuntime(FakeRuntime):
+        def launch(self, program, args):
+            raise LaunchError("profile status", status=17)
+
+    executable = prepare(plan, schedule=schedule, runtime=FailingRuntime(), memory_plan=memory_plan,
+                         compiled=compiled, backend=backend, constants=())
+    with pytest.raises(LaunchError) as caught:
+        executable.run_profiled((FakeBuffer((4,), np.dtype("float32")),))
+    assert caught.value.profile_result is not None
+    assert not caught.value.profile_result.completed
+    assert caught.value.profile_result.error_status == 17
+    assert caught.value.profile_result.error_step == 0
+    assert caught.value.profile_result.error_program == 0
+    assert caught.value.profile_result.launch_count == 1
+    executable.clear()

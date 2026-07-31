@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, fields
 from enum import Enum
 from math import isfinite, isnan
+import sys
 from typing import Any, NoReturn, cast
 
 import numpy as np
@@ -22,11 +23,10 @@ from .schema import (
     CompareAttrs,
     CompareOp,
     ConstAttrs,
-    FloatingPointPolicy,
-    IntegerOverflowPolicy,
     IotaAttrs,
     LinearInstr,
     LinearKernelIR,
+    LinearMemoryProof,
     LinearOp,
     LoadAttrs,
     LoopBeginAttrs,
@@ -36,6 +36,7 @@ from .schema import (
     ReduceInitAttrs,
     ReduceOp,
     Result,
+    MemoryProofKind,
     StoreAttrs,
     TieBreak,
     ValueType,
@@ -66,6 +67,15 @@ class _ArgReduceAccumulatorState:
 
 
 _AccumulatorState = _ReduceAccumulatorState | _ArgReduceAccumulatorState
+
+
+@dataclass(frozen=True, slots=True)
+class LinearParallelFacts:
+    """Independently validated facts needed for one OpenMP counted loop."""
+
+    loop_instruction_id: int
+    induction_value_id: int
+    memory_instruction_ids: tuple[int, ...]
 
 
 def _kind(dtype: np.dtype) -> str:
@@ -141,6 +151,8 @@ def _validate_value_type(value_type: ValueType, name: str) -> None:
         _fail(f"{name} must be a ValueType")
     if value_type.dtype.kind not in {"b", "i", "u", "f"}:
         _fail(f"{name} dtype must be numeric")
+    if not value_type.dtype.isnative and value_type.dtype.itemsize > 1:
+        _fail(f"{name} dtype must use native byte order on {sys.byteorder}-endian host")
     if type(value_type.shape) is not tuple or any(type(dim) is not int or dim <= 0 for dim in value_type.shape):
         _fail(f"{name} shape must contain positive integer dimensions")
 
@@ -168,10 +180,56 @@ def validate_linear_kernel(kernel: LinearKernelIR) -> None:
     _int(kernel.program_rank, "program_rank", non_negative=True)
     if not isinstance(kernel.instructions, tuple) or any(not isinstance(item, LinearInstr) for item in kernel.instructions):
         raise TypeError("instructions must contain LinearInstr records")
-    if type(kernel.semantics.integer_overflow) is not IntegerOverflowPolicy:
-        _fail("unrecognized integer overflow policy")
-    if type(kernel.semantics.floating_point) is not FloatingPointPolicy:
-        _fail("unrecognized floating point policy")
+    if any(type(item) is not LinearMemoryProof for item in kernel.memory_proofs):
+        _fail("memory proofs must contain LinearMemoryProof records")
+    proof_ids: set[int] = set()
+    buffer_extents: dict[int, int] = {}
+    instruction_by_id: dict[int, LinearInstr] = {
+        item.id: item for item in kernel.instructions
+    }
+    instruction_positions = {item.id: position for position, item in enumerate(kernel.instructions)}
+    for proof in kernel.memory_proofs:
+        if proof.instruction_id in proof_ids:
+            _fail(f"duplicate memory proof for instruction {proof.instruction_id}")
+        proof_ids.add(proof.instruction_id)
+        previous_extent = buffer_extents.get(proof.buffer_id)
+        if previous_extent is not None and previous_extent != proof.extent:
+            _fail(f"memory proofs disagree on buffer {proof.buffer_id} extent")
+        buffer_extents[proof.buffer_id] = proof.extent
+        candidate = instruction_by_id.get(proof.instruction_id)
+        if candidate is None:
+            _fail(f"memory proof names unknown instruction {proof.instruction_id}")
+        if candidate.op is LinearOp.LOAD:
+            attrs = candidate.attrs
+            assert isinstance(attrs, LoadAttrs)
+        elif candidate.op is LinearOp.STORE:
+            attrs = candidate.attrs
+            assert isinstance(attrs, StoreAttrs)
+        else:
+            _fail(f"memory proof instruction {proof.instruction_id} is not LOAD or STORE")
+        if attrs.buffer_id != proof.buffer_id or attrs.bounds is not proof.bounds:
+            _fail(f"memory proof does not match instruction {proof.instruction_id}")
+        if proof.kind is MemoryProofKind.IGNORE_MASK and not attrs.has_mask:
+            _fail(f"IGNORE_MASK proof requires a memory mask at instruction {proof.instruction_id}")
+        allowed_kinds = {
+            BoundsPolicy.ERROR: {MemoryProofKind.ERROR_ASSERT, MemoryProofKind.SCHEDULE_BOUNDS},
+            BoundsPolicy.CLAMP: {MemoryProofKind.CLAMP_OFFSET},
+            BoundsPolicy.IGNORE: {MemoryProofKind.IGNORE_MASK},
+        }[proof.bounds]
+        if proof.kind not in allowed_kinds:
+            _fail(f"memory proof kind does not match policy at instruction {proof.instruction_id}")
+        if proof.kind is MemoryProofKind.ERROR_ASSERT:
+            if proof.guard_instruction_id is None:
+                _fail(f"ERROR_ASSERT proof lacks its guard at instruction {proof.instruction_id}")
+            guard = instruction_by_id.get(proof.guard_instruction_id)
+            if (
+                guard is None
+                or guard.op is not LinearOp.ASSERT
+                or instruction_positions.get(proof.guard_instruction_id, -1) >= instruction_positions.get(proof.instruction_id, 0)
+            ):
+                _fail(f"ERROR_ASSERT proof has an invalid guard at instruction {proof.instruction_id}")
+        elif proof.guard_instruction_id is not None:
+            _fail(f"only ERROR_ASSERT proofs may name a guard at instruction {proof.instruction_id}")
     if set(ALU_RULES) != set(ALUOp):
         _fail("ALU semantic rule table is incomplete")
 
@@ -226,6 +284,8 @@ def validate_linear_kernel(kernel: LinearKernelIR) -> None:
         if instr.op is LinearOp.LOOP_BEGIN:
             attrs = instr.attrs
             assert isinstance(attrs, LoopBeginAttrs)
+            if type(attrs.parallel_candidate) is not bool:
+                _fail("LOOP_BEGIN parallel_candidate must be a bool")
             for field_name in ("axis_id", "start", "stop", "step"):
                 _int(getattr(attrs, field_name), f"LOOP_BEGIN {field_name}")
             if attrs.axis_id < 0:
@@ -393,6 +453,101 @@ def validate_linear_kernel(kernel: LinearKernelIR) -> None:
         _fail("unbalanced loop begin/end instructions")
     if any(not state.finalized for state in accumulators.values()):
         _fail("reduction accumulator was not finalized")
+    parallel_access_facts(kernel)
+
+
+def parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
+    """Recompute the narrow, direct OpenMP legality proof from Linear IR."""
+    candidate_loops = tuple(
+        instr
+        for instr in kernel.instructions
+        if instr.op is LinearOp.LOOP_BEGIN
+        and isinstance(instr.attrs, LoopBeginAttrs)
+        and instr.attrs.parallel_candidate
+    )
+    if not candidate_loops:
+        return None
+    if len(candidate_loops) != 1:
+        _fail("Linear IR may contain at most one parallel candidate loop")
+    loop = candidate_loops[0]
+    assert isinstance(loop.attrs, LoopBeginAttrs)
+    loops = tuple(instr for instr in kernel.instructions if instr.op is LinearOp.LOOP_BEGIN)
+    ends = tuple(instr for instr in kernel.instructions if instr.op is LinearOp.LOOP_END)
+    if len(loops) != 1 or len(ends) != 1:
+        _fail("parallel candidate requires exactly one counted loop")
+    if loop.result is None or loop.attrs.start != 0 or loop.attrs.step != 1 or loop.attrs.stop <= 0:
+        _fail("parallel candidate loop must be a positive range starting at zero")
+
+    forbidden = {
+        LinearOp.PROGRAM_ID,
+        LinearOp.IOTA,
+        LinearOp.ASSERT,
+        LinearOp.CAST,
+        LinearOp.REDUCE_INIT,
+        LinearOp.REDUCE_UPDATE,
+        LinearOp.REDUCE_FINAL,
+        LinearOp.ARG_REDUCE_INIT,
+        LinearOp.ARG_REDUCE_UPDATE,
+        LinearOp.ARG_REDUCE_FINAL,
+        LinearOp.REDUCE_AXIS,
+        LinearOp.ARG_REDUCE_AXIS,
+    }
+    if any(instr.op in forbidden for instr in kernel.instructions):
+        _fail("parallel candidate contains a forbidden status, cast, or reduction operation")
+    if any(
+        instr.op is LinearOp.ALU
+        and isinstance(instr.attrs, ALUAttrs)
+        and instr.attrs.op in {ALUOp.DIV, ALUOp.MOD}
+        for instr in kernel.instructions
+    ):
+        _fail("parallel candidate contains integer division or modulo")
+    if set(kernel.input_buffer_ids) & set(kernel.output_buffer_ids):
+        _fail("parallel candidate input and output buffer IDs must be disjoint")
+
+    memory = tuple(
+        instr
+        for instr in kernel.instructions
+        if instr.op in {LinearOp.LOAD, LinearOp.STORE}
+    )
+    if not memory:
+        _fail("parallel candidate requires memory accesses")
+    proof_by_id = {proof.instruction_id: proof for proof in kernel.memory_proofs}
+    if set(proof_by_id) != {instr.id for instr in memory}:
+        _fail("parallel candidate memory proofs must cover exactly every memory instruction")
+    for instr in memory:
+        attrs = instr.attrs
+        assert isinstance(attrs, (LoadAttrs, StoreAttrs))
+        if attrs.bounds is not BoundsPolicy.ERROR or attrs.has_mask:
+            _fail("parallel candidate memory accesses must be unmasked ERROR accesses")
+        expected_operands = 1 if instr.op is LinearOp.LOAD else 2
+        if len(instr.operands) != expected_operands or instr.operands[0] != loop.result.id:
+            _fail("parallel candidate memory offsets must be the induction SSA value")
+        proof = proof_by_id[instr.id]
+        if (
+            proof.buffer_id != attrs.buffer_id
+            or proof.bounds is not BoundsPolicy.ERROR
+            or proof.kind is not MemoryProofKind.SCHEDULE_BOUNDS
+            or proof.extent != loop.attrs.stop
+            or proof.guard_instruction_id is not None
+        ):
+            _fail("parallel candidate requires matching ERROR and SCHEDULE_BOUNDS proofs")
+
+    stores = tuple(instr for instr in memory if instr.op is LinearOp.STORE)
+    if len(stores) != len(kernel.output_buffer_ids):
+        _fail("parallel candidate must store every output exactly once")
+    store_counts = {buffer_id: 0 for buffer_id in kernel.output_buffer_ids}
+    for instr in stores:
+        assert isinstance(instr.attrs, StoreAttrs)
+        if instr.attrs.buffer_id not in store_counts:
+            _fail("parallel candidate stores an undeclared output")
+        store_counts[instr.attrs.buffer_id] += 1
+    if any(count != 1 for count in store_counts.values()):
+        _fail("parallel candidate outputs must be stored exactly once")
+    return LinearParallelFacts(
+        loop.id,
+        loop.result.id,
+        tuple(instr.id for instr in memory),
+    )
 
 
 def _validate_lifecycle(
