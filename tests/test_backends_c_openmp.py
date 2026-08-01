@@ -6,11 +6,14 @@ import shutil
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
+from typing import cast
 
 import numpy as np
 import pytest
 
 from backends.c import CBackend, CExecutionRuntime, CKernelResource, COptions
+from backends.c import compiler as c_compiler
 from core import Tensor
 from execution import build_execution_plan, compile_schedule, prepare
 from schedule import create_schedule, plan_memory
@@ -63,6 +66,66 @@ def _run_subprocess(threads: int) -> list[float]:
     return __import__("json").loads(result.stdout)
 
 
+_RANKED_RUNNER = textwrap.dedent(
+    """
+    import json
+    import numpy as np
+    import shutil
+    from backends.c import CBackend, CExecutionRuntime, COptions
+    from core import Tensor
+    from execution import build_execution_plan, compile_schedule, prepare
+    from schedule import create_schedule, plan_memory
+
+    backend = CBackend(COptions(clang_path=shutil.which("clang"), replay="off"))
+    observed = {}
+    for shape in ((4, 8), (2, 3, 4)):
+        source = Tensor.input("canonical_openmp_" + "_".join(map(str, shape)), shape, dtype="float32")
+        schedule = create_schedule(source + 1, use_cache=False)
+        compiled = compile_schedule(schedule, backend=backend)
+        assert len(compiled) == 1
+        resource = compiled[0].resource
+        assert resource.parallelized
+        assert resource.source.count("#pragma omp parallel for") == 1
+        assert "const float *restrict in_0" in resource.source
+        assert "float *restrict out_1" in resource.source
+        lines = resource.source.splitlines()
+        pragma = next(index for index, line in enumerate(lines) if "#pragma omp parallel for" in line)
+        loops = [line for line in lines[pragma:] if line.strip().startswith("for (")]
+        assert len(loops) == len(shape)
+        assert lines[pragma + 1].strip().startswith("for (")
+
+        memory_plan = plan_memory(schedule)
+        plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+        runtime = CExecutionRuntime()
+        executable = prepare(plan, schedule=schedule, runtime=runtime, memory_plan=memory_plan,
+                             compiled=compiled, backend=backend, constants=())
+        values = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
+        try:
+            repeated = []
+            for _ in range(3):
+                repeated.append(np.asarray(executable.run((values,))[0]).tolist())
+            observed["x".join(map(str, shape))] = repeated
+        finally:
+            executable.clear()
+    print(json.dumps(observed))
+    """
+)
+
+
+def _run_ranked_subprocess(threads: int) -> dict[str, list[list[float]]]:
+    environment = os.environ.copy()
+    environment["OMP_NUM_THREADS"] = str(threads)
+    result = subprocess.run(
+        [sys.executable, "-c", _RANKED_RUNNER],
+        check=True,
+        cwd=os.getcwd(),
+        env=environment,
+        text=True,
+        capture_output=True,
+    )
+    return __import__("json").loads(result.stdout)
+
+
 @pytest.mark.skipif(CLANG is None, reason="requires clang")
 def test_automatic_openmp_matches_expected_output_under_one_two_and_four_threads() -> None:
     expected = [float(index + 1) for index in range(128)]
@@ -71,14 +134,37 @@ def test_automatic_openmp_matches_expected_output_under_one_two_and_four_threads
 
 
 @pytest.mark.skipif(CLANG is None, reason="requires clang")
-def test_illegal_two_dimensional_candidate_compiles_without_parallel_pragma() -> None:
-    source = Tensor.input("illegal_openmp_2d", (4, 8), dtype="float32")
+def test_canonical_two_and_three_dimensional_openmp_matches_numpy_repeatedly() -> None:
+    expected = {
+        "4x8": (np.arange(32, dtype=np.float32).reshape(4, 8) + 1).tolist(),
+        "2x3x4": (np.arange(24, dtype=np.float32).reshape(2, 3, 4) + 1).tolist(),
+    }
+    for threads in (1, 2, 4):
+        observed = _run_ranked_subprocess(threads)
+        assert observed == {key: [value, value, value] for key, value in expected.items()}
+
+
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+def test_parallel_resource_uses_openmp_compiler_flag() -> None:
+    probe = c_compiler.probe_clang(CLANG)
+    argv = c_compiler.build_clang_argv(
+        COptions(clang_path=CLANG), probe, Path("kernel.c"), Path("kernel.so"), parallelized=True
+    )
+    assert "-fopenmp" in argv
+
+
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+def test_canonical_two_dimensional_candidate_compiles_with_one_outer_pragma() -> None:
+    source = Tensor.input("canonical_openmp_2d", (4, 8), dtype="float32")
     schedule = create_schedule(source + 1, use_cache=False)
     backend = CBackend(COptions(clang_path=CLANG, replay="off"))
     compiled = compile_schedule(schedule, backend=backend)
-    resource = compiled[0].resource
-    assert not resource.parallelized
-    assert "#pragma omp parallel for" not in resource.source
+    resource = cast(CKernelResource, compiled[0].resource)
+    assert resource.parallelized
+    assert resource.source.count("#pragma omp parallel for") == 1
+    assert "const float *restrict in_0" in resource.source
+    assert "float *restrict out_1" in resource.source
+    assert resource.source.count("for (int64_t") == 2
     memory_plan = plan_memory(schedule)
     plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
     executable = prepare(plan, schedule=schedule, runtime=CExecutionRuntime(), memory_plan=memory_plan,
@@ -88,6 +174,21 @@ def test_illegal_two_dimensional_candidate_compiles_without_parallel_pragma() ->
         assert np.array_equal(output, np.full((4, 8), 2.0, dtype=np.float32))
     finally:
         executable.clear()
+
+
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+def test_reduction_resources_remain_serial() -> None:
+    source = Tensor.input("serial_reduction", (2, 3, 4), dtype="float32")
+    schedule = create_schedule(source.sum(1), use_cache=False)
+    backend = CBackend(COptions(clang_path=CLANG, replay="off"))
+    compiled = compile_schedule(schedule, backend=backend)
+    resources = [cast(CKernelResource, item.resource) for item in compiled]
+    try:
+        assert all(not item.parallelized for item in resources)
+        assert all("#pragma omp parallel for" not in item.source for item in resources)
+    finally:
+        for resource in resources:
+            resource.clear()
 
 
 def test_parallelized_resource_retains_alias_safety() -> None:

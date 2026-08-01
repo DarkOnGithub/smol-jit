@@ -249,10 +249,10 @@ def _canonical(value: object) -> object:
 
 
 def _literal(value: object, dtype: np.dtype) -> str:
-    """Return an exactly typed, portable-enough C literal."""
+    """Return a C literal whose declaration conversion is exact."""
     dtype = np.dtype(dtype)
     if dtype.kind == "b":
-        return "((uint8_t)1)" if bool(value) else "((uint8_t)0)"
+        return "1" if bool(value) else "0"
     if dtype.kind in {"i", "u"}:
         number = int(cast(Any, value))
         info = np.iinfo(dtype)
@@ -262,10 +262,14 @@ def _literal(value: object, dtype: np.dtype) -> str:
         elif number == int(info.max):
             token = f"{prefix}_MAX"
         elif number < 0:
-            token = f"(-{prefix}_C({-number}))"
+            token = (
+                str(number)
+                if number >= -(1 << 31)
+                else f"(-{prefix}_C({-number}))"
+            )
         else:
-            token = str(number)
-        return f"(({_ctype(dtype)}){token})"
+            token = str(number) if number < (1 << 31) else f"{prefix}_C({number})"
+        return token
     converted = np.asarray(value, dtype=dtype)[()].item()
     if isnan(float(converted)):
         token = "NAN"
@@ -273,7 +277,7 @@ def _literal(value: object, dtype: np.dtype) -> str:
         token = "INFINITY" if float(converted) > 0 else "(-INFINITY)"
     else:
         token = float(converted).hex()
-    return f"(({_ctype(dtype)}){token})"
+    return token
 
 
 def _c_i64_literal(value: int) -> str:
@@ -304,12 +308,30 @@ def _neutral_helper_sources() -> dict[str, str]:
   if (r != 0 && ((r < 0) != (b < 0))) r += b;
   return r;
 }""",
+        "floor_i64_const": """static inline int64_t floor_i64_const(int64_t a, int64_t b) {
+  if (a == INT64_MIN && b == -1) return INT64_MIN;
+  int64_t q = a / b, r = a % b;
+  if (r != 0 && ((r < 0) != (b < 0))) --q;
+  return q;
+}""",
+        "mod_i64_const": """static inline int64_t mod_i64_const(int64_t a, int64_t b) {
+  if (a == INT64_MIN && b == -1) return 0;
+  int64_t r = a % b;
+  if (r != 0 && ((r < 0) != (b < 0))) r += b;
+  return r;
+}""",
         "udiv_u64": """static inline uint64_t udiv_u64(uint64_t a, uint64_t b, int32_t *status) {
   if (b == 0) { *status = STATUS_DIV0; return 0; }
   return a / b;
 }""",
         "umod_u64": """static inline uint64_t umod_u64(uint64_t a, uint64_t b, int32_t *status) {
   if (b == 0) { *status = STATUS_DIV0; return 0; }
+  return a % b;
+}""",
+        "udiv_u64_const": """static inline uint64_t udiv_u64_const(uint64_t a, uint64_t b) {
+  return a / b;
+}""",
+        "umod_u64_const": """static inline uint64_t umod_u64_const(uint64_t a, uint64_t b) {
   return a % b;
 }""",
         "f32_mod": """static inline float f32_mod(float a, float b) {
@@ -374,6 +396,8 @@ class _Renderer:
         self.parallelized = self.parallel_facts is not None
         self.producers: dict[int, LinearInstr] = {}
         self.constants: dict[int, object] = {}
+        self.constant_names: dict[tuple[str, bytes], str] = {}
+        self.constant_declarations: list[str] = []
         self.status_uses = 0
         for instr in kernel.instructions:
             if instr.result is not None:
@@ -456,13 +480,22 @@ class _Renderer:
         return proof
 
     def _memory_offset(self, instr: LinearInstr, value_id: int) -> tuple[str, np.dtype]:
+        dtype = self._validate_memory_offset(instr, value_id)
+        name = f"offset_{instr.id}"
+        ctype = "uint64_t" if dtype.kind == "u" else "int64_t"
+        expression = self._expr(value_id)
+        # Exact-width values already have the pointer-offset type.  Narrower
+        # values still need an explicit widening conversion so signedness and
+        # C integer promotions cannot change the offset's meaning.
+        casted = expression if self._dtype(value_id).itemsize == 8 else f"({ctype})({expression})"
+        self.line(f"{ctype} {name} = {casted};")
+        return name, dtype
+
+    def _validate_memory_offset(self, instr: LinearInstr, value_id: int) -> np.dtype:
         dtype = self._dtype(value_id)
         if dtype.kind not in {"i", "u"}:
             _cap(instr.op, "memory offset must be an integer scalar")
-        name = f"offset_{instr.id}"
-        ctype = "uint64_t" if dtype.kind == "u" else "int64_t"
-        self.line(f"{ctype} {name} = ({ctype})({self._expr(value_id)});")
-        return name, dtype
+        return dtype
 
     def _parallel_memory(self, instr: LinearInstr) -> bool:
         return self.parallelized and self.parallel_facts is not None and instr.id in self.parallel_facts.memory_instruction_ids
@@ -598,12 +631,14 @@ class _Renderer:
             bits = destination.itemsize * 8
             self._status_helper(f"float_to_i{bits}")
             self._helper(f"float_to_i{bits}")
-            return f"float_to_i{bits}((double)({expression}), &status)"
+            argument = expression if np.dtype(source) == F64 else f"(double)({expression})"
+            return f"float_to_i{bits}({argument}, &status)"
         if source.kind == "f" and destination.kind == "u":
             bits = destination.itemsize * 8
             self._status_helper(f"float_to_u{bits}")
             self._helper(f"float_to_u{bits}")
-            return f"float_to_u{bits}((double)({expression}), &status)"
+            argument = expression if np.dtype(source) == F64 else f"(double)({expression})"
+            return f"float_to_u{bits}({argument}, &status)"
         return f"(({_ctype(destination)})({expression}))"
 
     def _status_helper(self, name: str) -> None:
@@ -611,25 +646,63 @@ class _Renderer:
             _cap(name, "parallel kernels cannot use mutable status")
         self.status_uses += 1
 
+    @staticmethod
+    def _integer_result_cast(dtype: np.dtype) -> str:
+        """Return the cast needed after C integer promotion.
+
+        Integer arithmetic at four bytes or less must be narrowed back to its
+        IR width (and retain the IR's wrapping boundary).  Exact-width
+        64-bit results already have the helper/expression type.
+        """
+        dtype = np.dtype(dtype)
+        if dtype.itemsize <= 4:
+            return _ctype(dtype)
+        return ""
+
     def _alu_expr(self, op: ALUOp, dtype: np.dtype, args: tuple[str, ...]) -> str:
         dtype = np.dtype(dtype)
         ctype = _ctype(dtype)
         if dtype.kind in {"i", "u"}:
             if op in {ALUOp.ADD, ALUOp.SUB, ALUOp.MUL, ALUOp.NEG, ALUOp.DIV, ALUOp.MOD}:
                 if op in {ALUOp.DIV, ALUOp.MOD}:
+                    divisor_id = self._current_divisor_id
+                    divisor = self.constants.get(divisor_id) if divisor_id is not None else None
+                    constant_divisor = divisor is not None and int(cast(Any, divisor)) != 0
                     if dtype.kind == "i":
-                        name = "floor_i64" if op is ALUOp.DIV else "mod_i64"
-                        self._status_helper(name)
+                        name = (
+                            ("floor_i64_const" if op is ALUOp.DIV else "mod_i64_const")
+                            if constant_divisor
+                            else ("floor_i64" if op is ALUOp.DIV else "mod_i64")
+                        )
+                        if not constant_divisor:
+                            self._status_helper(name)
                         self._helper(name)
-                        return f"(({ctype}){name}((int64_t)({args[0]}), (int64_t)({args[1]}), &status))"
-                    name = "udiv_u64" if op is ALUOp.DIV else "umod_u64"
-                    self._status_helper(name)
+                        result_cast = self._integer_result_cast(dtype)
+                        left = args[0] if dtype.itemsize == 8 else f"(int64_t)({args[0]})"
+                        right = args[1] if dtype.itemsize == 8 else f"(int64_t)({args[1]})"
+                        suffix = "" if constant_divisor else ", &status"
+                        expression = f"{name}({left}, {right}{suffix})"
+                        return f"(({result_cast}){expression})" if result_cast else expression
+                    name = (
+                        ("udiv_u64_const" if op is ALUOp.DIV else "umod_u64_const")
+                        if constant_divisor
+                        else ("udiv_u64" if op is ALUOp.DIV else "umod_u64")
+                    )
+                    if not constant_divisor:
+                        self._status_helper(name)
                     self._helper(name)
-                    return f"(({ctype}){name}((uint64_t)({args[0]}), (uint64_t)({args[1]}), &status))"
+                    result_cast = self._integer_result_cast(dtype)
+                    left = args[0] if dtype.itemsize == 8 else f"(uint64_t)({args[0]})"
+                    right = args[1] if dtype.itemsize == 8 else f"(uint64_t)({args[1]})"
+                    suffix = "" if constant_divisor else ", &status"
+                    expression = f"{name}({left}, {right}{suffix})"
+                    return f"(({result_cast}){expression})" if result_cast else expression
                 if op is ALUOp.NEG:
-                    return f"(({ctype})(-({args[0]})))"
+                    expression = f"-({args[0]})"
+                    return f"(({ctype})({expression}))" if self._integer_result_cast(dtype) else expression
                 symbol = _BINARY_SYMBOLS[op]
-                return f"(({ctype})(({args[0]}) {symbol} ({args[1]})))"
+                expression = f"(({args[0]}) {symbol} ({args[1]}))"
+                return f"(({ctype}){expression})" if self._integer_result_cast(dtype) else expression
             if op is ALUOp.MAXIMUM:
                 return f"(({args[0]} < {args[1]}) ? {args[1]} : {args[0]})"
             if op is ALUOp.MINIMUM:
@@ -659,6 +732,11 @@ class _Renderer:
             return f"((_Float16){expression})" if widened else expression
         _cap(op, f"dtype {dtype.name} is not scalar-renderable")
         raise AssertionError
+
+    @property
+    def _current_divisor_id(self) -> int | None:
+        """The divisor of the ALU currently being lowered, when available."""
+        return getattr(self, "_alu_divisor_id", None)
 
     def _load_expr(self, buffer_id: int, dtype: np.dtype, offset: str) -> str:
         name = self._buffer_name(buffer_id, input_buffer=True)
@@ -713,7 +791,7 @@ class _Renderer:
         start, stop, step = map(_c_i64_literal, (attrs.start, attrs.stop, attrs.step))
         condition = f"{control} < {stop}" if attrs.step > 0 else f"{control} > {stop}"
         parallel = self.parallelized and attrs.parallel_candidate
-        if parallel:
+        if attrs.step == 1:
             update = f"{control}++"
         elif attrs.step > 0:
             update = f"({control} > INT64_MAX - {step} ? {stop} : {control} + {step})"
@@ -721,11 +799,13 @@ class _Renderer:
             update = f"({control} < INT64_MIN - {step} ? {stop} : {control} + {step})"
         if parallel:
             self.line("#pragma omp parallel for")
-        header = f"for (int64_t {control} = {start}; {condition}; {update if parallel else f'{control} = {update}'})"
+        header = f"for (int64_t {control} = {start}; {condition}; {update if attrs.step == 1 else f'{control} = {update}'})"
         self.line(f"{header} {{")
         self.writer.indent += 1
         self.types[instr.result.id] = dtype
-        self.values[instr.result.id] = f"(({_ctype(dtype)}){control})"
+        self.values[instr.result.id] = (
+            control if dtype == np.dtype("int64") else f"(({_ctype(dtype)}){control})"
+        )
 
     def _render_loop_end(self, instr: LinearInstr) -> None:
         del instr
@@ -735,7 +815,17 @@ class _Renderer:
     def _render_const(self, instr: LinearInstr) -> None:
         attrs = instr.attrs
         assert isinstance(attrs, ConstAttrs) and instr.result is not None
-        self._value_declaration(instr.result, _literal(attrs.value, instr.result.type.dtype))
+        dtype = np.dtype(instr.result.type.dtype)
+        key = (dtype.str, np.asarray(attrs.value, dtype=dtype)[()].tobytes())
+        name = self.constant_names.get(key)
+        if name is None:
+            name = f"c_{instr.result.id}"
+            self.constant_names[key] = name
+            self.constant_declarations.append(
+                f"{_scalar_type(instr.result.type, 'CONST')} {name} = {_literal(attrs.value, dtype)};"
+            )
+        self.types[instr.result.id] = dtype
+        self.values[instr.result.id] = name
 
     def _render_cast(self, instr: LinearInstr) -> None:
         attrs = instr.attrs
@@ -751,11 +841,15 @@ class _Renderer:
         attrs = instr.attrs
         assert isinstance(attrs, ALUAttrs) and instr.result is not None
         status_before = self.status_uses
-        self._value_declaration(
-            instr.result,
-            self._alu_expr(attrs.op, instr.result.type.dtype, tuple(self._expr(item) for item in instr.operands)),
-            check_status=self.status_uses != status_before,
-        )
+        self._alu_divisor_id = instr.operands[1] if attrs.op in {ALUOp.DIV, ALUOp.MOD} and len(instr.operands) > 1 else None
+        try:
+            self._value_declaration(
+                instr.result,
+                self._alu_expr(attrs.op, instr.result.type.dtype, tuple(self._expr(item) for item in instr.operands)),
+                check_status=self.status_uses != status_before,
+            )
+        finally:
+            self._alu_divisor_id = None
 
     def _render_compare(self, instr: LinearInstr) -> None:
         attrs = instr.attrs
@@ -815,6 +909,25 @@ class _Renderer:
         proof = self._memory_proof(instr, attrs)
         dtype = np.dtype(result.type.dtype) if load and result is not None else self._dtype(instr.operands[1])
         self._register_buffer(attrs.buffer_id, dtype)
+        offset_dtype = self._validate_memory_offset(instr, instr.operands[0])
+        # A schedule proof establishes a non-empty, valid offset.  Keep this
+        # common case as a direct C access; every other policy still goes
+        # through the conservative offset/check scaffolding below.
+        if (
+            proof.kind is MemoryProofKind.SCHEDULE_BOUNDS
+            and attrs.bounds is BoundsPolicy.ERROR
+            and not attrs.has_mask
+            and proof.extent > 0
+        ):
+            offset_expression = self._expr(instr.operands[0])
+            if load:
+                assert result is not None
+                self.types[result.id] = dtype
+                self.values[result.id] = f"v_{result.id}"
+                self.line(f"{_ctype(dtype)} v_{result.id} = {self._load_expr(attrs.buffer_id, dtype, offset_expression)};")
+            else:
+                self.line(self._store_statement(attrs.buffer_id, dtype, offset_expression, self._expr(instr.operands[1])))
+            return
         self.line(f"/* {'LOAD' if load else 'STORE'} bounds={attrs.bounds.name}: flat offset/predicate are authoritative IR values */")
         offset, offset_dtype = self._memory_offset(instr, instr.operands[0])
         value = self._expr(instr.operands[1]) if not load else ""
@@ -895,9 +1008,14 @@ class _Renderer:
         name = self.accumulators[instr.accumulator][0]
         init = self.reduce_defs[instr.accumulator]
         assert isinstance(init.attrs, ReduceInitAttrs)
+        accumulator_dtype = reduction_accumulator_dtype(init.attrs.value_type.dtype)
+        if accumulator_dtype == np.dtype(instr.result.type.dtype):
+            self.types[instr.result.id] = np.dtype(instr.result.type.dtype)
+            self.values[instr.result.id] = name
+            return
         self._value_declaration(
             instr.result,
-            self._cast_expr(name, reduction_accumulator_dtype(init.attrs.value_type.dtype), instr.result.type.dtype),
+            self._cast_expr(name, accumulator_dtype, instr.result.type.dtype),
             check_status=self.status_uses != status_before,
         )
 
@@ -933,24 +1051,39 @@ class _Renderer:
         writer.preamble_line(
             "/* c-scalar-v1; source_identity=__SOURCE_ID__ */"
         )
-        for include in ("stdint.h", "stdbool.h", "stddef.h", "limits.h", "math.h"):
-            writer.include(include)
+        # Keep the common scalar kernel small.  stdint.h is part of the ABI
+        # (and supplies the exact-width limit/literal macros); the other
+        # headers are selected from actually emitted constructs.
+        writer.include("stdint.h")
+        fragments = "\n".join((*self.writer.helpers.values(), *self.writer.lines))
+        if any(
+            token in fragments
+            for token in (
+                "NAN", "INFINITY", "copysign", "expf(", "exp(", "fmod",
+                "isfinite", "isnan", "logf(", "log(", "signbit", "sinf(",
+                "sin(", "sqrtf(", "sqrt(", "cosf(", "cos(",
+            )
+        ):
+            writer.include("math.h")
         if self.parallelized:
             writer.include("omp.h")
-        for name, value in (
-            ("STATUS_OK", str(C_STATUS_OK)),
-            ("STATUS_ASSERT", str(C_STATUS_ASSERT)),
-            ("STATUS_DIV0", str(C_STATUS_DIVIDE_BY_ZERO)),
-            ("STATUS_CAST", str(C_STATUS_CAST)),
-            ("STATUS_BOUNDS", str(C_STATUS_BOUNDS)),
-        ):
-            writer.declaration(f"#define {name} {value}")
+        status_values = {
+            "STATUS_OK": C_STATUS_OK,
+            "STATUS_ASSERT": C_STATUS_ASSERT,
+            "STATUS_DIV0": C_STATUS_DIVIDE_BY_ZERO,
+            "STATUS_CAST": C_STATUS_CAST,
+            "STATUS_BOUNDS": C_STATUS_BOUNDS,
+        }
+        status_fragments = fragments
+        for name, value in status_values.items():
+            if name != "STATUS_OK" and name in status_fragments:
+                writer.declaration(f"#define {name} {value}")
         for name, source in self.writer.helpers.items():
             writer.helper(name, source)
         writer.line(f"int32_t {symbol}(void *const buffers[]) {{")
         writer.indent = 1
         if self.status_uses:
-            writer.line("int32_t status = STATUS_OK;")
+            writer.line("int32_t status = 0;")
         for buffer_ids, input_buffer, index_offset in (
             (self.kernel.input_buffer_ids, True, 0),
             (self.kernel.output_buffer_ids, False, len(self.kernel.input_buffer_ids)),
@@ -966,8 +1099,9 @@ class _Renderer:
                 writer.line(
                     f"{qualifier}{storage} *{restrict}{name} = ({qualifier}{storage} *)buffers[{index_offset + index}];"
                 )
+        writer.extend(self.constant_declarations)
         writer.extend(self.writer.lines)
-        writer.line("return status;" if self.status_uses else "return STATUS_OK;")
+        writer.line("return status;" if self.status_uses else "return 0;")
         writer.line("}")
         return writer.render()
 

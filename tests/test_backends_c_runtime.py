@@ -12,6 +12,7 @@ import pytest
 from backends.c import CBackend, CBufferMetadata, CKernelResource, COptions
 from backends.c.runtime import CHostBuffer, CExecutionRuntime
 import backends.c.compiler as compiler
+from core import Tensor
 from execution import LaunchError, build_execution_plan, compile_schedule, prepare
 from schedule import create_schedule, plan_memory
 from schedule.memory import MemoryArena
@@ -48,6 +49,28 @@ def _resource(
         parallelized=parallelized,
     )
     return resource
+
+
+def _run_real_schedule(expression, inputs: tuple[np.ndarray, ...]) -> tuple[np.ndarray, ...]:
+    backend = CBackend(COptions(clang_path=shutil.which("clang"), replay="off"))
+    schedule = create_schedule(expression, use_cache=False)
+    memory_plan = plan_memory(schedule)
+    compiled = compile_schedule(schedule, backend=backend)
+    assert all(cast(CKernelResource, item.resource).parallelized for item in compiled)
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    executable = prepare(
+        plan,
+        schedule=schedule,
+        runtime=CExecutionRuntime(),
+        memory_plan=memory_plan,
+        compiled=compiled,
+        backend=backend,
+        constants=(),
+    )
+    try:
+        return tuple(np.array(value, copy=True) for value in executable.run(inputs))
+    finally:
+        executable.clear()
 
 
 @dataclass
@@ -123,6 +146,39 @@ def test_parallelized_kernel_rejects_input_output_alias_before_native_call() -> 
         runtime.launch(resource, (values, values))
     assert called == []
     resource.clear()
+
+
+def test_parallelized_kernel_accepts_read_read_input_alias_and_rejects_output_overlap() -> None:
+    function_type = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p))
+    function = function_type(lambda _buffers: 0)
+    resource = CKernelResource(
+        symbol="kernel_parallel_aliases",
+        input_buffers=(
+            CBufferMetadata(0, np.dtype("float32"), extent=1),
+            CBufferMetadata(1, np.dtype("float32"), extent=1),
+        ),
+        output_buffers=(
+            CBufferMetadata(2, np.dtype("float32"), extent=1),
+            CBufferMetadata(3, np.dtype("float32"), extent=1),
+        ),
+        compiler_identity="clang|test|native",
+        target="native",
+        config_identity=compiler._config_identity(compiler.COptions()),
+        artifact_identity="2" * 64,
+        callable=function,
+        source="#pragma omp parallel for\n",
+        parallelized=True,
+    )
+    runtime = CExecutionRuntime()
+    shared = np.zeros(1, dtype=np.float32)
+    first_output = np.zeros(1, dtype=np.float32)
+    second_output = np.zeros(1, dtype=np.float32)
+    try:
+        runtime.launch(resource, (shared, shared, first_output, second_output))
+        with pytest.raises(ValueError, match="output buffers"):
+            runtime.launch(resource, (first_output, second_output, shared, shared))
+    finally:
+        resource.clear()
 
 
 def test_launch_accepts_zero_copy_generic_readonly_exporter_and_rejects_output() -> None:
@@ -235,8 +291,6 @@ def test_synchronize_and_constant_binding_are_synchronous_noops() -> None:
 
 @pytest.mark.skipif(shutil.which("clang") is None, reason="requires clang")
 def test_real_compile_prepare_run_repeatedly_and_clear_lifecycle() -> None:
-    from core import Tensor
-
     source = Tensor.input("phase2_runtime_source", (2, 2), dtype="float32")
     schedule = create_schedule(source + 1, use_cache=False)
     memory_plan = plan_memory(schedule)
@@ -266,6 +320,27 @@ def test_real_compile_prepare_run_repeatedly_and_clear_lifecycle() -> None:
         executable.clear()
     assert artifact is not None
     assert not os.path.exists(artifact)
+
+
+@pytest.mark.skipif(shutil.which("clang") is None, reason="requires clang")
+def test_real_parallel_broadcast_permutation_and_multi_output_match_numpy() -> None:
+    source = Tensor.input("runtime_parallel_broadcast", (2, 3, 4), dtype="float32")
+    bias = Tensor.input("runtime_parallel_bias", (4,), dtype="float32")
+    source_data = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+    bias_data = np.arange(4, dtype=np.float32)
+    broadcast = _run_real_schedule(source + bias, (source_data, bias_data))[0]
+    np.testing.assert_array_equal(broadcast, source_data + bias_data)
+
+    permuted_source = Tensor.input("runtime_parallel_permutation", (2, 3, 4), dtype="float32")
+    permuted = _run_real_schedule(permuted_source.transpose(0, 1) + 1, (source_data,))[0]
+    np.testing.assert_array_equal(permuted, np.transpose(source_data, (1, 0, 2)) + 1)
+
+    multi_source = Tensor.input("runtime_parallel_multi_output", (2, 3, 4), dtype="float32")
+    first, second = _run_real_schedule(
+        (multi_source + 1, multi_source * 2), (source_data,)
+    )
+    np.testing.assert_array_equal(first, source_data + 1)
+    np.testing.assert_array_equal(second, source_data * 2)
 
 
 @pytest.mark.skipif(shutil.which("clang") is None, reason="requires clang")

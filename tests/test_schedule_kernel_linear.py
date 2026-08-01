@@ -16,7 +16,15 @@ from core.tensor import where
 from schedule import create_schedule
 from schedule.fusion.ir import BoundsCheck as SourceBoundsCheck
 from schedule.fusion.ir import BoundsPolicy as SourceBoundsPolicy
-from schedule.fusion.ir import ExprFactory, Range, RangeKernel, RangeKind, Store
+from schedule.fusion.ir import (
+    Expr,
+    ExprFactory,
+    ExprOp,
+    Range,
+    RangeKernel,
+    RangeKind,
+    Store,
+)
 from schedule.kernel import schedule_global
 from schedule.kernel.linear import (
     ALU_RULES,
@@ -34,6 +42,7 @@ from schedule.kernel.linear import (
     IotaAttrs,
     LinearInstr,
     LinearKernelIR,
+    LinearMemoryProof,
     LinearOp,
     LoadAttrs,
     LoopBeginAttrs,
@@ -46,6 +55,7 @@ from schedule.kernel.linear import (
     StoreAttrs,
     TieBreak,
     ValueType,
+    MemoryProofKind,
     linearize,
     render_linear_kernel,
     validate_linear_kernel,
@@ -234,6 +244,109 @@ def test_linearize_source_error_bounds_emit_guarded_assertions() -> None:
     validate_linear_kernel(ir)
 
 
+def test_linearize_structural_cse_shares_pure_and_boolean_lowering_only() -> None:
+    source = Tensor.input("linear_structural_cse", (8,), dtype="float32")
+    output = (source + 1).node
+    range_ = Range(0, 4, RangeKind.LOOP)
+
+    def make_load() -> object:
+        factory = ExprFactory()
+        axis = factory.axis(range_)
+        index = factory.add(axis, factory.constant(1, np.int64))
+        predicate = factory.lt(axis, factory.constant(4, np.int64))
+        return factory.load(
+            source.node,
+            (index,),
+            dtype=np.float32,
+            predicate=predicate,
+            bounds_checks=(SourceBoundsCheck(index, 8, SourceBoundsPolicy.ERROR),),
+        )
+
+    left = make_load()
+    right = make_load()
+    value_factory = ExprFactory()
+    value = value_factory.add(cast(Expr, left), cast(Expr, right))
+    range_kernel = RangeKernel(
+        (range_,),
+        (source.node,),
+        (output,),
+        (Store(output, (ExprFactory().axis(range_),), value),),
+    )
+    scheduled = schedule_kernel(
+        range_kernel,
+        input_buffer_ids=(0,),
+        output_buffer_ids=(1,),
+        policy=CSchedulePolicy(),
+    )
+    ir = linearize(scheduled)
+
+    assert sum(item.op is LinearOp.LOAD for item in ir.instructions) == 2
+    # One ADD computes the shared load index and one combines the two loads.
+    assert sum(
+        item.op is LinearOp.ALU
+        and isinstance(item.attrs, ALUAttrs)
+        and item.attrs.op is ALUOp.ADD
+        for item in ir.instructions
+    ) == 2
+    assert sum(
+        item.op is LinearOp.ALU
+        and isinstance(item.attrs, ALUAttrs)
+        and item.attrs.op is ALUOp.MINIMUM
+        for item in ir.instructions
+    ) == 1
+    assert sum(
+        item.op is LinearOp.ALU
+        and isinstance(item.attrs, ALUAttrs)
+        and item.attrs.op is ALUOp.MAXIMUM
+        for item in ir.instructions
+    ) == 1
+    assert sum(item.op is LinearOp.COMPARE for item in ir.instructions) == 4
+    validate_linear_kernel(ir)
+
+
+def test_linearize_integer_index_identities_and_idempotent_modulo() -> None:
+    factory = ExprFactory()
+    range_ = Range(0, 4, RangeKind.LOOP)
+    axis = factory.axis(range_)
+    divisor = factory.constant(3, np.int64)
+    modulo = factory.mod(factory.mod(axis, divisor), divisor)
+    zero = factory.constant(0, np.int64)
+    # Construct this one directly so the test reaches lowering rather than
+    # ExprFactory's earlier x + 0 simplification.
+    zero_sum = Expr(ExprOp.ADD, np.dtype(np.int64), (axis, zero))
+    scheduled = _clamp_scheduled(
+        (4,),
+        (modulo,),
+        (),
+        loop_ranges=(range_,),
+        store_indices=(zero_sum,),
+    )
+    ir = linearize(scheduled)
+
+    assert sum(
+        item.op is LinearOp.ALU
+        and isinstance(item.attrs, ALUAttrs)
+        and item.attrs.op is ALUOp.MOD
+        for item in ir.instructions
+    ) == 1
+    assert not any(
+        item.op is LinearOp.ALU
+        and isinstance(item.attrs, ALUAttrs)
+        and item.attrs.op is ALUOp.MUL
+        and any(
+            item_id in {
+                instruction.result.id
+                for instruction in ir.instructions
+                if instruction.op is LinearOp.CONST and instruction.result is not None
+                and cast(ConstAttrs, instruction.attrs).value == 0
+            }
+            for item_id in item.operands
+        )
+        for item in ir.instructions
+    )
+    validate_linear_kernel(ir)
+
+
 def test_linearize_serial_sum_argmax_and_compound_reductions_are_lifecycled() -> None:
     source = Tensor.input("linear_reduce", (2, 4), dtype="float32")
     for value, expected in (
@@ -324,6 +437,32 @@ def test_linearize_where_reduction_reopens_distinct_loop_instances_safely() -> N
     assert reduction_loops[0].result is not None
     assert reduction_loops[1].result is not None
     assert reduction_loops[0].result.id != reduction_loops[1].result.id
+
+
+def test_linearize_reopened_reduction_does_not_reuse_inner_scope_constants() -> None:
+    source = Tensor.input("where_reduction_stride_source", (2, 3, 4), dtype="float32")
+    condition = Tensor.input("where_reduction_stride_condition", (2, 4), dtype="bool")
+    value = where(condition, source.sum(1), Tensor.scalar(1.0, dtype="float32"))
+    ir = linearize(schedule_one(single_kernel(value)))
+
+    constants = {
+        instruction.result.id: cast(ConstAttrs, instruction.attrs).value
+        for instruction in ir.instructions
+        if instruction.op is LinearOp.CONST and instruction.result is not None
+    }
+    stride_constants = {
+        operand
+        for instruction in ir.instructions
+        if instruction.op is LinearOp.ALU
+        and isinstance(instruction.attrs, ALUAttrs)
+        and instruction.attrs.op is ALUOp.MUL
+        for operand in instruction.operands
+        if constants.get(operand) == 4
+    }
+    # The selected reduction is reopened in a second loop instance.  Its
+    # stride constants must not be borrowed from the first closed instance.
+    assert len(stride_constants) == 2
+    validate_linear_kernel(ir)
 
 
 def test_linearize_empty_serial_reduction_emits_zero_trip_loop_and_identity_final() -> None:
@@ -695,3 +834,200 @@ def test_deterministic_rendering_includes_closed_attrs_and_has_no_addresses() ->
     assert "linear kernel inputs=[] outputs=[12]" in first
     assert "const" in first and "value=2.0" in first and "bounds=ERROR" in first
     assert "0x" not in first
+
+
+def _parallel_flatten_kernel(
+    dimensions: tuple[int, ...] = (2, 3),
+    *,
+    store_stride: int | None = None,
+    load_bias: int = 0,
+    outputs: tuple[int, ...] = (20,),
+    index_dtype: str | np.dtype = "int64",
+) -> LinearKernelIR:
+    index_type = ValueType(np.dtype(index_dtype))
+    instructions = []
+    next_id = 0
+    next_value = 0
+    loop_values = []
+    for axis, extent in enumerate(dimensions):
+        loop_values.append(next_value)
+        instructions.append(
+            ins(
+                next_id,
+                LinearOp.LOOP_BEGIN,
+                Result(next_value, index_type),
+                (),
+                LoopBeginAttrs(axis, 0, extent, 1, axis == 0),
+            )
+        )
+        next_id += 1
+        next_value += 1
+
+    offset = loop_values[0]
+    for axis, value_id in enumerate(loop_values):
+        stride = int(np.prod(dimensions[axis + 1 :], dtype=np.int64))
+        if axis == 0 and store_stride is not None:
+            stride = store_stride
+        term = value_id
+        if stride != 1:
+            instructions.append(ins(next_id, LinearOp.CONST, Result(next_value, index_type), (), ConstAttrs(stride)))
+            next_id += 1
+            instructions.append(ins(next_id, LinearOp.ALU, Result(next_value + 1, index_type), (value_id, next_value), ALUAttrs(ALUOp.MUL)))
+            term = next_value + 1
+            next_id += 1
+            next_value += 2
+        if axis == 0:
+            offset = term
+        else:
+            instructions.append(ins(next_id, LinearOp.ALU, Result(next_value, index_type), (offset, term), ALUAttrs(ALUOp.ADD)))
+            offset = next_value
+            next_id += 1
+            next_value += 1
+
+    store_offset = offset
+    load_offset = offset
+    if load_bias:
+        instructions.append(ins(next_id, LinearOp.CONST, Result(next_value, index_type), (), ConstAttrs(load_bias)))
+        next_id += 1
+        instructions.append(ins(next_id, LinearOp.ALU, Result(next_value + 1, index_type), (offset, next_value), ALUAttrs(ALUOp.ADD)))
+        load_offset = next_value + 1
+        next_id += 1
+        next_value += 2
+
+    load_id = next_id
+    load_value = next_value
+    instructions.append(ins(load_id, LinearOp.LOAD, Result(load_value, F32), (load_offset,), LoadAttrs(10, BoundsPolicy.ERROR)))
+    next_id += 1
+    next_value += 1
+    store_ids = []
+    for buffer_id in outputs:
+        store_ids.append(next_id)
+        instructions.append(ins(next_id, LinearOp.STORE, None, (store_offset, load_value), StoreAttrs(buffer_id, BoundsPolicy.ERROR)))
+        next_id += 1
+    for value_id in reversed(loop_values):
+        instructions.append(ins(next_id, LinearOp.LOOP_END, None, (value_id,), NoAttrs()))
+        next_id += 1
+    proofs = [LinearMemoryProof(load_id, 10, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, int(np.prod(dimensions)))]
+    proofs.extend(
+        LinearMemoryProof(store_id, buffer_id, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, int(np.prod(dimensions)))
+        for store_id, buffer_id in zip(store_ids, outputs)
+    )
+    return LinearKernelIR((10,), outputs, 0, tuple(instructions), tuple(proofs))
+
+
+@pytest.mark.parametrize("dimensions", [(2, 3), (2, 3, 4)])
+def test_parallel_proof_accepts_canonical_nested_flattening(dimensions: tuple[int, ...]) -> None:
+    _parallel_flatten_kernel(dimensions).validate()
+
+
+@pytest.mark.parametrize(
+    ("dimensions", "index_dtype"),
+    [((100, 2), "int8"), ((50_000, 50_000), "int32")],
+)
+def test_parallel_proof_rejects_narrow_nested_index_arithmetic(
+    dimensions: tuple[int, int], index_dtype: str
+) -> None:
+    # The flattened domains exceed the representable width of the candidate's
+    # narrow induction/offset values.  Python's unbounded affine arithmetic
+    # must not turn those wrapped C values into a false proof.
+    with pytest.raises(ValueError, match="scalar signed int64"):
+        _parallel_flatten_kernel(dimensions, index_dtype=index_dtype).validate()
+
+
+def test_parallel_proof_rejects_marked_float_to_uint_cast() -> None:
+    base = _parallel_flatten_kernel()
+    load = next(item for item in base.instructions if item.op is LinearOp.LOAD)
+    assert load.result is not None
+    cast_value = max(
+        result.id
+        for instruction in base.instructions
+        if (result := instruction.result) is not None
+    ) + 1
+    cast = ins(
+        max(item.id for item in base.instructions) + 1,
+        LinearOp.CAST,
+        Result(cast_value, ValueType(np.dtype("uint32"))),
+        (load.result.id,),
+        CastAttrs(np.dtype("uint32")),
+    )
+    stores = [
+        replace(
+            item,
+            operands=(item.operands[0], cast_value, *item.operands[2:]),
+        )
+        if item.op is LinearOp.STORE
+        else item
+        for item in base.instructions
+    ]
+    cast_position = next(index for index, item in enumerate(stores) if item.op is LinearOp.STORE)
+    instructions = (*stores[:cast_position], cast, *stores[cast_position:])
+    with pytest.raises(ValueError, match="float-to-integer"):
+        replace(base, instructions=instructions).validate()
+
+
+def test_parallel_proof_rejects_colliding_store_coefficients() -> None:
+    with pytest.raises(ValueError, match="canonical flattening"):
+        _parallel_flatten_kernel(store_stride=2).validate()
+
+
+def test_parallel_proof_rejects_out_of_range_affine_load() -> None:
+    with pytest.raises(ValueError, match="LOAD offset"):
+        _parallel_flatten_kernel(load_bias=1).validate()
+
+
+def test_parallel_proof_requires_exact_store_proof_extent() -> None:
+    ir = _parallel_flatten_kernel()
+    store_proof = ir.memory_proofs[1]
+    bad_proof = replace(store_proof, extent=5)
+    with pytest.raises(ValueError, match="canonical flattening|SCHEDULE_BOUNDS"):
+        replace(ir, memory_proofs=(ir.memory_proofs[0], bad_proof)).validate()
+
+
+def test_parallel_proof_rejects_loop_outside_candidate() -> None:
+    ir = _parallel_flatten_kernel()
+    extra = (
+        ins(100, LinearOp.LOOP_BEGIN, Result(100, I64), (), LoopBeginAttrs(9, 0, 2, 1)),
+        ins(101, LinearOp.LOOP_END, None, (100,), NoAttrs()),
+    )
+    with pytest.raises(ValueError, match="nested|candidate"):
+        replace(ir, instructions=ir.instructions + extra).validate()
+
+
+def test_parallel_proof_rejects_nested_reduction_status_mask_and_zero_extent() -> None:
+    base = _parallel_flatten_kernel()
+
+    status = (
+        ins(100, LinearOp.CONST, Result(100, ValueType(np.dtype(np.bool_))), (), ConstAttrs(True)),
+        ins(101, LinearOp.ASSERT, None, (100,), NoAttrs()),
+    )
+    with pytest.raises(ValueError, match="status"):
+        replace(base, instructions=(base.instructions[0], *status, *base.instructions[1:])).validate()
+
+    load = next(item for item in base.instructions if item.op is LinearOp.LOAD)
+    mask = ins(100, LinearOp.CONST, Result(100, ValueType(np.dtype(np.bool_))), (), ConstAttrs(True))
+    masked_load = replace(load, operands=(load.operands[0], 100), attrs=LoadAttrs(10, BoundsPolicy.ERROR, True, True))
+    masked = list(base.instructions)
+    load_position = masked.index(load)
+    masked[load_position : load_position + 1] = [mask, masked_load]
+    with pytest.raises(ValueError, match="unmasked|mask"):
+        replace(base, instructions=tuple(masked)).validate()
+
+    reduction = (
+        ins(100, LinearOp.REDUCE_INIT, None, (), ReduceInitAttrs(ReduceOp.SUM, F32, 0.0, (9,)), 100),
+        ins(101, LinearOp.LOOP_BEGIN, Result(101, I64), (), LoopBeginAttrs(9, 0, 2, 1)),
+        ins(102, LinearOp.CONST, Result(102, F32), (), ConstAttrs(1.0)),
+        ins(103, LinearOp.REDUCE_UPDATE, None, (102,), NoAttrs(), 100),
+        ins(104, LinearOp.LOOP_END, None, (101,), NoAttrs()),
+        ins(105, LinearOp.REDUCE_FINAL, Result(105, F32), (), NoAttrs(), 100),
+    )
+    with pytest.raises(ValueError, match="reduction"):
+        replace(base, instructions=(base.instructions[0], *reduction, *base.instructions[1:])).validate()
+
+    nested_begin = base.instructions[1]
+    zero = replace(nested_begin, attrs=LoopBeginAttrs(1, 0, 0, 1))
+    with pytest.raises(ValueError, match="extent|positive"):
+        replace(base, instructions=(base.instructions[0], zero, *base.instructions[2:])).validate()
+
+
+def test_parallel_proof_accepts_multiple_canonical_outputs() -> None:
+    _parallel_flatten_kernel(outputs=(20, 21)).validate()

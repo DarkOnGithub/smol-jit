@@ -69,6 +69,17 @@ class _ArgReduceAccumulatorState:
 _AccumulatorState = _ReduceAccumulatorState | _ArgReduceAccumulatorState
 
 
+def _is_scalar_signed_int64(value_type: ValueType) -> bool:
+    """Whether a value is safe to use in the Python affine proof.
+
+    The proof computes affine intervals with Python integers and then relies
+    on those intervals to describe the machine values used for C indexing.
+    Narrow or unsigned SSA integers can wrap before that proof reaches C, so
+    they are deliberately not accepted as proof terms.
+    """
+    return value_type.shape == () and value_type.dtype == np.dtype("int64")
+
+
 @dataclass(frozen=True, slots=True)
 class LinearParallelFacts:
     """Independently validated facts needed for one OpenMP counted loop."""
@@ -76,6 +87,33 @@ class LinearParallelFacts:
     loop_instruction_id: int
     induction_value_id: int
     memory_instruction_ids: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _Affine:
+    constant: int
+    coefficients: tuple[int, ...]
+
+
+def _affine_add(left: _Affine, right: _Affine, sign: int = 1) -> _Affine:
+    return _Affine(
+        left.constant + sign * right.constant,
+        tuple(a + sign * b for a, b in zip(left.coefficients, right.coefficients)),
+    )
+
+
+def _affine_scale(value: _Affine, factor: int) -> _Affine:
+    return _Affine(
+        value.constant * factor,
+        tuple(item * factor for item in value.coefficients),
+    )
+
+
+def _product(values: tuple[int, ...] | list[int]) -> int:
+    result = 1
+    for value in values:
+        result *= value
+    return result
 
 
 def _kind(dtype: np.dtype) -> str:
@@ -457,7 +495,7 @@ def validate_linear_kernel(kernel: LinearKernelIR) -> None:
 
 
 def parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
-    """Recompute the narrow, direct OpenMP legality proof from Linear IR."""
+    """Recompute the authoritative counted-loop legality proof from Linear IR."""
     candidate_loops = tuple(
         instr
         for instr in kernel.instructions
@@ -469,20 +507,89 @@ def parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
         return None
     if len(candidate_loops) != 1:
         _fail("Linear IR may contain at most one parallel candidate loop")
-    loop = candidate_loops[0]
-    assert isinstance(loop.attrs, LoopBeginAttrs)
-    loops = tuple(instr for instr in kernel.instructions if instr.op is LinearOp.LOOP_BEGIN)
-    ends = tuple(instr for instr in kernel.instructions if instr.op is LinearOp.LOOP_END)
-    if len(loops) != 1 or len(ends) != 1:
-        _fail("parallel candidate requires exactly one counted loop")
-    if loop.result is None or loop.attrs.start != 0 or loop.attrs.step != 1 or loop.attrs.stop <= 0:
+
+    # Recover lexical loop intervals.  Structural validation normally performs
+    # this check first, but keeping the proof self-contained avoids treating a
+    # malformed interval as an OpenMP proof if this function is called directly.
+    loop_records: list[dict[str, Any]] = []
+    loop_stack: list[dict[str, Any]] = []
+    active_at: dict[int, tuple[dict[str, Any], ...]] = {}
+    for position, instr in enumerate(kernel.instructions):
+        if instr.op is LinearOp.LOOP_BEGIN:
+            record: dict[str, Any] = {
+                "instr": instr,
+                "position": position,
+                "depth": len(loop_stack),
+                "end": None,
+            }
+            loop_records.append(record)
+            loop_stack.append(record)
+        elif instr.op is LinearOp.LOOP_END:
+            if not loop_stack:
+                _fail("parallel candidate has an unmatched LOOP_END")
+            record = loop_stack.pop()
+            record["end"] = position
+        active_at[position] = tuple(loop_stack)
+    if loop_stack:
+        _fail("parallel candidate has an unbalanced loop scope")
+
+    candidate = candidate_loops[0]
+    candidate_record = next(
+        (record for record in loop_records if record["instr"] is candidate), None
+    )
+    if candidate_record is None or not loop_records or loop_records[0]["instr"] is not candidate:
+        _fail("parallel candidate must be the first, outermost LOOP_BEGIN")
+    if candidate_record["depth"] != 0:
+        _fail("parallel candidate must be outermost")
+    if candidate.result is None or not isinstance(candidate.attrs, LoopBeginAttrs):
+        _fail("parallel candidate must have an induction result")
+    if candidate.attrs.start != 0 or candidate.attrs.step != 1 or candidate.attrs.stop <= 0:
         _fail("parallel candidate loop must be a positive range starting at zero")
+    candidate_end = candidate_record["end"]
+    if not isinstance(candidate_end, int):
+        _fail("parallel candidate has no matching LOOP_END")
+
+    # Every loop in a parallel proof is a positive unit-step loop nested below
+    # the candidate.  In particular, a serial loop before or after the
+    # candidate cannot accidentally be hidden from the proof.
+    for record in loop_records:
+        instr = record["instr"]
+        assert isinstance(instr, LinearInstr)
+        attrs = instr.attrs
+        assert isinstance(attrs, LoopBeginAttrs)
+        if record is candidate_record:
+            continue
+        if record["position"] <= candidate_record["position"] or record["end"] is None:
+            _fail("every non-candidate loop must be nested inside the candidate")
+        if record["end"] >= candidate_end or record["depth"] <= candidate_record["depth"]:
+            _fail("every non-candidate loop must be lexically nested in the candidate")
+        if attrs.step != 1 or attrs.stop <= attrs.start:
+            _fail("nested parallel loops must have positive unit-step extents")
+
+    loops = tuple(record["instr"] for record in loop_records)
+    loop_result_ids: list[int] = []
+    loop_extents: list[int] = []
+    loop_starts: list[int] = []
+    for instr in loops:
+        assert isinstance(instr, LinearInstr)
+        assert isinstance(instr.attrs, LoopBeginAttrs)
+        if instr.result is None:
+            _fail("parallel loops must have induction results")
+        if not _is_scalar_signed_int64(instr.result.type):
+            _fail("parallel loop induction results must be scalar signed int64")
+        loop_result_ids.append(instr.result.id)
+        loop_extents.append(instr.attrs.stop - instr.attrs.start)
+        loop_starts.append(instr.attrs.start)
+    total_extent = 1
+    for extent in loop_extents:
+        if extent <= 0:
+            _fail("parallel loop extents must be positive")
+        total_extent *= extent
 
     forbidden = {
         LinearOp.PROGRAM_ID,
         LinearOp.IOTA,
         LinearOp.ASSERT,
-        LinearOp.CAST,
         LinearOp.REDUCE_INIT,
         LinearOp.REDUCE_UPDATE,
         LinearOp.REDUCE_FINAL,
@@ -493,14 +600,26 @@ def parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
         LinearOp.ARG_REDUCE_AXIS,
     }
     if any(instr.op in forbidden for instr in kernel.instructions):
-        _fail("parallel candidate contains a forbidden status, cast, or reduction operation")
-    if any(
-        instr.op is LinearOp.ALU
-        and isinstance(instr.attrs, ALUAttrs)
-        and instr.attrs.op in {ALUOp.DIV, ALUOp.MOD}
+        _fail("parallel candidate contains a forbidden status or reduction operation")
+    result_instruction: dict[int, LinearInstr] = {
+        instr.result.id: instr
         for instr in kernel.instructions
-    ):
-        _fail("parallel candidate contains integer division or modulo")
+        if instr.result is not None
+    }
+    for instr in kernel.instructions:
+        if instr.op is LinearOp.ALU and isinstance(instr.attrs, ALUAttrs):
+            if instr.attrs.op in {ALUOp.DIV, ALUOp.MOD}:
+                result_type = instr.result.type if instr.result is not None else None
+                if result_type is not None and _kind(result_type.dtype) == "integer":
+                    _fail("parallel candidate contains integer division or modulo")
+        if instr.op is LinearOp.CAST and instr.result is not None and instr.operands:
+            source = result_instruction.get(instr.operands[0])
+            if source is not None and source.result is not None:
+                if (
+                    _kind(source.result.type.dtype) == "floating"
+                    and _kind(instr.result.type.dtype) == "integer"
+                ):
+                    _fail("parallel candidate contains a checked float-to-integer cast")
     if set(kernel.input_buffer_ids) & set(kernel.output_buffer_ids):
         _fail("parallel candidate input and output buffer IDs must be disjoint")
 
@@ -511,41 +630,167 @@ def parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
     )
     if not memory:
         _fail("parallel candidate requires memory accesses")
+    memory_positions = {instr.id: position for position, instr in enumerate(kernel.instructions)}
+    active_loop_ids = {
+        position: tuple(
+            record["instr"].result.id
+            for record in active_at.get(position, ())
+            if record["instr"].result is not None
+        )
+        for position in range(len(kernel.instructions))
+    }
+    for instr in memory:
+        position = memory_positions[instr.id]
+        if position <= candidate_record["position"] or position >= candidate_end:
+            _fail("parallel candidate memory accesses must be inside the candidate scope")
+        offset_result = result_instruction.get(instr.operands[0]) if instr.operands else None
+        if (
+            offset_result is None
+            or offset_result.result is None
+            or not _is_scalar_signed_int64(offset_result.result.type)
+        ):
+            _fail("parallel candidate memory offsets must be scalar signed int64")
+
     proof_by_id = {proof.instruction_id: proof for proof in kernel.memory_proofs}
     if set(proof_by_id) != {instr.id for instr in memory}:
         _fail("parallel candidate memory proofs must cover exactly every memory instruction")
-    for instr in memory:
-        attrs = instr.attrs
-        assert isinstance(attrs, (LoadAttrs, StoreAttrs))
-        if attrs.bounds is not BoundsPolicy.ERROR or attrs.has_mask:
-            _fail("parallel candidate memory accesses must be unmasked ERROR accesses")
-        expected_operands = 1 if instr.op is LinearOp.LOAD else 2
-        if len(instr.operands) != expected_operands or instr.operands[0] != loop.result.id:
-            _fail("parallel candidate memory offsets must be the induction SSA value")
-        proof = proof_by_id[instr.id]
-        if (
-            proof.buffer_id != attrs.buffer_id
-            or proof.bounds is not BoundsPolicy.ERROR
-            or proof.kind is not MemoryProofKind.SCHEDULE_BOUNDS
-            or proof.extent != loop.attrs.stop
-            or proof.guard_instruction_id is not None
-        ):
-            _fail("parallel candidate requires matching ERROR and SCHEDULE_BOUNDS proofs")
+
+    # The summarizer deliberately has no fallback for arbitrary ALU or CAST
+    # expressions.  An offset is a proof term, not merely an expression that
+    # happened to be in bounds in one execution.
+    loop_index = {value_id: index for index, value_id in enumerate(loop_result_ids)}
+    memo: dict[int, _Affine | None] = {}
+    visiting: set[int] = set()
+
+    def summarize(value_id: int) -> _Affine | None:
+        if value_id in memo:
+            return memo[value_id]
+        if value_id in visiting:
+            return None
+        instruction = result_instruction.get(value_id)
+        if instruction is None or instruction.result is None:
+            memo[value_id] = None
+            return None
+        if not _is_scalar_signed_int64(instruction.result.type):
+            memo[value_id] = None
+            return None
+        zeroes = (0,) * len(loop_result_ids)
+        if instruction.op is LinearOp.LOOP_BEGIN:
+            index = loop_index.get(value_id)
+            result = None if index is None else _Affine(0, tuple(1 if i == index else 0 for i in range(len(loop_result_ids))))
+            memo[value_id] = result
+            return result
+        if instruction.op is LinearOp.CONST:
+            attrs = instruction.attrs
+            if not isinstance(attrs, ConstAttrs):
+                memo[value_id] = None
+                return None
+            value = attrs.value
+            if type(value) is bool:
+                memo[value_id] = None
+                return None
+            if type(value) is float:
+                if not isfinite(value) or not value.is_integer():
+                    memo[value_id] = None
+                    return None
+                value = int(value)
+            if type(value) is not int:
+                memo[value_id] = None
+                return None
+            result = _Affine(value, zeroes)
+            memo[value_id] = result
+            return result
+        if instruction.op is not LinearOp.ALU or not isinstance(instruction.attrs, ALUAttrs):
+            memo[value_id] = None
+            return None
+        visiting.add(value_id)
+        operands = tuple(summarize(operand) for operand in instruction.operands)
+        result: _Affine | None = None
+        if instruction.attrs.op is ALUOp.ADD and len(operands) == 2:
+            left, right = operands
+            if left is not None and right is not None:
+                result = _affine_add(left, right)
+        elif instruction.attrs.op is ALUOp.SUB and len(operands) == 2:
+            left, right = operands
+            if left is not None and right is not None:
+                result = _affine_add(left, right, -1)
+        elif instruction.attrs.op is ALUOp.NEG and len(operands) == 1:
+            value = operands[0]
+            if value is not None:
+                result = _affine_scale(value, -1)
+        elif instruction.attrs.op is ALUOp.MUL and len(operands) == 2:
+            left, right = operands
+            if left is not None and right is not None:
+                if not any(left.coefficients):
+                    result = _affine_scale(right, left.constant)
+                elif not any(right.coefficients):
+                    result = _affine_scale(left, right.constant)
+        visiting.remove(value_id)
+        memo[value_id] = result
+        return result
+
+    def interval(value: _Affine) -> tuple[int, int]:
+        minimum = maximum = value.constant
+        for coefficient, start, extent in zip(value.coefficients, loop_starts, loop_extents):
+            end = start + extent - 1
+            if coefficient >= 0:
+                minimum += coefficient * start
+                maximum += coefficient * end
+            else:
+                minimum += coefficient * end
+                maximum += coefficient * start
+        return minimum, maximum
 
     stores = tuple(instr for instr in memory if instr.op is LinearOp.STORE)
     if len(stores) != len(kernel.output_buffer_ids):
         _fail("parallel candidate must store every output exactly once")
     store_counts = {buffer_id: 0 for buffer_id in kernel.output_buffer_ids}
-    for instr in stores:
-        assert isinstance(instr.attrs, StoreAttrs)
-        if instr.attrs.buffer_id not in store_counts:
-            _fail("parallel candidate stores an undeclared output")
-        store_counts[instr.attrs.buffer_id] += 1
+    for instr in memory:
+        attrs = instr.attrs
+        assert isinstance(attrs, (LoadAttrs, StoreAttrs))
+        if attrs.bounds is not BoundsPolicy.ERROR or attrs.has_mask:
+            _fail("parallel candidate memory accesses must be unmasked ERROR accesses")
+        proof = proof_by_id[instr.id]
+        if (
+            proof.buffer_id != attrs.buffer_id
+            or proof.bounds is not BoundsPolicy.ERROR
+            or proof.kind is not MemoryProofKind.SCHEDULE_BOUNDS
+            or proof.guard_instruction_id is not None
+            or proof.extent <= 0
+        ):
+            _fail("parallel candidate requires matching ERROR and SCHEDULE_BOUNDS proofs")
+        if instr.op is LinearOp.STORE:
+            if attrs.buffer_id not in store_counts:
+                _fail("parallel candidate stores an undeclared output")
+            store_counts[attrs.buffer_id] += 1
+        offset = summarize(instr.operands[0]) if instr.operands else None
+        if offset is None:
+            _fail("parallel candidate memory offsets must be affine integer SSA values")
+        if instr.op is LinearOp.LOAD:
+            minimum, maximum = interval(offset)
+            if minimum < 0 or maximum >= proof.extent:
+                _fail("parallel candidate LOAD offset is outside its proven extent")
+        else:
+            if tuple(active_loop_ids[memory_positions[instr.id]]) != tuple(loop_result_ids):
+                _fail("parallel candidate STORE must be inside every counted loop")
+            expected_coefficients = tuple(
+                _product(loop_extents[index + 1 :])
+                for index in range(len(loop_extents))
+            )
+            if (
+                offset.constant != 0
+                or offset.coefficients != expected_coefficients
+                or proof.extent != total_extent
+            ):
+                _fail("parallel candidate STORE offset is not canonical flattening")
+            minimum, maximum = interval(offset)
+            if minimum != 0 or maximum != total_extent - 1:
+                _fail("parallel candidate STORE does not cover its proven extent exactly")
     if any(count != 1 for count in store_counts.values()):
         _fail("parallel candidate outputs must be stored exactly once")
     return LinearParallelFacts(
-        loop.id,
-        loop.result.id,
+        candidate.id,
+        candidate.result.id,
         tuple(instr.id for instr in memory),
     )
 

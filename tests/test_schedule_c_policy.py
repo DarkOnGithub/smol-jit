@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from core import Tensor
 from core.tensor import where
+from schedule.fusion.ir import ExprFactory, ExprOp, Store
+from schedule.fusion.lower import lower_rangeified
+from schedule.fusion.rangeify import rangeify
 
 from _schedule_kernel_helpers import (
     nested_for_axis_ids,
@@ -46,12 +51,21 @@ def test_c_policy_marks_only_a_direct_positive_one_dimensional_output_loop() -> 
     assert plan.axes[0].binding is scheduled.AxisBinding.SERIAL
 
 
+@pytest.mark.parametrize("shape", [(2, 8), (2, 3, 4)])
+def test_c_policy_marks_only_the_outermost_axis_for_positive_2d_and_3d_domains(shape) -> None:
+    value = Tensor.input(f"c_policy_{len(shape)}d", shape, dtype="float32") + 1
+    plan = CSchedulePolicy().plan_axes(single_kernel(value))
+    assert tuple(axis.parallel_candidate for axis in plan.axes) == (True,) + (False,) * (len(shape) - 1)
+
+
 @pytest.mark.parametrize("value", [
-    Tensor.input("c_policy_unsafe_2d", (2, 8), dtype="float32") + 1,
     Tensor.input("c_policy_unsafe_scalar", (), dtype="float32") + 1,
     Tensor.input("c_policy_unsafe_reduce", (2, 8), dtype="float32").sum(1),
+    Tensor.input("c_policy_unsafe_4d", (2, 2, 2, 2), dtype="float32") + 1,
+    Tensor.input("c_policy_unsafe_extent_one", (2, 1, 3), dtype="float32") + 1,
+    Tensor.input("c_policy_unsafe_empty", (0, 3), dtype="float32") + 1,
 ])
-def test_c_policy_keeps_unsafe_shapes_and_reductions_serial(value) -> None:
+def test_c_policy_keeps_noncanonical_domains_and_reductions_serial(value) -> None:
     plan = CSchedulePolicy().plan_axes(single_kernel(value))
     assert all(not axis.parallel_candidate for axis in plan.axes)
 
@@ -70,6 +84,49 @@ def test_c_policy_rejects_predicated_and_gathered_accesses_as_candidates() -> No
         not axis.parallel_candidate
         for axis in CSchedulePolicy().plan_axes(single_kernel(data.gather(1, indices))).axes
     )
+
+
+def test_c_policy_accepts_canonical_multi_output_elementwise_fanout() -> None:
+    source = Tensor.input("c_policy_fanout", (2, 3), dtype="float32")
+    left, right = source + 1, source * 2
+    kernel = lower_rangeified(rangeify((left.node, right.node))).kernels[0]
+    plan = CSchedulePolicy().plan_axes(kernel)
+    assert tuple(axis.parallel_candidate for axis in plan.axes) == (True, False)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        Tensor.input("c_policy_broadcast", (1, 3), dtype="float32").expand((2, 3)) + 1,
+        Tensor.input("c_policy_permutation", (3, 2), dtype="float32").permute(1, 0) + 1,
+    ],
+)
+def test_c_policy_accepts_simple_broadcast_and_permutation_loads(value) -> None:
+    plan = CSchedulePolicy().plan_axes(single_kernel(value))
+    assert plan.axes[0].parallel_candidate
+    assert all(not axis.parallel_candidate for axis in plan.axes[1:])
+
+
+@pytest.mark.parametrize("method", ["sum", "max", "argmax"])
+def test_c_policy_rejects_reductions_and_arg_reductions(method) -> None:
+    source = Tensor.input(f"c_policy_{method}_reject", (2, 3), dtype="float32")
+    value = getattr(source, method)(1)
+    assert all(not axis.parallel_candidate for axis in CSchedulePolicy().plan_axes(single_kernel(value)).axes)
+
+
+def test_c_policy_rejects_casts_and_integer_division_or_modulo() -> None:
+    cast_value = Tensor.input("c_policy_cast", (8,), dtype="float32").cast("int64")
+    assert not CSchedulePolicy().plan_axes(single_kernel(cast_value)).axes[0].parallel_candidate
+
+    source = Tensor.input("c_policy_integer_ops", (8,), dtype="int64")
+    kernel = single_kernel(source + 1)
+    factory = ExprFactory()
+    load = kernel.stores[0].value.inputs[1]
+    divisor = factory.constant(3, dtype="int64")
+    for operation in (ExprOp.DIV, ExprOp.MOD):
+        value = factory.binary(operation, load, divisor, dtype="int64")
+        candidate = replace(kernel, stores=(Store(kernel.outputs[0], kernel.stores[0].indices, value),))
+        assert not CSchedulePolicy().plan_axes(candidate).axes[0].parallel_candidate
 
 
 def test_c_policy_keeps_reduction_ranges_serial_and_store_after_reduction() -> None:

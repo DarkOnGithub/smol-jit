@@ -123,8 +123,18 @@ class _Linearizer:
         self.next_accumulator_id = 0
         self.value_types: dict[int, ValueType] = {}
         self.constant_values: dict[int, ScalarLiteral] = {}
+        self.broadcast_values: dict[int, ScalarLiteral] = {}
         self.constant_cache: dict[tuple[str, ScalarLiteral, tuple[int, ...]], int] = {}
         self.broadcast_cache: dict[tuple[int, tuple[int, ...], tuple[int, ...]], int] = {}
+        # Pure values may be shared with a nested scope, but never with a
+        # sibling/reopened loop instance.  The scope prefix in each key makes
+        # that distinction explicit instead of treating value IDs as global
+        # CSE handles.
+        self.pure_cache: dict[
+            tuple[tuple[int, ...], LinearOp, ValueType, tuple[int, ...], LinearAttrs],
+            int,
+        ] = {}
+        self.modulo_divisors: dict[int, int] = {}
         self.memo: dict[tuple[object, ...], int] = {}
         self.axis_values: dict[int, int] = {}
         self.axis_masks: dict[tuple[int, tuple[int, ...]], int] = {}
@@ -216,14 +226,13 @@ class _Linearizer:
     def _constant(self, value: ScalarLiteral, dtype: np.dtype) -> int:
         if isinstance(value, np.generic):
             value = cast(ScalarLiteral, value.item())
-        key = (
-            np.dtype(dtype).str,
-            value,
-            tuple(frame.instance_id for frame in self.loop_frames),
-        )
-        cached = self.constant_cache.get(key)
-        if cached is not None:
-            return cached
+        dtype = np.dtype(dtype)
+        scope = tuple(frame.instance_id for frame in self.loop_frames)
+        key_base = (dtype.str, value)
+        for length in range(len(scope), -1, -1):
+            cached = self.constant_cache.get((*key_base, scope[:length]))
+            if cached is not None:
+                return cached
         result = self._emit(
             LinearOp.CONST,
             ValueType(dtype),
@@ -231,8 +240,37 @@ class _Linearizer:
             ConstAttrs(value),
         )
         assert result is not None
-        self.constant_cache[key] = result
+        self.constant_cache[(*key_base, scope)] = result
         self.constant_values[result] = value
+        return result
+
+    def _scope(self) -> tuple[int, ...]:
+        return tuple(frame.instance_id for frame in self.loop_frames)
+
+    def _pure(
+        self,
+        op: LinearOp,
+        result_type: ValueType,
+        operands: tuple[int, ...],
+        attrs: LinearAttrs,
+    ) -> int:
+        """Emit or reuse a pure instruction in a valid lexical scope.
+
+        Looking through open-scope prefixes is safe for SSA: a definition made
+        by an ancestor is visible in all of its descendants.  Conversely, a
+        closed or sibling loop instance is not a prefix of the current scope,
+        so reopened reductions cannot accidentally reuse its values.
+        """
+        scope = self._scope()
+        for length in range(len(scope), -1, -1):
+            cached = self.pure_cache.get(
+                (scope[:length], op, result_type, operands, attrs)
+            )
+            if cached is not None:
+                return cached
+        result = self._emit(op, result_type, operands, attrs)
+        assert result is not None
+        self.pure_cache[(scope, op, result_type, operands, attrs)] = result
         return result
 
     def _zero(self, dtype: np.dtype, shape: tuple[int, ...] = ()) -> int:
@@ -250,7 +288,7 @@ class _Linearizer:
         cached = self.broadcast_cache.get(key)
         if cached is not None:
             return cached
-        result = self._emit(
+        result = self._pure(
             LinearOp.BROADCAST,
             ValueType(value_type.dtype, shape),
             (value_id,),
@@ -258,6 +296,11 @@ class _Linearizer:
         )
         assert result is not None
         self.broadcast_cache[key] = result
+        literal = self.constant_values.get(value_id)
+        if literal is None:
+            literal = self.broadcast_values.get(value_id)
+        if literal is not None:
+            self.broadcast_values[result] = literal
         return result
 
     def _cast(self, value_id: int, dtype: np.dtype) -> int:
@@ -265,7 +308,7 @@ class _Linearizer:
         dtype = np.dtype(dtype)
         if value_type.dtype == dtype:
             return value_id
-        result = self._emit(
+        result = self._pure(
             LinearOp.CAST,
             ValueType(dtype, value_type.shape),
             (value_id,),
@@ -293,20 +336,52 @@ class _Linearizer:
         raise ValueError("linearization found incompatible non-scalar lane shapes")
 
     def _alu(self, op: ALUOp, left: int, right: int, dtype: np.dtype) -> int:
+        left_literal = self.constant_values.get(left, self.broadcast_values.get(left))
+        right_literal = self.constant_values.get(right, self.broadcast_values.get(right))
         left, right, shape = self._align(left, right, dtype)
-        result = self._emit(
+        dtype = np.dtype(dtype)
+        if dtype.kind in "iu":
+            if op is ALUOp.ADD:
+                if right_literal == 0:
+                    return left
+                if left_literal == 0:
+                    return right
+            elif op is ALUOp.MUL:
+                if right_literal == 0 or left_literal == 0:
+                    return self._zero(dtype, shape)
+                if right_literal == 1:
+                    return left
+                if left_literal == 1:
+                    return right
+
+        # For a positive divisor, modulo is idempotent.  Keep this narrowly
+        # typed and constant-driven; no algebraic assumptions are made for
+        # floating point or a potentially invalid divisor.
+        divisor = right_literal if op is ALUOp.MOD else None
+        if (
+            divisor is not None
+            and dtype.kind in "iu"
+            and isinstance(divisor, (int, np.integer))
+            and int(divisor) > 0
+            and self.modulo_divisors.get(left) == int(divisor)
+        ):
+            return left
+
+        result = self._pure(
             LinearOp.ALU,
             ValueType(dtype, shape),
             (left, right),
             ALUAttrs(op),
         )
-        assert result is not None
+        if divisor is not None and dtype.kind in "iu":
+            if isinstance(divisor, (int, np.integer)) and int(divisor) > 0:
+                self.modulo_divisors[result] = int(divisor)
         return result
 
     def _compare(self, op: CompareOp, left: int, right: int) -> int:
         dtype = self.value_types[left].dtype
         left, right, shape = self._align(left, right, dtype)
-        result = self._emit(
+        result = self._pure(
             LinearOp.COMPARE,
             ValueType(np.dtype(np.bool_), shape),
             (left, right),
@@ -339,7 +414,7 @@ class _Linearizer:
         condition_type = self.value_types[condition]
         if condition_type.shape not in {(), shape}:
             raise ValueError("SELECT condition shape cannot be represented linearly")
-        result = self._emit(
+        result = self._pure(
             LinearOp.SELECT,
             ValueType(dtype, shape),
             (condition, true_value, false_value),
@@ -473,7 +548,7 @@ class _Linearizer:
                 operand = self._cast(
                     self._lower_expr(expression.inputs[0], active), expression.dtype
                 )
-                result = self._emit(
+                result = self._pure(
                     LinearOp.ALU,
                     ValueType(expression.dtype, self.value_types[operand].shape),
                     (operand,),
@@ -490,14 +565,7 @@ class _Linearizer:
             result = self._compare(_SOURCE_COMPARE[op], left, right)
         elif op is ExprOp.CAST:
             child = self._lower_expr(expression.inputs[0], active)
-            child_type = self.value_types[child]
-            result = self._emit(
-                LinearOp.CAST,
-                ValueType(expression.dtype, child_type.shape),
-                (child,),
-                CastAttrs(expression.dtype),
-            )
-            assert result is not None
+            result = self._cast(child, expression.dtype)
         elif op is ExprOp.REF:
             child = self._lower_expr(expression.inputs[0], active)
             result = self._cast(child, expression.dtype)

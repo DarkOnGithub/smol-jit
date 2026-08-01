@@ -92,7 +92,7 @@ def test_render_is_byte_stable_and_has_ordered_immutable_metadata() -> None:
         first.__setattr__("symbol", "changed")
 
 
-def test_scalar_source_contains_status_assert_and_pointer_abi() -> None:
+def test_scalar_source_keeps_pointer_abi_without_unused_status_definitions() -> None:
     i64 = ValueType(np.dtype("int64"))
     f32 = ValueType(np.dtype("float32"))
     kernel = _kernel(
@@ -107,7 +107,9 @@ def test_scalar_source_contains_status_assert_and_pointer_abi() -> None:
     rendered = render_c_kernel(kernel)
     assert f"int32_t {rendered.symbol}(void *const buffers[])" in rendered.source
     assert f"return {C_STATUS_ASSERT}" not in rendered.source
-    assert "STATUS_ASSERT" in rendered.source
+    assert "STATUS_ASSERT" not in rendered.source
+    assert "STATUS_BOUNDS" not in rendered.source
+    assert "#include <math.h>" not in rendered.source
     assert "out_3" in rendered.source
     assert "smol_" not in rendered.source and "SMOL_" not in rendered.source
     assert "_Static_assert" not in rendered.source
@@ -123,6 +125,36 @@ def test_simple_add_emits_no_unused_arithmetic_helpers() -> None:
     assert "int32_t status" not in source
     assert "if (status != 0)" not in source
     assert "smol_" not in source and "SMOL_" not in source
+
+
+def test_common_integer_and_loop_output_omits_identity_casts() -> None:
+    wide = render_c_kernel(_constant_op(np.int64, ALUOp.ADD, 1, 2)).source
+    assert "int64_t v_3 = ((c_0) + (c_2));" in wide
+    assert "((int64_t)" not in wide
+
+    narrow = render_c_kernel(_constant_op(np.int8, ALUOp.ADD, 1, 2)).source
+    assert "int8_t v_3 = ((int8_t)((c_0) + (c_2)));" in narrow
+
+    index = ValueType(np.dtype("int64"))
+    unit = _kernel(
+        [
+            LinearInstr(0, LinearOp.LOOP_BEGIN, Result(0, index), (), LoopBeginAttrs(0, 0, 4, 1)),
+            LinearInstr(1, LinearOp.LOOP_END, None, (0,), NoAttrs()),
+        ]
+    )
+    unit_source = render_c_kernel(unit).source
+    assert "loop_0++)" in unit_source
+    assert "((int64_t)loop_0)" not in unit_source
+
+    generic = _kernel(
+        [
+            LinearInstr(0, LinearOp.LOOP_BEGIN, Result(0, index), (), LoopBeginAttrs(0, 4, 0, -2)),
+            LinearInstr(1, LinearOp.LOOP_END, None, (0,), NoAttrs()),
+        ]
+    )
+    generic_source = render_c_kernel(generic).source
+    assert "INT64_MIN" in generic_source
+    assert "loop_0 = (" in generic_source
 
 
 def test_openmp_renderer_parallelizes_only_independently_proven_candidate() -> None:
@@ -151,8 +183,24 @@ def test_openmp_renderer_parallelizes_only_independently_proven_candidate() -> N
     instructions = list(linear.instructions)
     arithmetic = next(index for index, item in enumerate(instructions) if item.op is LinearOp.ALU)
     instructions[arithmetic] = replace(instructions[arithmetic], attrs=ALUAttrs(ALUOp.DIV))
-    with pytest.raises(ValueError, match="division|modulo"):
-        replace(linear, instructions=tuple(instructions)).validate()
+    float_division = render_c_kernel(replace(linear, instructions=tuple(instructions)))
+    assert "float" in float_division.source and "status" not in float_division.source
+
+    checked_cast = list(linear.instructions)
+    arithmetic_instruction = checked_cast[arithmetic]
+    assert arithmetic_instruction.result is not None
+    checked_cast[arithmetic] = replace(
+        arithmetic_instruction,
+        op=LinearOp.CAST,
+        operands=(arithmetic_instruction.operands[0],),
+        attrs=CastAttrs(np.dtype("int32")),
+        result=replace(
+            arithmetic_instruction.result,
+            type=ValueType(np.dtype("int32"), arithmetic_instruction.result.type.shape),
+        ),
+    )
+    with pytest.raises(ValueError, match="cast"):
+        replace(linear, instructions=tuple(checked_cast)).validate()
 
 
 def test_openmp_candidate_rejects_forged_offsets_proofs_and_scope() -> None:
@@ -283,13 +331,41 @@ def test_raw_memory_access_without_producer_proof_is_rejected() -> None:
 
 
 @pytest.mark.skipif(CLANG is None, reason="requires clang")
-def test_extent_metadata_prevents_forged_negative_or_oob_error_access() -> None:
+def test_schedule_bounds_proof_is_trusted_in_serial_kernel() -> None:
     output = np.zeros(1, dtype=np.float32)
     rendered = render_c_kernel(
-        _constant_op(np.float32, ALUOp.ADD, 1.0, 2.0, offset=-1)
+        _constant_op(np.float32, ALUOp.ADD, 1.0, 2.0)
     )
-    assert _compile_and_call(rendered, output) == C_STATUS_BOUNDS
-    assert output[0] == 0.0
+    assert "if (!" not in rendered.source
+    assert "bounds=" not in rendered.source
+    assert "offset_" not in rendered.source
+    assert "STATUS_BOUNDS" not in rendered.source
+    assert _compile_and_call(rendered, output) == 0
+    assert output[0] == 3.0
+
+
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+def test_error_assert_proof_retains_dynamic_bounds_check() -> None:
+    integer = ValueType(np.dtype("int64"))
+    floating = ValueType(np.dtype("float32"))
+    boolean = ValueType(np.dtype("bool"))
+    instructions = [
+        LinearInstr(0, LinearOp.CONST, Result(0, integer), (), ConstAttrs(-1)),
+        LinearInstr(1, LinearOp.CONST, Result(1, floating), (), ConstAttrs(3.0)),
+        LinearInstr(2, LinearOp.CONST, Result(2, boolean), (), ConstAttrs(True)),
+        LinearInstr(3, LinearOp.ASSERT, None, (2,), NoAttrs()),
+        LinearInstr(4, LinearOp.STORE, None, (0, 1), StoreAttrs(2, BoundsPolicy.ERROR)),
+    ]
+    kernel = _kernel(
+        instructions,
+        outputs=(2,),
+        proofs=(LinearMemoryProof(4, 2, BoundsPolicy.ERROR, MemoryProofKind.ERROR_ASSERT, 1, 3),),
+    )
+    rendered = render_c_kernel(kernel)
+    assert "STATUS_ASSERT" in rendered.source
+    assert "STATUS_BOUNDS" in rendered.source
+    assert "if (!" in rendered.source
+    assert _compile_and_call(rendered, np.zeros(1, dtype=np.float32)) == C_STATUS_BOUNDS
 
 
 @pytest.mark.skipif(CLANG is None, reason="requires clang")
@@ -422,9 +498,67 @@ def test_native_integer_divide_and_modulo_zero_return_exact_status(op) -> None:
             ),
         )
     )
-    assert "int32_t status = STATUS_OK;" in rendered.source
+    assert "int32_t status = 0;" in rendered.source
+    assert "STATUS_OK" not in rendered.source
     assert rendered.source.count("if (status != 0) return status;") == 1
     assert _compile_and_call(rendered, np.zeros(1, dtype=np.int64), np.zeros(1, dtype=np.int64)) == C_STATUS_DIVIDE_BY_ZERO
+    assert "floor_i64(c_0, v_2, &status)" in rendered.source or "mod_i64(c_0, v_2, &status)" in rendered.source
+
+
+def test_integer_helper_casts_widen_only_narrow_operands() -> None:
+    wide = render_c_kernel(_constant_op(np.int64, ALUOp.DIV, 7, 2)).source
+    assert "floor_i64_const(c_0, c_2)" in wide
+    assert "(int64_t)(c_0)" not in wide
+
+    narrow = render_c_kernel(_constant_op(np.int32, ALUOp.DIV, 7, 2)).source
+    assert "floor_i64_const((int64_t)(c_0), (int64_t)(c_2))" in narrow
+
+
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+@pytest.mark.parametrize(
+    ("left", "right", "op", "expected"),
+    [
+        (-7, 3, ALUOp.DIV, -3),
+        (-7, 3, ALUOp.MOD, 2),
+        (-7, -3, ALUOp.DIV, 2),
+        (-7, -3, ALUOp.MOD, -1),
+        (-(1 << 63), -1, ALUOp.DIV, -(1 << 63)),
+        (-(1 << 63), -1, ALUOp.MOD, 0),
+    ],
+)
+def test_native_nonzero_constant_divisor_is_status_free(left, right, op, expected) -> None:
+    rendered = render_c_kernel(_constant_op(np.int64, op, left, right))
+    assert "&status" not in rendered.source
+    assert "int32_t status" not in rendered.source
+    assert "STATUS_DIV0" not in rendered.source
+    output = np.zeros(1, dtype=np.int64)
+    assert _compile_and_call(rendered, output) == 0
+    assert int(output[0]) == expected
+
+
+def test_constants_are_function_scoped_and_deduplicated() -> None:
+    integer = ValueType(np.dtype("int64"))
+    floating = ValueType(np.dtype("float32"))
+    instructions = [
+        LinearInstr(0, LinearOp.CONST, Result(0, integer), (), ConstAttrs(0)),
+        LinearInstr(1, LinearOp.CONST, Result(1, integer), (), ConstAttrs(0)),
+        LinearInstr(2, LinearOp.LOOP_BEGIN, Result(2, integer), (), LoopBeginAttrs(4, 0, 1, 1)),
+        LinearInstr(3, LinearOp.CONST, Result(3, floating), (), ConstAttrs(3.0)),
+        LinearInstr(4, LinearOp.STORE, None, (0, 3), StoreAttrs(7, BoundsPolicy.ERROR)),
+        LinearInstr(5, LinearOp.LOOP_END, None, (2,), NoAttrs()),
+    ]
+    rendered = render_c_kernel(
+        _kernel(
+            instructions,
+            outputs=(7,),
+            proofs=(LinearMemoryProof(4, 7, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),),
+        )
+    )
+    source = rendered.source
+    assert source.count("int64_t c_0 = 0;") == 1
+    assert "int64_t c_1" not in source
+    assert source.index("float c_3 =") < source.index("for (int64_t loop_0")
+    assert "out_7[c_0] = c_3;" in source
 
 
 @pytest.mark.skipif(CLANG is None, reason="requires clang")
@@ -526,7 +660,8 @@ def test_native_float_to_int_out_of_range_returns_stable_cast_status() -> None:
         )
     )
     output = np.zeros(1, dtype=np.int8)
-    assert "int32_t status = STATUS_OK;" in rendered.source
+    assert "int32_t status = 0;" in rendered.source
+    assert "STATUS_OK" not in rendered.source
     assert rendered.source.count("if (status != 0) return status;") == 1
     assert _compile_and_call(rendered, output) == C_STATUS_CAST
 
@@ -694,6 +829,44 @@ def test_exact_false_guard_allows_inactive_error_load_without_trap() -> None:
     assert output[0] == 1.0
 
 
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+@pytest.mark.parametrize("offset", [-1, 1])
+def test_serial_masked_schedule_error_load_checks_bounds_before_read(offset: int) -> None:
+    integer = ValueType(np.dtype("int64"))
+    boolean = ValueType(np.dtype("bool"))
+    floating = ValueType(np.dtype("float32"))
+    instructions = [
+        LinearInstr(0, LinearOp.CONST, Result(0, integer), (), ConstAttrs(offset)),
+        LinearInstr(1, LinearOp.CONST, Result(1, boolean), (), ConstAttrs(True)),
+        LinearInstr(2, LinearOp.CONST, Result(2, floating), (), ConstAttrs(7.0)),
+        LinearInstr(
+            3,
+            LinearOp.LOAD,
+            Result(3, floating),
+            (0, 1, 2),
+            LoadAttrs(9, BoundsPolicy.ERROR, True, True),
+        ),
+        LinearInstr(4, LinearOp.CONST, Result(4, integer), (), ConstAttrs(0)),
+        LinearInstr(5, LinearOp.STORE, None, (4, 3), StoreAttrs(10, BoundsPolicy.ERROR)),
+    ]
+    rendered = render_c_kernel(
+        _kernel(
+            instructions,
+            inputs=(9,),
+            outputs=(10,),
+            proofs=(
+                LinearMemoryProof(3, 9, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),
+                LinearMemoryProof(5, 10, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),
+            ),
+        )
+    )
+    assert "STATUS_BOUNDS" in rendered.source
+    assert "if (!(offset_3 >= INT64_C(0) && offset_3 < INT64_C(1)))" in rendered.source
+    output = np.zeros(1, dtype=np.float32)
+    assert _compile_and_call(rendered, np.empty(0, dtype=np.float32), output) == C_STATUS_BOUNDS
+    assert output[0] == 0.0
+
+
 def test_masked_error_load_accepts_recursive_conjunction_of_branch_guards() -> None:
     boolean = ValueType(np.dtype("bool"))
     integer = ValueType(np.dtype("int64"))
@@ -780,7 +953,10 @@ def test_inactive_masked_load_has_no_pointer_effect() -> None:
         LinearMemoryProof(5, 10, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),
     )
     output = np.zeros(1, dtype=np.float32)
-    assert _compile_and_call(render_c_kernel(_kernel(instructions, inputs=(9,), outputs=(10,), proofs=proofs)), np.empty(0, dtype=np.float32), output) == 0
+    rendered = render_c_kernel(_kernel(instructions, inputs=(9,), outputs=(10,), proofs=proofs))
+    assert "bounds=" in rendered.source
+    assert "offset_3" in rendered.source
+    assert _compile_and_call(rendered, np.empty(0, dtype=np.float32), output) == 0
     assert output[0] == 7.0
 
 
@@ -841,7 +1017,11 @@ def test_native_serial_reduction_lifecycle_and_empty_identity(op, value_type, id
     )
     proof = LinearMemoryProof(next_id + 3, 5, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1)
     output = np.zeros(1, dtype=value_type)
-    assert _compile_and_call(render_c_kernel(_kernel(instructions, outputs=(5,), proofs=(proof,))), output) == 0
+    rendered = render_c_kernel(_kernel(instructions, outputs=(5,), proofs=(proof,)))
+    assert _compile_and_call(rendered, output) == 0
+    if np.dtype(value_type) in {np.dtype("float32"), np.dtype("float64")}:
+        assert f"v_{next_id + 1} =" not in rendered.source
+        assert f"out_5[c_{next_id + 2}] = acc_0;" in rendered.source
     if np.dtype(value_type).kind == "f":
         assert float(output[0]) == expected
     else:

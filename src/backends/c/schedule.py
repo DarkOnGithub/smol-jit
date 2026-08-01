@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from schedule.fusion.ir import Expr, ExprOp, Load, RangeKernel
+import numpy as np
+
+from schedule.fusion.ir import Expr, ExprOp, Load, Range, RangeKernel, Store
 from schedule.kernel.scheduled import (
     AxisPlan,
     KernelSchedulePolicy,
@@ -56,31 +58,179 @@ def _is_direct_axis(value: Expr, range_id: int, range_: object) -> bool:
     return value.op is ExprOp.AXIS and getattr(value.arg, "id", None) == range_id and value.arg is range_
 
 
+def _affine_index(
+    value: Expr, ranges: tuple[Range, ...]
+) -> tuple[dict[int, int], int] | None:
+    """Return a small, checked affine form for an input coordinate.
+
+    The source IR deliberately has no general index language.  Keeping this
+    recognizer equally small means that a candidate cannot be widened merely
+    because an unfamiliar expression happens to look index-like.  In
+    particular, multiplication is only accepted by a literal and division
+    and modulo are never accepted in coordinates.
+    """
+    if value.dtype.kind not in "iu":
+        return None
+    range_by_id = {item.id: item for item in ranges}
+
+    def visit(expression: Expr) -> tuple[dict[int, int], int] | None:
+        if expression.dtype.kind not in "iu":
+            return None
+        if expression.op is ExprOp.CONST:
+            if isinstance(expression.arg, (bool, np.bool_)):
+                return None
+            if not isinstance(expression.arg, (int, np.integer)):
+                return None
+            return {}, int(expression.arg)
+        if expression.op is ExprOp.AXIS:
+            axis = expression.arg
+            if not isinstance(axis, Range) or range_by_id.get(axis.id) is not axis:
+                return None
+            return {axis.id: 1}, 0
+        if expression.op is ExprOp.REF:
+            return visit(expression.inputs[0]) if len(expression.inputs) == 1 else None
+        if expression.op is ExprOp.NEG:
+            if len(expression.inputs) != 1:
+                return None
+            form = visit(expression.inputs[0])
+            if form is None:
+                return None
+            coefficients, constant = form
+            return {key: -item for key, item in coefficients.items()}, -constant
+        if expression.op in {ExprOp.ADD, ExprOp.SUB}:
+            if len(expression.inputs) != 2:
+                return None
+            left = visit(expression.inputs[0])
+            right = visit(expression.inputs[1])
+            if left is None or right is None:
+                return None
+            left_coefficients, left_constant = left
+            right_coefficients, right_constant = right
+            sign = 1 if expression.op is ExprOp.ADD else -1
+            coefficients = dict(left_coefficients)
+            for key, item in right_coefficients.items():
+                coefficients[key] = coefficients.get(key, 0) + sign * item
+                if coefficients[key] == 0:
+                    del coefficients[key]
+            return coefficients, left_constant + sign * right_constant
+        if expression.op is ExprOp.MUL:
+            if len(expression.inputs) != 2:
+                return None
+            left, right = expression.inputs
+            left_form = visit(left)
+            right_form = visit(right)
+            if left_form is None or right_form is None:
+                return None
+            left_coefficients, left_constant = left_form
+            right_coefficients, right_constant = right_form
+            if left_coefficients and right_coefficients:
+                return None
+            if right_coefficients:
+                coefficients, constant, scale = right_coefficients, right_constant, left_constant
+            else:
+                coefficients, constant, scale = left_coefficients, left_constant, right_constant
+            return (
+                {key: item * scale for key, item in coefficients.items() if item * scale},
+                constant * scale,
+            )
+        return None
+
+    return visit(value)
+
+
+def _safe_load_indices(load: Load, ranges: tuple[Range, ...]) -> bool:
+    """Prove that every affine load coordinate stays in its input buffer."""
+    shape = getattr(load.buffer, "shape", None)
+    if shape is None:
+        return False
+    shape = tuple(shape)
+    if len(shape) != len(load.indices) or any(int(extent) <= 0 for extent in shape):
+        return False
+    for index, extent in zip(load.indices, shape):
+        form = _affine_index(index, ranges)
+        if form is None:
+            return False
+        coefficients, constant = form
+        low = high = constant
+        for range_ in ranges:
+            coefficient = coefficients.get(range_.id, 0)
+            end = range_.extent - 1
+            low += min(0, coefficient * end)
+            high += max(0, coefficient * end)
+        if low < 0 or high >= int(extent):
+            return False
+    return True
+
+
+def _is_integer_divmod(expression: Expr) -> bool:
+    if expression.op not in {ExprOp.DIV, ExprOp.MOD}:
+        return False
+    return expression.dtype.kind in "iu"
+
+
+def _is_float_to_integer_cast(expression: Expr) -> bool:
+    return (
+        expression.op is ExprOp.CAST
+        and len(expression.inputs) == 1
+        and expression.inputs[0].dtype.kind == "f"
+        and expression.dtype.kind in "iu"
+    )
+
+
 def _is_parallel_candidate(kernel: RangeKernel) -> bool:
-    """Recognize only the closed, direct one-dimensional output-loop subset."""
+    """Recognize the first staged, structurally closed OpenMP subset.
+
+    This is intentionally only a source-level prefilter.  The linear IR's
+    ``parallel_access_facts`` remains the authoritative proof before OpenMP is
+    emitted; this pass only marks the outermost source range when the simple
+    shape, store, expression, and affine-index checks below all succeed.
+    """
     kernel.validate()
-    if len(kernel.loop_ranges) != 1 or len(kernel.outputs) != 1 or len(kernel.stores) != 1:
+    ranges = kernel.loop_ranges
+    if not 1 <= len(ranges) <= 3 or any(range_.extent <= 0 for range_ in ranges):
         return False
-    range_ = kernel.loop_ranges[0]
-    if range_.extent <= 0:
+    if not kernel.outputs or len(kernel.stores) != len(kernel.outputs):
         return False
-    store = kernel.stores[0]
-    if tuple(getattr(store.output, "shape", ())) != (range_.extent,):
+    domain = tuple(range_.extent for range_ in ranges)
+    outputs = tuple(kernel.outputs)
+    if len({id(output) for output in outputs}) != len(outputs):
         return False
-    if len(store.indices) != 1 or not _is_direct_axis(store.indices[0], range_.id, range_):
+    if any(tuple(getattr(output, "shape", ())) != domain for output in outputs):
+        return False
+    if any(any(output is input_ for input_ in kernel.inputs) for output in outputs):
         return False
 
-    roots = [*kernel.values, store.value, *store.indices]
+    stores_by_output: dict[int, list[Store]] = {id(output): [] for output in outputs}
+    for store in kernel.stores:
+        stores_by_output.setdefault(id(store.output), []).append(store)
+    if any(len(stores_by_output[id(output)]) != 1 for output in outputs):
+        return False
+    for output in outputs:
+        store = stores_by_output[id(output)][0]
+        if len(store.indices) != len(ranges) or any(
+            not _is_direct_axis(index, range_.id, range_)
+            for index, range_ in zip(store.indices, ranges)
+        ):
+            return False
+
+    roots = [*kernel.values]
+    roots.extend(store.value for store in kernel.stores)
     for root in roots:
         for expression in _walk_expr(root):
             if expression.op in {
                 ExprOp.REDUCE,
                 ExprOp.ARG_REDUCE,
                 ExprOp.SELECT,
-                ExprOp.CAST,
-                ExprOp.DIV,
-                ExprOp.MOD,
             }:
+                return False
+            if _is_integer_divmod(expression):
+                return False
+            if _is_float_to_integer_cast(expression):
+                return False
+            if expression.op is ExprOp.AXIS and not any(
+                isinstance(expression.arg, Range) and expression.arg is range_
+                for range_ in ranges
+            ):
                 return False
             if expression.op is ExprOp.LOAD:
                 metadata = expression.arg
@@ -89,9 +239,7 @@ def _is_parallel_candidate(kernel: RangeKernel) -> bool:
                 if (
                     metadata.predicate is not None
                     or metadata.bounds_checks
-                    or len(metadata.indices) != 1
-                    or tuple(getattr(metadata.buffer, "shape", ())) != (range_.extent,)
-                    or not _is_direct_axis(metadata.indices[0], range_.id, range_)
+                    or not _safe_load_indices(metadata, ranges)
                 ):
                     return False
     return True
