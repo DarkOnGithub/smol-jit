@@ -31,6 +31,91 @@ def test_compatible_diamond_and_same_shape_outputs_share_one_kernel() -> None:
     )
 
 
+def test_same_shape_outputs_split_around_requested_different_shape_boundary() -> None:
+    source = _source((4,))
+    x = source + 1
+    qkv = x.reshape(2, 2)
+    out = qkv.reshape(4)
+
+    schedule = create_schedule((x, qkv, out))
+    schedule.validate()
+
+    assert len(schedule.kernels) == 3
+    assert all(
+        not (x.node in kernel.outputs and out.node in kernel.outputs)
+        for kernel in schedule.kernels
+    )
+    assert schedule.dependencies == ((), (0,), (1,))
+
+
+def test_nonrequested_retained_intermediate_splits_same_shape_group() -> None:
+    source = _source((4,))
+    x = source + 1
+    intermediate = x.reshape(2, 2)
+    out = intermediate.reshape(4)
+    reduction = intermediate.sum(1)
+
+    schedule = create_schedule((x, out, reduction))
+    schedule.validate()
+
+    assert len(schedule.kernels) == 4
+    assert all(
+        dependency < kernel_index
+        for kernel_index, dependencies in enumerate(schedule.dependencies)
+        for dependency in dependencies
+    )
+    boundary = next(
+        item for item in schedule.boundaries if item.node is intermediate.node
+    )
+    assert boundary.reason is MaterializationReason.INCOMPATIBLE_FANOUT
+    assert boundary.consumer is out.node
+
+
+def test_direct_same_shape_requested_chain_stays_one_kernel() -> None:
+    source = _source((4,))
+    left = source + 1
+    right = left + 2
+
+    schedule = create_schedule((left, right))
+    schedule.validate()
+
+    assert len(schedule.kernels) == 1
+    assert schedule.kernels[0].outputs == (left.node, right.node)
+
+
+def test_same_shape_ancestor_outputs_keep_order_and_one_kernel() -> None:
+    source = _source((4,))
+    out = source + 1
+    key = out + 2
+    value = key + 3
+
+    schedule = create_schedule((out, key, value))
+    schedule.validate()
+
+    assert len(schedule.kernels) == 1
+    assert schedule.kernels[0].outputs == (out.node, key.node, value.node)
+    assert tuple(item.node for item in schedule.boundaries) == (
+        out.node,
+        key.node,
+        value.node,
+    )
+
+
+def test_refined_schedule_is_deterministic_and_cached() -> None:
+    clear_schedule_cache()
+    source = _source((4,))
+    x = source + 1
+    middle = x.reshape(2, 2)
+    out = middle.reshape(4)
+
+    first = create_schedule((x, middle, out))
+    second = create_schedule((x, middle, out))
+
+    assert first is second
+    assert first.render() == second.render()
+    assert schedule_cache_info()["hits"] == 1
+
+
 def test_shared_reduction_epilogues_remain_one_multi_output_kernel() -> None:
     source = _source()
     reduction = source.sum(1)
@@ -40,7 +125,7 @@ def test_shared_reduction_epilogues_remain_one_multi_output_kernel() -> None:
     assert len(schedule.kernels) == 1
     assert len(schedule.kernels[0].outputs) == 2
     text = schedule.render()
-    assert text.count("reduce(sum") >= 2
+    assert text.count("reduce(sum") == 1
 
 
 def test_incompatible_diamond_records_reason_consumer_and_details() -> None:

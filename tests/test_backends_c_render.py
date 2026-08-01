@@ -13,13 +13,13 @@ from _schedule_kernel_helpers import schedule_one, single_kernel
 
 from backends.c.render import (
     ABI_VERSION,
-    CCapabilityError,
-    CBufferMetadata,
     C_STATUS_ASSERT,
     C_STATUS_BOUNDS,
     C_STATUS_CAST,
     C_STATUS_DIVIDE_BY_ZERO,
     LINEAR_OP_RENDERERS,
+    CBufferMetadata,
+    CCapabilityError,
     RenderedCKernel,
     render_c_kernel,
 )
@@ -38,23 +38,22 @@ from schedule.kernel.linear import (
     CompareOp,
     ConstAttrs,
     IotaAttrs,
-    LoadAttrs,
     LinearInstr,
     LinearKernelIR,
     LinearOp,
+    LoadAttrs,
     LoopBeginAttrs,
     NoAttrs,
     ProgramIdAttrs,
-    Result,
     ReduceInitAttrs,
     ReduceOp,
+    Result,
     StoreAttrs,
     TieBreak,
     ValueType,
+    linearize,
 )
 from schedule.kernel.linear.schema import LinearMemoryProof, MemoryProofKind
-from schedule.kernel.linear import linearize
-
 
 CLANG = shutil.which("clang")
 
@@ -113,6 +112,32 @@ def test_scalar_source_keeps_pointer_abi_without_unused_status_definitions() -> 
     assert "out_3" in rendered.source
     assert "smol_" not in rendered.source and "SMOL_" not in rendered.source
     assert "_Static_assert" not in rendered.source
+
+
+@pytest.mark.parametrize(
+    ("value", "literal"),
+    [
+        (float("inf"), "INFINITY"),
+        (float("-inf"), "(-INFINITY)"),
+        (float("nan"), "NAN"),
+    ],
+)
+def test_scalar_constants_using_math_literals_include_math_header(value, literal) -> None:
+    floating = ValueType(np.dtype("float32"))
+    index = ValueType(np.dtype("int64"))
+    kernel = _kernel(
+        [
+            LinearInstr(0, LinearOp.CONST, Result(0, floating), (), ConstAttrs(value)),
+            LinearInstr(1, LinearOp.CONST, Result(1, index), (), ConstAttrs(0)),
+            LinearInstr(2, LinearOp.STORE, None, (1, 0), StoreAttrs(1, BoundsPolicy.ERROR)),
+        ],
+        outputs=(1,),
+        proofs=(LinearMemoryProof(2, 1, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),),
+    )
+
+    source = render_c_kernel(kernel).source
+    assert "#include <math.h>" in source
+    assert f"float c_0 = {literal};" in source
 
 
 def test_simple_add_emits_no_unused_arithmetic_helpers() -> None:
@@ -328,6 +353,80 @@ def test_raw_memory_access_without_producer_proof_is_rejected() -> None:
     )
     with pytest.raises(CCapabilityError, match="STORE.*producer bounds proof"):
         render_c_kernel(kernel)
+
+
+def test_duplicate_error_assert_guard_is_rejected_deterministically() -> None:
+    boolean = ValueType(np.dtype("bool"))
+    integer = ValueType(np.dtype("int64"))
+    floating = ValueType(np.dtype("float32"))
+    instructions = [
+        LinearInstr(0, LinearOp.CONST, Result(0, boolean), (), ConstAttrs(True)),
+        LinearInstr(1, LinearOp.ASSERT, None, (0,), NoAttrs()),
+        LinearInstr(2, LinearOp.CONST, Result(1, integer), (), ConstAttrs(0)),
+        LinearInstr(3, LinearOp.LOAD, Result(2, floating), (1,), LoadAttrs(9, BoundsPolicy.ERROR)),
+        LinearInstr(4, LinearOp.LOAD, Result(3, floating), (1,), LoadAttrs(10, BoundsPolicy.ERROR)),
+    ]
+    proofs = (
+        LinearMemoryProof(3, 9, BoundsPolicy.ERROR, MemoryProofKind.ERROR_ASSERT, 1, 1),
+        LinearMemoryProof(4, 10, BoundsPolicy.ERROR, MemoryProofKind.ERROR_ASSERT, 1, 1),
+    )
+    with pytest.raises(ValueError, match="duplicate ERROR_ASSERT guard instruction 1"):
+        render_c_kernel(_kernel(instructions, inputs=(9, 10), proofs=proofs))
+
+
+def test_shared_guarded_inner_select_result_is_rejected() -> None:
+    boolean = ValueType(np.dtype("bool"))
+    integer = ValueType(np.dtype("int64"))
+    instructions = [
+        LinearInstr(0, LinearOp.CONST, Result(0, boolean), (), ConstAttrs(False)),
+        LinearInstr(1, LinearOp.CONST, Result(1, boolean), (), ConstAttrs(True)),
+        LinearInstr(2, LinearOp.CONST, Result(2, integer), (), ConstAttrs(1)),
+        LinearInstr(3, LinearOp.CONST, Result(3, integer), (), ConstAttrs(0)),
+        LinearInstr(4, LinearOp.ALU, Result(4, integer), (3, 3), ALUAttrs(ALUOp.ADD)),
+        LinearInstr(5, LinearOp.ALU, Result(5, integer), (2, 4), ALUAttrs(ALUOp.DIV)),
+        LinearInstr(6, LinearOp.CONST, Result(6, integer), (), ConstAttrs(7)),
+        LinearInstr(7, LinearOp.SELECT, Result(7, integer), (1, 5, 6), NoAttrs()),
+        LinearInstr(8, LinearOp.CONST, Result(8, integer), (), ConstAttrs(9)),
+        LinearInstr(9, LinearOp.SELECT, Result(9, integer), (0, 7, 8), NoAttrs()),
+        LinearInstr(10, LinearOp.CONST, Result(10, integer), (), ConstAttrs(1)),
+        LinearInstr(11, LinearOp.ALU, Result(11, integer), (7, 10), ALUAttrs(ALUOp.ADD)),
+    ]
+    with pytest.raises(CCapabilityError, match="SELECT.*shared SELECT result"):
+        render_c_kernel(_kernel(instructions))
+
+
+@pytest.mark.parametrize("trap", ["div", "cast"])
+def test_shared_pure_lazy_chain_result_is_rejected(trap: str) -> None:
+    boolean = ValueType(np.dtype("bool"))
+    integer = ValueType(np.dtype("int64"))
+    if trap == "div":
+        trap_instructions = [
+            LinearInstr(2, LinearOp.CONST, Result(2, integer), (), ConstAttrs(1)),
+            LinearInstr(3, LinearOp.CONST, Result(3, integer), (), ConstAttrs(0)),
+            LinearInstr(4, LinearOp.ALU, Result(4, integer), (3, 3), ALUAttrs(ALUOp.ADD)),
+            LinearInstr(5, LinearOp.ALU, Result(5, integer), (2, 4), ALUAttrs(ALUOp.DIV)),
+        ]
+        trap_value = 5
+    else:
+        floating = ValueType(np.dtype("float64"))
+        trap_instructions = [
+            LinearInstr(2, LinearOp.CONST, Result(2, floating), (), ConstAttrs(float("nan"))),
+            LinearInstr(3, LinearOp.CAST, Result(3, integer), (2,), CastAttrs(np.dtype("int64"))),
+        ]
+        trap_value = 3
+    instructions = [
+        LinearInstr(0, LinearOp.CONST, Result(0, boolean), (), ConstAttrs(False)),
+        LinearInstr(1, LinearOp.CONST, Result(1, boolean), (), ConstAttrs(True)),
+        *trap_instructions,
+        LinearInstr(6, LinearOp.CONST, Result(6, integer), (), ConstAttrs(7)),
+        LinearInstr(7, LinearOp.ALU, Result(7, integer), (trap_value, 6), ALUAttrs(ALUOp.ADD)),
+        LinearInstr(8, LinearOp.SELECT, Result(8, integer), (1, 7, 6), NoAttrs()),
+        LinearInstr(9, LinearOp.SELECT, Result(9, integer), (0, 8, 6), NoAttrs()),
+        LinearInstr(10, LinearOp.CONST, Result(10, integer), (), ConstAttrs(1)),
+        LinearInstr(11, LinearOp.ALU, Result(11, integer), (7, 10), ALUAttrs(ALUOp.ADD)),
+    ]
+    with pytest.raises(CCapabilityError, match="SELECT.*shared intermediate"):
+        render_c_kernel(_kernel(instructions))
 
 
 @pytest.mark.skipif(CLANG is None, reason="requires clang")
@@ -737,38 +836,386 @@ def test_assumed_float16_support_enables_storage_and_f32_reduction_promotion() -
     assert "float acc_0" in reduced.source
 
 
-def test_inactive_select_dependencies_are_rejected_or_predicated() -> None:
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+def test_select_lazily_evaluates_dynamic_integer_division() -> None:
+    boolean = ValueType(np.dtype("bool"))
+    integer = ValueType(np.dtype("int64"))
+    for condition, expected_status, expected_value in ((False, 0, 7), (True, C_STATUS_DIVIDE_BY_ZERO, 0)):
+        instructions = [
+            LinearInstr(0, LinearOp.CONST, Result(0, boolean), (), ConstAttrs(condition)),
+            LinearInstr(1, LinearOp.CONST, Result(1, integer), (), ConstAttrs(1)),
+            LinearInstr(2, LinearOp.CONST, Result(2, integer), (), ConstAttrs(0)),
+            LinearInstr(3, LinearOp.ALU, Result(3, integer), (2, 2), ALUAttrs(ALUOp.ADD)),
+            LinearInstr(4, LinearOp.ALU, Result(4, integer), (1, 3), ALUAttrs(ALUOp.DIV)),
+            LinearInstr(5, LinearOp.CONST, Result(5, integer), (), ConstAttrs(7)),
+            LinearInstr(6, LinearOp.SELECT, Result(6, integer), (0, 4, 5), NoAttrs()),
+            LinearInstr(7, LinearOp.CONST, Result(7, integer), (), ConstAttrs(0)),
+            LinearInstr(8, LinearOp.STORE, None, (7, 6), StoreAttrs(10, BoundsPolicy.ERROR)),
+        ]
+        rendered = render_c_kernel(
+            _kernel(
+                instructions,
+                outputs=(10,),
+                proofs=(LinearMemoryProof(8, 10, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),),
+            )
+        )
+        assert "floor_i64(" in rendered.source
+        assert "int64_t v_4 =" not in rendered.source
+        output = np.zeros(1, dtype=np.int64)
+        assert _compile_and_call(rendered, output) == expected_status
+        assert int(output[0]) == expected_value
+
+
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+def test_lazy_status_barrier_precedes_store_offset() -> None:
+    boolean = ValueType(np.dtype("bool"))
+    integer = ValueType(np.dtype("int64"))
+    instructions = [
+        LinearInstr(0, LinearOp.CONST, Result(0, boolean), (), ConstAttrs(True)),
+        LinearInstr(1, LinearOp.CONST, Result(1, integer), (), ConstAttrs(1)),
+        LinearInstr(2, LinearOp.CONST, Result(2, integer), (), ConstAttrs(0)),
+        LinearInstr(3, LinearOp.ALU, Result(3, integer), (2, 2), ALUAttrs(ALUOp.ADD)),
+        LinearInstr(4, LinearOp.ALU, Result(4, integer), (1, 3), ALUAttrs(ALUOp.DIV)),
+        LinearInstr(5, LinearOp.CONST, Result(5, integer), (), ConstAttrs(0)),
+        LinearInstr(6, LinearOp.SELECT, Result(6, integer), (0, 4, 5), NoAttrs()),
+        LinearInstr(7, LinearOp.CONST, Result(7, integer), (), ConstAttrs(3)),
+        LinearInstr(8, LinearOp.STORE, None, (6, 7), StoreAttrs(10, BoundsPolicy.ERROR)),
+    ]
+    rendered = render_c_kernel(
+        _kernel(
+            instructions,
+            outputs=(10,),
+            proofs=(LinearMemoryProof(8, 10, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),),
+        )
+    )
+    output = np.array([55], dtype=np.int64)
+    assert _compile_and_call(rendered, output) == C_STATUS_DIVIDE_BY_ZERO
+    assert output[0] == 55
+
+
+def test_select_keeps_constant_zero_division_rejected() -> None:
     boolean = ValueType(np.dtype("bool"))
     integer = ValueType(np.dtype("int64"))
     instructions = [
         LinearInstr(0, LinearOp.CONST, Result(0, boolean), (), ConstAttrs(False)),
         LinearInstr(1, LinearOp.CONST, Result(1, integer), (), ConstAttrs(1)),
         LinearInstr(2, LinearOp.CONST, Result(2, integer), (), ConstAttrs(0)),
-        LinearInstr(3, LinearOp.ALU, Result(3, integer), (2, 2), ALUAttrs(ALUOp.ADD)),
-        LinearInstr(4, LinearOp.ALU, Result(4, integer), (1, 3), ALUAttrs(ALUOp.DIV)),
-        LinearInstr(5, LinearOp.CONST, Result(5, integer), (), ConstAttrs(7)),
-        LinearInstr(6, LinearOp.SELECT, Result(6, integer), (0, 4, 5), NoAttrs()),
+        LinearInstr(3, LinearOp.ALU, Result(3, integer), (1, 2), ALUAttrs(ALUOp.DIV)),
+        LinearInstr(4, LinearOp.CONST, Result(4, integer), (), ConstAttrs(7)),
+        LinearInstr(5, LinearOp.SELECT, Result(5, integer), (0, 3, 4), NoAttrs()),
     ]
-    with pytest.raises(CCapabilityError, match="SELECT.*dynamic integer DIV/MOD"):
+    with pytest.raises(ValueError, match="divisor is provably zero"):
         render_c_kernel(_kernel(instructions))
 
 
-def test_inactive_checked_cast_dependency_is_rejected() -> None:
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+def test_nested_select_laziness_preserves_guard_polarity() -> None:
+    boolean = ValueType(np.dtype("bool"))
+    integer = ValueType(np.dtype("int64"))
+    for outer_condition, expected_status, expected_value in (
+        (False, 0, 9),
+        (True, C_STATUS_DIVIDE_BY_ZERO, 0),
+    ):
+        instructions = [
+            LinearInstr(0, LinearOp.CONST, Result(0, boolean), (), ConstAttrs(outer_condition)),
+            LinearInstr(1, LinearOp.CONST, Result(1, boolean), (), ConstAttrs(True)),
+            LinearInstr(2, LinearOp.CONST, Result(2, integer), (), ConstAttrs(1)),
+            LinearInstr(3, LinearOp.CONST, Result(3, integer), (), ConstAttrs(0)),
+            LinearInstr(4, LinearOp.ALU, Result(4, integer), (3, 3), ALUAttrs(ALUOp.ADD)),
+            LinearInstr(5, LinearOp.ALU, Result(5, integer), (2, 4), ALUAttrs(ALUOp.DIV)),
+            LinearInstr(6, LinearOp.CONST, Result(6, integer), (), ConstAttrs(7)),
+            LinearInstr(7, LinearOp.SELECT, Result(7, integer), (1, 5, 6), NoAttrs()),
+            LinearInstr(8, LinearOp.CONST, Result(8, integer), (), ConstAttrs(9)),
+            LinearInstr(9, LinearOp.SELECT, Result(9, integer), (0, 7, 8), NoAttrs()),
+            LinearInstr(10, LinearOp.CONST, Result(10, integer), (), ConstAttrs(0)),
+            LinearInstr(11, LinearOp.STORE, None, (10, 9), StoreAttrs(12, BoundsPolicy.ERROR)),
+        ]
+        rendered = render_c_kernel(
+            _kernel(
+                instructions,
+                outputs=(12,),
+                proofs=(LinearMemoryProof(11, 12, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),),
+            )
+        )
+        output = np.zeros(1, dtype=np.int64)
+        assert _compile_and_call(rendered, output) == expected_status
+        assert int(output[0]) == expected_value
+
+
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+def test_nested_statusful_select_condition_is_checked_inside_outer_guard() -> None:
+    boolean = ValueType(np.dtype("bool"))
+    integer = ValueType(np.dtype("int64"))
+    for outer, expected_status, expected_value in ((False, 0, 9), (True, C_STATUS_DIVIDE_BY_ZERO, 55)):
+        instructions = [
+            LinearInstr(0, LinearOp.CONST, Result(0, boolean), (), ConstAttrs(outer)),
+            LinearInstr(1, LinearOp.CONST, Result(1, integer), (), ConstAttrs(1)),
+            LinearInstr(2, LinearOp.CONST, Result(2, integer), (), ConstAttrs(0)),
+            LinearInstr(3, LinearOp.ALU, Result(3, integer), (2, 2), ALUAttrs(ALUOp.ADD)),
+            LinearInstr(4, LinearOp.ALU, Result(4, integer), (1, 3), ALUAttrs(ALUOp.DIV)),
+            LinearInstr(5, LinearOp.COMPARE, Result(5, boolean), (4, 2), CompareAttrs(CompareOp.EQ)),
+            LinearInstr(6, LinearOp.CONST, Result(6, integer), (), ConstAttrs(7)),
+            LinearInstr(7, LinearOp.SELECT, Result(7, integer), (5, 6, 6), NoAttrs()),
+            LinearInstr(8, LinearOp.CONST, Result(8, integer), (), ConstAttrs(9)),
+            LinearInstr(9, LinearOp.SELECT, Result(9, integer), (0, 7, 8), NoAttrs()),
+            LinearInstr(10, LinearOp.CONST, Result(10, integer), (), ConstAttrs(0)),
+            LinearInstr(11, LinearOp.STORE, None, (10, 9), StoreAttrs(12, BoundsPolicy.ERROR)),
+        ]
+        rendered = render_c_kernel(
+            _kernel(
+                instructions,
+                outputs=(12,),
+                proofs=(LinearMemoryProof(11, 12, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),),
+            )
+        )
+        output = np.array([55], dtype=np.int64)
+        assert _compile_and_call(rendered, output) == expected_status
+        assert int(output[0]) == expected_value
+
+
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+def test_select_lazily_evaluates_checked_float_cast() -> None:
     boolean = ValueType(np.dtype("bool"))
     floating = ValueType(np.dtype("float64"))
     integer = ValueType(np.dtype("int8"))
     instructions = [
         LinearInstr(0, LinearOp.CONST, Result(0, boolean), (), ConstAttrs(False)),
-        LinearInstr(1, LinearOp.CONST, Result(1, floating), (), ConstAttrs(1.5)),
+        LinearInstr(1, LinearOp.CONST, Result(1, floating), (), ConstAttrs(float("nan"))),
         LinearInstr(2, LinearOp.CAST, Result(2, integer), (1,), CastAttrs(np.dtype("int8"))),
         LinearInstr(3, LinearOp.CONST, Result(3, integer), (), ConstAttrs(4)),
         LinearInstr(4, LinearOp.SELECT, Result(4, integer), (0, 2, 3), NoAttrs()),
+        LinearInstr(5, LinearOp.CONST, Result(5, ValueType(np.dtype("int64"))), (), ConstAttrs(0)),
+        LinearInstr(6, LinearOp.STORE, None, (5, 4), StoreAttrs(10, BoundsPolicy.ERROR)),
     ]
-    with pytest.raises(CCapabilityError, match="SELECT.*checked.*CAST"):
-        render_c_kernel(_kernel(instructions))
+    rendered = render_c_kernel(
+        _kernel(
+            instructions,
+            outputs=(10,),
+            proofs=(LinearMemoryProof(6, 10, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),),
+        )
+    )
+    assert "float_to_i8" in rendered.source
+    assert "int8_t v_2 =" not in rendered.source
+    output = np.zeros(1, dtype=np.int8)
+    assert _compile_and_call(rendered, output) == 0
+    assert int(output[0]) == 4
 
 
-def test_inactive_unpredicated_load_is_rejected() -> None:
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+@pytest.mark.parametrize("trap", ["div", "cast"])
+def test_lazy_status_barrier_precedes_branch_load_offset(trap: str) -> None:
+    boolean = ValueType(np.dtype("bool"))
+    integer = ValueType(np.dtype("int64"))
+    floating = ValueType(np.dtype("float32"))
+    floating64 = ValueType(np.dtype("float64"))
+    if trap == "div":
+        instructions = [
+            LinearInstr(0, LinearOp.CONST, Result(0, boolean), (), ConstAttrs(True)),
+            LinearInstr(1, LinearOp.CONST, Result(1, integer), (), ConstAttrs(1)),
+            LinearInstr(2, LinearOp.CONST, Result(2, integer), (), ConstAttrs(0)),
+            LinearInstr(3, LinearOp.ALU, Result(3, integer), (2, 2), ALUAttrs(ALUOp.ADD)),
+            LinearInstr(4, LinearOp.ALU, Result(4, integer), (1, 3), ALUAttrs(ALUOp.DIV)),
+            LinearInstr(5, LinearOp.LOAD, Result(5, floating), (4,), LoadAttrs(9, BoundsPolicy.ERROR)),
+            LinearInstr(6, LinearOp.CONST, Result(6, floating), (), ConstAttrs(7.0)),
+            LinearInstr(7, LinearOp.SELECT, Result(7, floating), (0, 5, 6), NoAttrs()),
+            LinearInstr(8, LinearOp.CONST, Result(8, integer), (), ConstAttrs(0)),
+            LinearInstr(9, LinearOp.STORE, None, (8, 7), StoreAttrs(10, BoundsPolicy.ERROR)),
+        ]
+        load_id, store_id, expected_status = 5, 9, C_STATUS_DIVIDE_BY_ZERO
+    else:
+        instructions = [
+            LinearInstr(0, LinearOp.CONST, Result(0, boolean), (), ConstAttrs(True)),
+            LinearInstr(1, LinearOp.CONST, Result(1, floating64), (), ConstAttrs(float("nan"))),
+            LinearInstr(2, LinearOp.CAST, Result(2, integer), (1,), CastAttrs(np.dtype("int64"))),
+            LinearInstr(3, LinearOp.LOAD, Result(3, floating), (2,), LoadAttrs(9, BoundsPolicy.ERROR)),
+            LinearInstr(4, LinearOp.CONST, Result(4, floating), (), ConstAttrs(7.0)),
+            LinearInstr(5, LinearOp.SELECT, Result(5, floating), (0, 3, 4), NoAttrs()),
+            LinearInstr(6, LinearOp.CONST, Result(6, integer), (), ConstAttrs(0)),
+            LinearInstr(7, LinearOp.STORE, None, (6, 5), StoreAttrs(10, BoundsPolicy.ERROR)),
+        ]
+        load_id, store_id, expected_status = 3, 7, C_STATUS_CAST
+    proofs = (
+        LinearMemoryProof(load_id, 9, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),
+        LinearMemoryProof(store_id, 10, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),
+    )
+    rendered = render_c_kernel(_kernel(instructions, inputs=(9,), outputs=(10,), proofs=proofs))
+    source = np.array([123.0], dtype=np.float32)
+    output = np.array([55.0], dtype=np.float32)
+    assert _compile_and_call(rendered, source, output) == expected_status
+    assert output[0] == 55.0
+
+
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+def test_lazy_status_barriers_preserve_mask_branch_order() -> None:
+    boolean = ValueType(np.dtype("bool"))
+    integer = ValueType(np.dtype("int64"))
+    floating = ValueType(np.dtype("float32"))
+    for outer, expected_status, expected_value in ((False, 0, 7), (True, C_STATUS_DIVIDE_BY_ZERO, 55)):
+        instructions = [
+            LinearInstr(0, LinearOp.CONST, Result(0, boolean), (), ConstAttrs(outer)),
+            LinearInstr(1, LinearOp.CONST, Result(1, integer), (), ConstAttrs(1)),
+            LinearInstr(2, LinearOp.CONST, Result(2, integer), (), ConstAttrs(0)),
+            LinearInstr(3, LinearOp.ALU, Result(3, integer), (2, 2), ALUAttrs(ALUOp.ADD)),
+            LinearInstr(4, LinearOp.ALU, Result(4, integer), (1, 3), ALUAttrs(ALUOp.DIV)),
+            LinearInstr(5, LinearOp.COMPARE, Result(5, boolean), (4, 2), CompareAttrs(CompareOp.EQ)),
+            LinearInstr(6, LinearOp.CONST, Result(6, integer), (), ConstAttrs(0)),
+            LinearInstr(7, LinearOp.CONST, Result(7, floating), (), ConstAttrs(7.0)),
+            LinearInstr(8, LinearOp.LOAD, Result(8, floating), (6, 5, 7), LoadAttrs(9, BoundsPolicy.ERROR, True, True)),
+            LinearInstr(9, LinearOp.SELECT, Result(9, floating), (0, 8, 7), NoAttrs()),
+            LinearInstr(10, LinearOp.CONST, Result(10, integer), (), ConstAttrs(0)),
+            LinearInstr(11, LinearOp.STORE, None, (10, 9), StoreAttrs(10, BoundsPolicy.ERROR)),
+        ]
+        rendered = render_c_kernel(
+            _kernel(
+                instructions,
+                inputs=(9,),
+                outputs=(10,),
+                proofs=(
+                    LinearMemoryProof(8, 9, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),
+                    LinearMemoryProof(11, 10, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),
+                ),
+            )
+        )
+        output = np.array([55.0], dtype=np.float32)
+        assert _compile_and_call(rendered, np.empty(0, dtype=np.float32), output) == expected_status
+        assert output[0] == expected_value
+
+
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+def test_lazy_statusful_masked_other_is_only_evaluated_inactive_mask_branch() -> None:
+    boolean = ValueType(np.dtype("bool"))
+    integer = ValueType(np.dtype("int64"))
+    floating = ValueType(np.dtype("float64"))
+    for outer, mask, expected_status, expected_value in (
+        (False, False, 0, 7),
+        (True, False, C_STATUS_CAST, 55),
+        (True, True, 0, 11),
+    ):
+        instructions = [
+            LinearInstr(0, LinearOp.CONST, Result(0, boolean), (), ConstAttrs(outer)),
+            LinearInstr(1, LinearOp.CONST, Result(1, boolean), (), ConstAttrs(mask)),
+            LinearInstr(2, LinearOp.CONST, Result(2, floating), (), ConstAttrs(float("nan"))),
+            LinearInstr(3, LinearOp.CAST, Result(3, integer), (2,), CastAttrs(np.dtype("int64"))),
+            LinearInstr(4, LinearOp.CONST, Result(4, integer), (), ConstAttrs(0)),
+            LinearInstr(5, LinearOp.LOAD, Result(5, integer), (4, 1, 3), LoadAttrs(9, BoundsPolicy.ERROR, True, True)),
+            LinearInstr(6, LinearOp.CONST, Result(6, integer), (), ConstAttrs(7)),
+            LinearInstr(7, LinearOp.SELECT, Result(7, integer), (0, 5, 6), NoAttrs()),
+            LinearInstr(8, LinearOp.CONST, Result(8, integer), (), ConstAttrs(0)),
+            LinearInstr(9, LinearOp.STORE, None, (8, 7), StoreAttrs(10, BoundsPolicy.ERROR)),
+        ]
+        rendered = render_c_kernel(
+            _kernel(
+                instructions,
+                inputs=(9,),
+                outputs=(10,),
+                proofs=(
+                    LinearMemoryProof(5, 9, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),
+                    LinearMemoryProof(9, 10, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),
+                ),
+            )
+        )
+        source = np.array([11], dtype=np.int64)
+        output = np.array([55], dtype=np.int64)
+        assert _compile_and_call(rendered, source, output) == expected_status
+        assert output[0] == expected_value
+
+
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+@pytest.mark.parametrize("arg_reduce", [False, True])
+def test_lazy_select_status_barrier_precedes_reduction_mutation(arg_reduce: bool) -> None:
+    boolean = ValueType(np.dtype("bool"))
+    integer = ValueType(np.dtype("int8"))
+    index = ValueType(np.dtype("int64"))
+    for condition, expected_status, expected_value in (
+        (False, 0, 0 if arg_reduce else 4),
+        (True, C_STATUS_CAST, 55),
+    ):
+        if arg_reduce:
+            instructions = [
+                LinearInstr(0, LinearOp.ARG_REDUCE_INIT, None, (), ArgReduceInitAttrs(integer, -128, index, 99, TieBreak.FIRST, (7,)), 0),
+                LinearInstr(1, LinearOp.LOOP_BEGIN, Result(0, index), (), LoopBeginAttrs(7, 0, 1, 1)),
+                LinearInstr(2, LinearOp.CONST, Result(1, boolean), (), ConstAttrs(condition)),
+                LinearInstr(3, LinearOp.CONST, Result(2, ValueType(np.dtype("float64"))), (), ConstAttrs(float("nan"))),
+                LinearInstr(4, LinearOp.CAST, Result(3, integer), (2,), CastAttrs(np.dtype("int8"))),
+                LinearInstr(5, LinearOp.CONST, Result(4, integer), (), ConstAttrs(4)),
+                LinearInstr(6, LinearOp.SELECT, Result(5, integer), (1, 3, 4), NoAttrs()),
+                LinearInstr(7, LinearOp.CONST, Result(6, index), (), ConstAttrs(0)),
+                LinearInstr(8, LinearOp.ARG_REDUCE_UPDATE, None, (5, 6), NoAttrs(), 0),
+                LinearInstr(9, LinearOp.LOOP_END, None, (0,), NoAttrs()),
+                LinearInstr(10, LinearOp.ARG_REDUCE_FINAL, Result(7, index), (), NoAttrs(), 0),
+                LinearInstr(11, LinearOp.CONST, Result(8, index), (), ConstAttrs(0)),
+                LinearInstr(12, LinearOp.STORE, None, (8, 7), StoreAttrs(12, BoundsPolicy.ERROR)),
+            ]
+            output_dtype = np.dtype("int64")
+            store_id = 12
+        else:
+            instructions = [
+                LinearInstr(0, LinearOp.REDUCE_INIT, None, (), ReduceInitAttrs(ReduceOp.SUM, integer, 0, (7,)), 0),
+                LinearInstr(1, LinearOp.LOOP_BEGIN, Result(0, index), (), LoopBeginAttrs(7, 0, 1, 1)),
+                LinearInstr(2, LinearOp.CONST, Result(1, boolean), (), ConstAttrs(condition)),
+                LinearInstr(3, LinearOp.CONST, Result(2, ValueType(np.dtype("float64"))), (), ConstAttrs(float("nan"))),
+                LinearInstr(4, LinearOp.CAST, Result(3, integer), (2,), CastAttrs(np.dtype("int8"))),
+                LinearInstr(5, LinearOp.CONST, Result(4, integer), (), ConstAttrs(4)),
+                LinearInstr(6, LinearOp.SELECT, Result(5, integer), (1, 3, 4), NoAttrs()),
+                LinearInstr(7, LinearOp.REDUCE_UPDATE, None, (5,), NoAttrs(), 0),
+                LinearInstr(8, LinearOp.LOOP_END, None, (0,), NoAttrs()),
+                LinearInstr(9, LinearOp.REDUCE_FINAL, Result(6, integer), (), NoAttrs(), 0),
+                LinearInstr(10, LinearOp.CONST, Result(7, index), (), ConstAttrs(0)),
+                LinearInstr(11, LinearOp.STORE, None, (7, 6), StoreAttrs(12, BoundsPolicy.ERROR)),
+            ]
+            output_dtype = np.dtype("int8")
+            store_id = 11
+        rendered = render_c_kernel(
+            _kernel(
+                instructions,
+                outputs=(12,),
+                proofs=(LinearMemoryProof(store_id, 12, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),),
+            )
+        )
+        output = np.array([55], dtype=output_dtype)
+        assert _compile_and_call(rendered, output) == expected_status
+        assert int(output[0]) == expected_value
+
+
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+def test_statusful_arg_reduction_index_barriers_both_assignments() -> None:
+    boolean = ValueType(np.dtype("bool"))
+    integer = ValueType(np.dtype("int8"))
+    index = ValueType(np.dtype("int64"))
+    for condition, expected_status, expected_value in ((False, 0, 0), (True, C_STATUS_CAST, 55)):
+        instructions = [
+            LinearInstr(0, LinearOp.ARG_REDUCE_INIT, None, (), ArgReduceInitAttrs(integer, -128, index, 99, TieBreak.FIRST, (7,)), 0),
+            LinearInstr(1, LinearOp.LOOP_BEGIN, Result(0, index), (), LoopBeginAttrs(7, 0, 1, 1)),
+            LinearInstr(2, LinearOp.CONST, Result(1, integer), (), ConstAttrs(4)),
+            LinearInstr(3, LinearOp.CONST, Result(2, boolean), (), ConstAttrs(condition)),
+            LinearInstr(4, LinearOp.CONST, Result(3, ValueType(np.dtype("float64"))), (), ConstAttrs(float("nan"))),
+            LinearInstr(5, LinearOp.CAST, Result(4, index), (3,), CastAttrs(np.dtype("int64"))),
+            LinearInstr(6, LinearOp.CONST, Result(5, index), (), ConstAttrs(0)),
+            LinearInstr(7, LinearOp.SELECT, Result(6, index), (2, 4, 5), NoAttrs()),
+            LinearInstr(8, LinearOp.ARG_REDUCE_UPDATE, None, (1, 6), NoAttrs(), 0),
+            LinearInstr(9, LinearOp.LOOP_END, None, (0,), NoAttrs()),
+            LinearInstr(10, LinearOp.ARG_REDUCE_FINAL, Result(7, index), (), NoAttrs(), 0),
+            LinearInstr(11, LinearOp.CONST, Result(8, index), (), ConstAttrs(0)),
+            LinearInstr(12, LinearOp.STORE, None, (8, 7), StoreAttrs(12, BoundsPolicy.ERROR)),
+        ]
+        rendered = render_c_kernel(
+            _kernel(
+                instructions,
+                outputs=(12,),
+                proofs=(LinearMemoryProof(12, 12, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),),
+            )
+        )
+        output = np.array([55], dtype=np.int64)
+        assert _compile_and_call(rendered, output) == expected_status
+        assert int(output[0]) == expected_value
+        body = rendered.source[rendered.source.index(f"int32_t {rendered.symbol}") :]
+        status_position = body.index("if (status != 0) return status;")
+        assert status_position < body.rindex("arg_0_index = v_6;")
+        assert status_position < body.rindex("arg_0_value =")
+
+
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+def test_select_guards_branch_only_unpredicated_load() -> None:
     boolean = ValueType(np.dtype("bool"))
     integer = ValueType(np.dtype("int64"))
     floating = ValueType(np.dtype("float32"))
@@ -778,28 +1225,74 @@ def test_inactive_unpredicated_load_is_rejected() -> None:
         LinearInstr(2, LinearOp.LOAD, Result(2, floating), (1,), LoadAttrs(9, BoundsPolicy.ERROR)),
         LinearInstr(3, LinearOp.CONST, Result(3, floating), (), ConstAttrs(4.0)),
         LinearInstr(4, LinearOp.SELECT, Result(4, floating), (0, 2, 3), NoAttrs()),
+        LinearInstr(5, LinearOp.CONST, Result(5, integer), (), ConstAttrs(0)),
+        LinearInstr(6, LinearOp.STORE, None, (5, 4), StoreAttrs(10, BoundsPolicy.ERROR)),
     ]
     proof = LinearMemoryProof(2, 9, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1)
-    with pytest.raises(CCapabilityError, match="SELECT.*unpredicated LOAD"):
-        render_c_kernel(_kernel(instructions, inputs=(9,), proofs=(proof,)))
+    store_proof = LinearMemoryProof(6, 10, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1)
+    rendered = render_c_kernel(_kernel(instructions, inputs=(9,), outputs=(10,), proofs=(proof, store_proof)))
+    output = np.zeros(1, dtype=np.float32)
+    assert _compile_and_call(rendered, np.empty(0, dtype=np.float32), output) == 0
+    assert output[0] == 4.0
 
 
-def test_false_select_error_masked_load_is_rejected_before_compile() -> None:
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+def test_select_guards_error_masked_load_and_preserves_active_status() -> None:
     boolean = ValueType(np.dtype("bool"))
     integer = ValueType(np.dtype("int64"))
     floating = ValueType(np.dtype("float32"))
-    instructions = [
-        LinearInstr(0, LinearOp.CONST, Result(0, boolean), (), ConstAttrs(False)),
-        LinearInstr(1, LinearOp.CONST, Result(1, integer), (), ConstAttrs(-1)),
-        LinearInstr(2, LinearOp.CONST, Result(2, boolean), (), ConstAttrs(True)),
-        LinearInstr(3, LinearOp.CONST, Result(3, floating), (), ConstAttrs(7.0)),
-        LinearInstr(4, LinearOp.LOAD, Result(4, floating), (1, 2, 3), LoadAttrs(9, BoundsPolicy.ERROR, True, True)),
-        LinearInstr(5, LinearOp.CONST, Result(5, floating), (), ConstAttrs(1.0)),
-        LinearInstr(6, LinearOp.SELECT, Result(6, floating), (0, 4, 5), NoAttrs()),
-    ]
-    proof = LinearMemoryProof(4, 9, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1)
-    with pytest.raises(CCapabilityError, match="SELECT.*ERROR/CLAMP masked LOAD"):
-        render_c_kernel(_kernel(instructions, inputs=(9,), proofs=(proof,)))
+    for condition, expected_status, expected_value in ((False, 0, 1.0), (True, C_STATUS_BOUNDS, 0.0)):
+        instructions = [
+            LinearInstr(0, LinearOp.CONST, Result(0, boolean), (), ConstAttrs(condition)),
+            LinearInstr(1, LinearOp.CONST, Result(1, integer), (), ConstAttrs(-1)),
+            LinearInstr(2, LinearOp.CONST, Result(2, boolean), (), ConstAttrs(True)),
+            LinearInstr(3, LinearOp.CONST, Result(3, floating), (), ConstAttrs(7.0)),
+            LinearInstr(4, LinearOp.LOAD, Result(4, floating), (1, 2, 3), LoadAttrs(9, BoundsPolicy.ERROR, True, True)),
+            LinearInstr(5, LinearOp.CONST, Result(5, floating), (), ConstAttrs(1.0)),
+            LinearInstr(6, LinearOp.SELECT, Result(6, floating), (0, 4, 5), NoAttrs()),
+            LinearInstr(7, LinearOp.CONST, Result(7, integer), (), ConstAttrs(0)),
+            LinearInstr(8, LinearOp.STORE, None, (7, 6), StoreAttrs(10, BoundsPolicy.ERROR)),
+        ]
+        proof = LinearMemoryProof(4, 9, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1)
+        rendered = render_c_kernel(
+            _kernel(instructions, inputs=(9,), outputs=(10,), proofs=(proof, LinearMemoryProof(8, 10, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1)))
+        )
+        output = np.zeros(1, dtype=np.float32)
+        assert _compile_and_call(rendered, np.empty(0, dtype=np.float32), output) == expected_status
+        assert output[0] == expected_value
+
+
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+def test_select_guards_error_assert_load_and_preserves_assert_status() -> None:
+    boolean = ValueType(np.dtype("bool"))
+    integer = ValueType(np.dtype("int64"))
+    floating = ValueType(np.dtype("float32"))
+    for condition, expected_status, expected_value in ((False, 0, 4.0), (True, C_STATUS_ASSERT, 0.0)):
+        instructions = [
+            LinearInstr(0, LinearOp.CONST, Result(0, boolean), (), ConstAttrs(condition)),
+            LinearInstr(1, LinearOp.CONST, Result(1, integer), (), ConstAttrs(-1)),
+            LinearInstr(2, LinearOp.CONST, Result(2, boolean), (), ConstAttrs(False)),
+            LinearInstr(3, LinearOp.ASSERT, None, (2,), NoAttrs()),
+            LinearInstr(4, LinearOp.LOAD, Result(4, floating), (1,), LoadAttrs(9, BoundsPolicy.ERROR)),
+            LinearInstr(5, LinearOp.CONST, Result(5, floating), (), ConstAttrs(4.0)),
+            LinearInstr(6, LinearOp.SELECT, Result(6, floating), (0, 4, 5), NoAttrs()),
+            LinearInstr(7, LinearOp.CONST, Result(7, integer), (), ConstAttrs(0)),
+            LinearInstr(8, LinearOp.STORE, None, (7, 6), StoreAttrs(10, BoundsPolicy.ERROR)),
+        ]
+        rendered = render_c_kernel(
+            _kernel(
+                instructions,
+                inputs=(9,),
+                outputs=(10,),
+                proofs=(
+                    LinearMemoryProof(4, 9, BoundsPolicy.ERROR, MemoryProofKind.ERROR_ASSERT, 1, 3),
+                    LinearMemoryProof(8, 10, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),
+                ),
+            )
+        )
+        output = np.zeros(1, dtype=np.float32)
+        assert _compile_and_call(rendered, np.empty(0, dtype=np.float32), output) == expected_status
+        assert output[0] == expected_value
 
 
 @pytest.mark.skipif(CLANG is None, reason="requires clang")

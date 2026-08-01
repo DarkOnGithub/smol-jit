@@ -9,6 +9,7 @@ scores in this module.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from typing import cast
 
@@ -109,6 +110,91 @@ class _RangeAllocator:
         start = self.next_id
         self.next_id += count
         return start
+
+
+@dataclass(frozen=True, slots=True)
+class _BoundaryReachability:
+    """Identity-based strict reachability masks for the canonical graph."""
+
+    bit_by_id: dict[int, int]
+    ancestors: dict[int, int]
+    descendants: dict[int, int]
+
+
+def _boundary_reachability(
+    canonical: tuple[TensorNode, ...],
+) -> _BoundaryReachability:
+    """Build strict ancestor and descendant masks in stable graph order."""
+    order = topological_order_outputs(canonical)
+    bit_by_id = {id(node): 1 << index for index, node in enumerate(order)}
+    ancestors: dict[int, int] = {}
+    for node in order:
+        mask = 0
+        for child in node.inputs:
+            mask |= bit_by_id[id(child)] | ancestors[id(child)]
+        ancestors[id(node)] = mask
+
+    users_by_id = {
+        id(node): tuple(users) for node, users in compute_users_outputs(canonical).items()
+    }
+    descendants: dict[int, int] = {}
+    for node in reversed(order):
+        mask = 0
+        for user in users_by_id.get(id(node), ()):
+            mask |= bit_by_id[id(user)] | descendants[id(user)]
+        descendants[id(node)] = mask
+    return _BoundaryReachability(bit_by_id, ancestors, descendants)
+
+
+def _refine_requested_groups(
+    canonical: tuple[TensorNode, ...],
+    requested_groups: tuple[tuple[TensorNode, ...], ...],
+    retained: tuple[TensorNode, ...],
+) -> tuple[tuple[TensorNode, ...], ...]:
+    """Split only shape groups with an outside retained boundary between outputs."""
+    reachability = _boundary_reachability(canonical)
+    retained_mask = 0
+    for node in retained:
+        retained_mask |= reachability.bit_by_id.get(id(node), 0)
+
+    refined: list[tuple[TensorNode, ...]] = []
+    for group in requested_groups:
+        if len(group) < 2:
+            refined.append(group)
+            continue
+
+        # Requested outputs in this group are retained members.  Excluding this
+        # mask is what keeps ancestor-shaped output bundles such as [out, k, v]
+        # convex without applying a blanket ancestor exclusion.
+        group_retained_mask = 0
+        for output in group:
+            group_retained_mask |= reachability.bit_by_id.get(id(output), 0)
+
+        def conflicts(
+            left: TensorNode,
+            right: TensorNode,
+            *,
+            group_mask: int = group_retained_mask,
+        ) -> bool:
+            between = (
+                reachability.descendants[id(left)] & reachability.ancestors[id(right)]
+            ) | (
+                reachability.descendants[id(right)] & reachability.ancestors[id(left)]
+            )
+            return bool(between & retained_mask & ~group_mask)
+
+        # First-fit coloring is stable in the original output order and keeps
+        # every pair of compatible outputs in the same refined group.
+        colors: list[list[TensorNode]] = []
+        for output in group:
+            for color in colors:
+                if all(not conflicts(output, other) for other in color):
+                    color.append(output)
+                    break
+            else:
+                colors.append([output])
+        refined.extend(tuple(color) for color in colors)
+    return tuple(refined)
 
 
 def _unique_identity(values: tuple[TensorNode, ...]) -> tuple[TensorNode, ...]:
@@ -380,18 +466,6 @@ def _fresh_seed(node: TensorNode, requesting_output: TensorNode) -> Demand:
     )
 
 
-def _demand_key(demand: Demand) -> tuple[object, ...]:
-    """Compare access evidence without treating the requester as a domain."""
-    return (
-        id(demand.node),
-        demand.coordinates,
-        demand.predicate,
-        demand.loop_scope,
-        demand.reduction_scope,
-        demand.bounds_checks,
-    )
-
-
 def _propagate_fixpoint(
     canonical: tuple[TensorNode, ...],
     requested_groups: tuple[tuple[TensorNode, ...], ...],
@@ -420,18 +494,21 @@ def _propagate_fixpoint(
         for group in groups
     ]
     factory = ExprFactory()
-    queue: list[tuple[int, Demand]] = [
+    queue: deque[tuple[int, Demand]] = deque(
         (group_index, demand)
         for group_index, group in enumerate(groups)
         for demand in group.demands
-    ]
-    seen: list[set[tuple[object, ...]]] = [set() for _ in groups]
+    )
+    # Demands are representative reachability evidence, not exhaustive,
+    # path-sensitive traces.  Propagation rules are structural for a node, so
+    # retaining the first FIFO representative is sufficient for lowering.
+    seen: list[set[int]] = [set() for _ in groups]
     for group_index, group in enumerate(groups):
-        seen[group_index].update(_demand_key(demand) for demand in group.demands)
+        seen[group_index].update(id(demand.node) for demand in group.demands)
 
     group_ids: dict[int, set[int]] = {}
     while queue:
-        group_index, demand = queue.pop(0)
+        group_index, demand = queue.popleft()
         group_ids.setdefault(id(demand.node), set()).add(group_index)
         group = groups[group_index]
         # A boundary is traversed only by the group that owns its output.
@@ -440,8 +517,8 @@ def _propagate_fixpoint(
         elif any(demand.node is node for node in retained):
             continue
         for child in _propagate(demand, allocators[group_index], factory):
-            if _demand_key(child) not in seen[group_index]:
-                seen[group_index].add(_demand_key(child))
+            if id(child.node) not in seen[group_index]:
+                seen[group_index].add(id(child.node))
                 group.demands.append(child)
                 queue.append((group_index, child))
 
@@ -486,23 +563,54 @@ def rangeify(
     )
     canonical = _unique_identity(canonical)
     requested_groups = _group_requested_outputs(canonical)
+    # This order is part of the output/materialization contract.  Refined
+    # subgroup order must never become a new source for this flattening.
     requested_nodes = tuple(node for group in requested_groups for node in group)
-    retained: list[TensorNode] = list(requested_nodes)
+    base_retained: list[TensorNode] = list(requested_nodes)
     forced_by_id = {id(item.node): item for item in forced_materializations}
     for item in forced_materializations:
-        if is_source_node(item.node) or any(item.node is node for node in retained):
+        if is_source_node(item.node) or any(
+            item.node is node for node in base_retained
+        ):
             continue
-        if not any(item.node is node for node in retained):
-            retained.append(item.node)
+        if not any(item.node is node for node in base_retained):
+            base_retained.append(item.node)
+
+    refinement_count = 0
     while True:
-        groups, added = _propagate_fixpoint(
+        # Every refinement starts with clean propagation state.  In particular,
+        # no demand evidence, expression factory, allocator, or retained node
+        # discovered for the previous grouping is carried across the restart.
+        retained = list(base_retained)
+        while True:
+            groups, added = _propagate_fixpoint(
+                canonical, requested_groups, tuple(retained)
+            )
+            if not added:
+                break
+            for node in added:
+                if not any(node is previous for previous in retained):
+                    retained.append(node)
+
+        refined_groups = _refine_requested_groups(
             canonical, requested_groups, tuple(retained)
         )
-        if not added:
+        if len(refined_groups) == len(requested_groups) and all(
+            len(left) == len(right)
+            and all(first is second for first, second in zip(left, right, strict=True))
+            for left, right in zip(
+                refined_groups, requested_groups, strict=True
+            )
+        ):
             break
-        for node in added:
-            if not any(node is previous for previous in retained):
-                retained.append(node)
+        refinement_count += 1
+        if len(refined_groups) <= len(requested_groups):
+            raise AssertionError("requested group refinement must make progress")
+        if len(refined_groups) > len(requested_nodes):
+            raise AssertionError("requested group refinement exceeded output count")
+        if refinement_count >= len(requested_nodes):
+            raise AssertionError("requested group refinement did not terminate")
+        requested_groups = refined_groups
 
     order = topological_order_outputs(canonical)
     users = compute_users_outputs(canonical)

@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from enum import Enum
 from math import isinf, isnan
-from typing import Any, Callable, cast
+from typing import Any, cast
 
 import numpy as np
 
@@ -33,16 +34,18 @@ from schedule.kernel.linear.schema import (
     LinearOp,
     LoadAttrs,
     LoopBeginAttrs,
+    MemoryProofKind,
     NoAttrs,
     ReduceInitAttrs,
     ReduceOp,
     Result,
     StoreAttrs,
-    MemoryProofKind,
     ValueType,
 )
-from schedule.kernel.linear.validate import parallel_access_facts, validate_linear_kernel
-
+from schedule.kernel.linear.validate import (
+    parallel_access_facts,
+    validate_linear_kernel,
+)
 
 ABI_VERSION = "smol-c-scalar-v1"
 F16 = np.dtype(np.float16)
@@ -399,7 +402,15 @@ class _Renderer:
         self.constant_names: dict[tuple[str, bytes], str] = {}
         self.constant_declarations: list[str] = []
         self.status_uses = 0
+        self.temp_counter = 0
+        self.users: dict[int, list[LinearInstr]] = {}
+        self.lazy_values: set[int] = set()
+        self.guarded_selects: dict[int, tuple[tuple[int, bool], ...]] = {}
+        self.guarded_loads: dict[int, tuple[tuple[int, bool], ...]] = {}
+        self.guarded_asserts: dict[int, tuple[tuple[int, bool], ...]] = {}
         for instr in kernel.instructions:
+            for operand in instr.operands:
+                self.users.setdefault(operand, []).append(instr)
             if instr.result is not None:
                 self.producers[instr.result.id] = instr
             if instr.op is LinearOp.CONST and instr.result is not None and isinstance(instr.attrs, ConstAttrs):
@@ -442,10 +453,39 @@ class _Renderer:
         self.writer.line(text)
 
     def _expr(self, value_id: int) -> str:
+        if value_id in self.lazy_values:
+            return self._lazy_expression(value_id)
         return self.values[value_id]
 
     def _dtype(self, value_id: int) -> np.dtype:
         return self.types[value_id]
+
+    def _materialize_expression(
+        self, expression: str, dtype: np.dtype, status_before: int
+    ) -> str:
+        if self.status_uses == status_before:
+            return expression
+        name = f"tmp_{self.temp_counter}"
+        self.temp_counter += 1
+        self.line(f"{_ctype(dtype)} {name} = {expression};")
+        self.line("if (status != 0) return status;")
+        return name
+
+    def _materialize(self, value_id: int) -> str:
+        status_before = self.status_uses
+        expression = self._expr(value_id)
+        return self._materialize_expression(expression, self._dtype(value_id), status_before)
+
+    @contextmanager
+    def _guard_scope(self, guards: tuple[tuple[int, bool], ...]):
+        if not guards:
+            yield
+            return
+        condition, true_branch = guards[0]
+        expression = self._materialize(condition)
+        header = f"if ({expression})" if true_branch else f"if (!({expression}))"
+        with self.writer.block(header), self._guard_scope(guards[1:]):
+            yield
 
     def _register_buffer(self, buffer_id: int, dtype: np.dtype) -> None:
         previous = self.buffers.get(buffer_id)
@@ -483,7 +523,7 @@ class _Renderer:
         dtype = self._validate_memory_offset(instr, value_id)
         name = f"offset_{instr.id}"
         ctype = "uint64_t" if dtype.kind == "u" else "int64_t"
-        expression = self._expr(value_id)
+        expression = self._materialize(value_id)
         # Exact-width values already have the pointer-offset type.  Narrower
         # values still need an explicit widening conversion so signedness and
         # C integer promotions cannot change the offset's meaning.
@@ -511,6 +551,10 @@ class _Renderer:
         # A value can be harmless under one branch predicate and trapping under
         # another.  Do not collapse those cases into one value-only visit.
         visited: set[tuple[int, tuple[tuple[int, bool], ...]]] = set()
+        contexts: dict[int, set[tuple[tuple[int, bool], ...]]] = {}
+        trapping_values: dict[int, str] = {}
+        non_lazy_values: set[int] = set()
+        trapping_loads: dict[int, tuple[LinearInstr, tuple[tuple[int, bool], ...], str]] = {}
 
         def conjunction_leaves(value_id: int) -> set[int]:
             instr = self.producers.get(value_id)
@@ -568,6 +612,8 @@ class _Renderer:
             if key in visited:
                 return
             visited.add(key)
+            if guards:
+                contexts.setdefault(value_id, set()).add(guards)
             # The branch predicate itself is evaluated eagerly as the SELECT
             # condition.  It must not become an inactive dependency merely
             # because a masked load reuses that exact SSA value.
@@ -581,27 +627,27 @@ class _Renderer:
                 if instr.attrs.op in {ALUOp.DIV, ALUOp.MOD} and dtype.kind in {"i", "u"}:
                     divisor = self.constants.get(instr.operands[1]) if len(instr.operands) > 1 else None
                     if divisor is None or int(cast(Any, divisor)) == 0:
-                        _cap(
-                            LinearOp.SELECT,
-                            "inactive branch depends on dynamic integer DIV/MOD",
-                        )
+                        trapping_values[value_id] = "inactive branch depends on dynamic integer DIV/MOD"
+                        if divisor is not None:
+                            non_lazy_values.add(value_id)
             if guards and instr.op is LinearOp.CAST and instr.result is not None and instr.operands:
                 source = self.producers.get(instr.operands[0])
                 source_dtype = source.result.type.dtype if source and source.result else None
                 if source_dtype is not None and source_dtype.kind == "f" and instr.result.type.dtype.kind in {"i", "u"}:
-                    _cap(LinearOp.SELECT, "inactive branch depends on a checked floating-to-integer CAST")
+                    trapping_values[value_id] = "inactive branch depends on a checked floating-to-integer CAST"
             if guards and instr.op is LinearOp.LOAD and isinstance(instr.attrs, LoadAttrs):
-                proof = self._memory_proof(instr, instr.attrs)
-                if not instr.attrs.has_mask:
-                    _cap(LinearOp.SELECT, "inactive branch depends on an unpredicated LOAD")
-                if proof.kind is MemoryProofKind.ERROR_ASSERT:
-                    _cap(LinearOp.SELECT, "inactive branch depends on an eager ERROR_ASSERT")
-                mask_id = tuple(instr.operands)[1]
-                if (
-                    instr.attrs.bounds is not BoundsPolicy.IGNORE
-                    and not mask_implies(mask_id, guards)
-                ):
-                    _cap(LinearOp.SELECT, "inactive branch depends on an ERROR/CLAMP masked LOAD")
+                self._memory_proof(instr, instr.attrs)
+                mask_id = tuple(instr.operands)[1] if instr.attrs.has_mask else None
+                mask_guarded = (
+                    instr.attrs.has_mask and mask_id is not None and mask_implies(mask_id, guards)
+                )
+                if not mask_guarded:
+                    reason = (
+                        "inactive branch depends on an unpredicated LOAD"
+                        if not instr.attrs.has_mask
+                        else "inactive branch depends on an ERROR/CLAMP masked LOAD"
+                    )
+                    trapping_loads[instr.id] = (instr, guards, reason)
 
             if instr.op is LinearOp.SELECT and len(instr.operands) == 3:
                 condition, true_value, false_value = instr.operands
@@ -614,12 +660,110 @@ class _Renderer:
             for operand in instr.operands:
                 walk(operand, guards)
 
-        for instr in self.kernel.instructions:
-            if instr.op is LinearOp.SELECT and len(instr.operands) == 3:
-                condition, true_value, false_value = instr.operands
-                walk(condition, ())
-                walk(true_value, ((condition, True),))
-                walk(false_value, ((condition, False),))
+        select_instructions = [
+            instr
+            for instr in self.kernel.instructions
+            if instr.op is LinearOp.SELECT and len(instr.operands) == 3
+        ]
+        nested_selects: set[int] = set()
+
+        def mark_nested_selects(value_id: int, seen: set[int]) -> None:
+            if value_id in seen:
+                return
+            seen.add(value_id)
+            instr = self.producers.get(value_id)
+            if instr is None:
+                return
+            if instr.op is LinearOp.SELECT:
+                nested_selects.add(instr.id)
+            for operand in instr.operands:
+                mark_nested_selects(operand, seen)
+
+        for instr in select_instructions:
+            for operand in instr.operands:
+                mark_nested_selects(operand, set())
+
+        for instr in select_instructions:
+            if instr.id in nested_selects:
+                continue
+            condition, true_value, false_value = instr.operands
+            walk(condition, ())
+            walk(true_value, ((condition, True),))
+            walk(false_value, ((condition, False),))
+
+        for value_id, reason in trapping_values.items():
+            value_contexts = contexts.get(value_id, set())
+            if value_id in non_lazy_values or len(self.users.get(value_id, ())) != 1 or len(value_contexts) != 1:
+                _cap(LinearOp.SELECT, reason)
+            self.lazy_values.add(value_id)
+
+            current = value_id
+            while True:
+                users = self.users.get(current, ())
+                if len(users) != 1:
+                    break
+                user = users[0]
+                result = user.result
+                if result is None or user.op not in {
+                    LinearOp.ALU,
+                    LinearOp.CAST,
+                    LinearOp.COMPARE,
+                }:
+                    if result is not None and user.op is LinearOp.SELECT:
+                        result_contexts = contexts.get(result.id, set())
+                        if len(result_contexts) == 1:
+                            if len(self.users.get(result.id, ())) != 1:
+                                _cap(
+                                    LinearOp.SELECT,
+                                    "shared SELECT result in a guarded trapping dependency",
+                                )
+                            self.guarded_selects[result.id] = next(iter(result_contexts))
+                    break
+                result_contexts = contexts.get(result.id, set())
+                if len(self.users.get(result.id, ())) != 1 or len(result_contexts) != 1:
+                    _cap(
+                        LinearOp.SELECT,
+                        "shared intermediate in a lazy trapping dependency",
+                    )
+                self.lazy_values.add(result.id)
+                current = result.id
+
+        for instr, guards, reason in trapping_loads.values():
+            assert instr.result is not None
+            value_contexts = contexts.get(instr.result.id, set())
+            if len(self.users.get(instr.result.id, ())) != 1 or len(value_contexts) != 1:
+                _cap(LinearOp.SELECT, reason)
+            self.guarded_loads[instr.id] = guards
+            proof = self.proofs[instr.id]
+            if proof.guard_instruction_id is not None:
+                self.guarded_asserts[proof.guard_instruction_id] = guards
+
+    def _lazy_expression(self, value_id: int) -> str:
+        instr = self.producers[value_id]
+        if instr.op is LinearOp.ALU:
+            assert isinstance(instr.attrs, ALUAttrs) and instr.result is not None
+            self._alu_divisor_id = instr.operands[1] if instr.attrs.op in {ALUOp.DIV, ALUOp.MOD} else None
+            try:
+                return self._alu_expr(
+                    instr.attrs.op,
+                    instr.result.type.dtype,
+                    tuple(self._expr(operand) for operand in instr.operands),
+                )
+            finally:
+                self._alu_divisor_id = None
+        if instr.op is LinearOp.CAST:
+            assert isinstance(instr.attrs, CastAttrs) and instr.result is not None
+            source = self._dtype(instr.operands[0])
+            return self._cast_expr(self._expr(instr.operands[0]), source, instr.attrs.dtype)
+        if instr.op is LinearOp.COMPARE:
+            assert isinstance(instr.attrs, CompareAttrs)
+            left, right = (self._expr(operand) for operand in instr.operands)
+            symbol = {CompareOp.EQ: "==", CompareOp.LT: "<", CompareOp.LE: "<=", CompareOp.GT: ">", CompareOp.GE: ">="}[instr.attrs.op]
+            return f"((uint8_t)({left} {symbol} {right}))"
+        if instr.op is LinearOp.SELECT:
+            condition, yes, no = (self._expr(operand) for operand in instr.operands)
+            return f"(({condition}) ? ({yes}) : ({no}))"
+        return self.values[value_id]
 
     def _cast_expr(self, expression: str, source: np.dtype, destination: np.dtype) -> str:
         source, destination = np.dtype(source), np.dtype(destination)
@@ -767,6 +911,9 @@ class _Renderer:
         op = instr.op
         if instr.result is not None:
             _scalar_type(instr.result.type, op)
+            if instr.result.id in self.lazy_values:
+                self.types[instr.result.id] = np.dtype(instr.result.type.dtype)
+                return
         handler = self.handlers.get(op)
         if handler is not None:
             handler(instr)
@@ -854,14 +1001,39 @@ class _Renderer:
     def _render_compare(self, instr: LinearInstr) -> None:
         attrs = instr.attrs
         assert isinstance(attrs, CompareAttrs) and instr.result is not None
+        status_before = self.status_uses
         left, right = (self._expr(item) for item in instr.operands)
         symbol = {CompareOp.EQ: "==", CompareOp.LT: "<", CompareOp.LE: "<=", CompareOp.GT: ">", CompareOp.GE: ">="}[attrs.op]
-        self._value_declaration(instr.result, f"((uint8_t)({left} {symbol} {right}))")
+        self._value_declaration(
+            instr.result,
+            f"((uint8_t)({left} {symbol} {right}))",
+            check_status=self.status_uses != status_before,
+        )
 
     def _render_select(self, instr: LinearInstr) -> None:
         assert isinstance(instr.attrs, NoAttrs) and instr.result is not None
-        condition, yes, no = (self._expr(item) for item in instr.operands)
-        self._value_declaration(instr.result, f"(({condition}) ? ({yes}) : ({no}))")
+        guards = self.guarded_selects.get(instr.result.id)
+        if guards is not None:
+            dtype = np.dtype(instr.result.type.dtype)
+            self.types[instr.result.id] = dtype
+            self.values[instr.result.id] = f"v_{instr.result.id}"
+            self.line(f"{_ctype(dtype)} v_{instr.result.id} = {_literal(False if dtype.kind == 'b' else 0, dtype)};")
+            with self._guard_scope(guards):
+                status_before = self.status_uses
+                condition = self._materialize(instr.operands[0])
+                yes, no = (self._expr(item) for item in instr.operands[1:])
+                self.line(f"v_{instr.result.id} = (({condition}) ? ({yes}) : ({no}));")
+                if self.status_uses != status_before:
+                    self.line("if (status != 0) return status;")
+            return
+        condition = self._materialize(instr.operands[0])
+        status_before = self.status_uses
+        yes, no = (self._expr(item) for item in instr.operands[1:])
+        self._value_declaration(
+            instr.result,
+            f"(({condition}) ? ({yes}) : ({no}))",
+            check_status=self.status_uses != status_before,
+        )
 
     def _emit_memory_bounds(
         self,
@@ -902,6 +1074,7 @@ class _Renderer:
         attrs: LoadAttrs | StoreAttrs,
         *,
         load: bool,
+        guard: tuple[tuple[int, bool], ...] | None = None,
     ) -> None:
         result = instr.result
         if load:
@@ -909,67 +1082,105 @@ class _Renderer:
         proof = self._memory_proof(instr, attrs)
         dtype = np.dtype(result.type.dtype) if load and result is not None else self._dtype(instr.operands[1])
         self._register_buffer(attrs.buffer_id, dtype)
-        offset_dtype = self._validate_memory_offset(instr, instr.operands[0])
+        self._validate_memory_offset(instr, instr.operands[0])
         # A schedule proof establishes a non-empty, valid offset.  Keep this
         # common case as a direct C access; every other policy still goes
         # through the conservative offset/check scaffolding below.
-        if (
-            proof.kind is MemoryProofKind.SCHEDULE_BOUNDS
-            and attrs.bounds is BoundsPolicy.ERROR
-            and not attrs.has_mask
-            and proof.extent > 0
-        ):
-            offset_expression = self._expr(instr.operands[0])
-            if load:
+        defer_other = load and attrs.has_mask and (
+            guard is not None or instr.operands[2] in self.lazy_values
+        )
+        mask_id = instr.operands[1] if load and attrs.has_mask else instr.operands[2] if attrs.has_mask else None
+        defer_offset = (
+            guard is not None
+            or instr.operands[0] in self.lazy_values
+            or (mask_id is not None and mask_id in self.lazy_values)
+        )
+        if load and (guard is not None or defer_other):
+            assert result is not None
+            self.types[result.id] = dtype
+            self.values[result.id] = f"v_{result.id}"
+            self.line(f"{_ctype(dtype)} v_{result.id} = {_literal(False if dtype.kind == 'b' else 0, dtype)};")
+        with self._guard_scope(guard or ()):
+            if load and guard is None and not defer_other:
                 assert result is not None
-                self.types[result.id] = dtype
-                self.values[result.id] = f"v_{result.id}"
-                self.line(f"{_ctype(dtype)} v_{result.id} = {self._load_expr(attrs.buffer_id, dtype, offset_expression)};")
+                initial = (
+                    self._expr(instr.operands[2])
+                    if attrs.has_mask
+                    else _literal(False if dtype.kind == "b" else 0, dtype)
+                )
+                if not (
+                    proof.kind is MemoryProofKind.SCHEDULE_BOUNDS
+                    and attrs.bounds is BoundsPolicy.ERROR
+                    and not attrs.has_mask
+                    and proof.extent > 0
+                ):
+                    self.types[result.id] = dtype
+                    self.values[result.id] = f"v_{result.id}"
+                    self.line(f"{_ctype(dtype)} v_{result.id} = {initial};")
+            if (
+                proof.kind is MemoryProofKind.SCHEDULE_BOUNDS
+                and attrs.bounds is BoundsPolicy.ERROR
+                and not attrs.has_mask
+                and proof.extent > 0
+            ):
+                offset_expression = self._materialize(instr.operands[0])
+                if load:
+                    assert result is not None
+                    self.types[result.id] = dtype
+                    self.values[result.id] = f"v_{result.id}"
+                    if guard is None:
+                        self.line(f"{_ctype(dtype)} v_{result.id} = {self._load_expr(attrs.buffer_id, dtype, offset_expression)};")
+                    else:
+                        self.line(f"v_{result.id} = {self._load_expr(attrs.buffer_id, dtype, offset_expression)};")
+                else:
+                    value = self._materialize(instr.operands[1])
+                    self.line(self._store_statement(attrs.buffer_id, dtype, offset_expression, value))
+                return
+            self.line(f"/* {'LOAD' if load else 'STORE'} bounds={attrs.bounds.name}: flat offset/predicate are authoritative IR values */")
+
+            def emit() -> None:
+                if load:
+                    self.line(f"v_{result.id} = {self._load_expr(attrs.buffer_id, dtype, offset)};")  # type: ignore[union-attr]
+                else:
+                    value = self._materialize(instr.operands[1])
+                    self.line(self._store_statement(attrs.buffer_id, dtype, offset, value))
+
+            offset: str
+            access_offset_dtype: np.dtype
+
+            def emit_access() -> None:
+                nonlocal offset, access_offset_dtype
+                if defer_offset:
+                    offset, access_offset_dtype = self._memory_offset(instr, instr.operands[0])
+                self._emit_memory_bounds(
+                    instr,
+                    attrs,
+                    proof,
+                    offset,
+                    access_offset_dtype,
+                    emit,
+                    skip_parallel_error=not load or not attrs.has_mask,
+                )
+
+            if not defer_offset:
+                offset, access_offset_dtype = self._memory_offset(instr, instr.operands[0])
+            if attrs.has_mask:
+                mask = self._materialize(instr.operands[1] if load else instr.operands[2])
+                with self.writer.block(f"if ({mask})"):
+                    emit_access()
+                if defer_other:
+                    assert load and result is not None
+                    with self.writer.block("else"):
+                        other = self._materialize(instr.operands[2])
+                        self.line(f"v_{result.id} = {other};")
             else:
-                self.line(self._store_statement(attrs.buffer_id, dtype, offset_expression, self._expr(instr.operands[1])))
-            return
-        self.line(f"/* {'LOAD' if load else 'STORE'} bounds={attrs.bounds.name}: flat offset/predicate are authoritative IR values */")
-        offset, offset_dtype = self._memory_offset(instr, instr.operands[0])
-        value = self._expr(instr.operands[1]) if not load else ""
-
-        def emit() -> None:
-            if load:
-                self.line(f"v_{result.id} = {self._load_expr(attrs.buffer_id, dtype, offset)};")  # type: ignore[union-attr]
-            else:
-                self.line(self._store_statement(attrs.buffer_id, dtype, offset, value))
-
-        if load:
-            initial = (
-                self._expr(instr.operands[2])
-                if attrs.has_mask
-                else _literal(False if dtype.kind == "b" else 0, dtype)
-            )
-            self.types[result.id] = dtype  # type: ignore[union-attr]
-            self.values[result.id] = f"v_{result.id}"  # type: ignore[union-attr]
-            self.line(f"{_ctype(dtype)} v_{result.id} = {initial};")  # type: ignore[union-attr]
-
-        def emit_access() -> None:
-            self._emit_memory_bounds(
-                instr,
-                attrs,
-                proof,
-                offset,
-                offset_dtype,
-                emit,
-                skip_parallel_error=not load or not attrs.has_mask,
-            )
-
-        if attrs.has_mask:
-            mask = self._expr(instr.operands[1] if load else instr.operands[2])
-            with self.writer.block(f"if ({mask})"):
                 emit_access()
-        else:
-            emit_access()
 
     def _render_load(self, instr: LinearInstr) -> None:
         attrs = instr.attrs
         assert isinstance(attrs, LoadAttrs) and instr.result is not None
-        self._memory_access(instr, attrs, load=True)
+        guards = self.guarded_loads.get(instr.id)
+        self._memory_access(instr, attrs, load=True, guard=guards)
 
     def _render_store(self, instr: LinearInstr) -> None:
         attrs = instr.attrs
@@ -977,7 +1188,10 @@ class _Renderer:
         self._memory_access(instr, attrs, load=False)
 
     def _render_assert(self, instr: LinearInstr) -> None:
-        self.line(f"if (!({self._expr(instr.operands[0])})) return STATUS_ASSERT;")
+        guards = self.guarded_asserts.get(instr.id)
+        with self._guard_scope(guards or ()):
+            condition = self._materialize(instr.operands[0])
+            self.line(f"if (!({condition})) return STATUS_ASSERT;")
 
     def _render_reduce_init(self, instr: LinearInstr) -> None:
         attrs = instr.attrs
@@ -990,13 +1204,15 @@ class _Renderer:
 
     def _render_reduce_update(self, instr: LinearInstr) -> None:
         assert instr.accumulator is not None
-        status_before = self.status_uses
         name = self.accumulators[instr.accumulator][0]
         source = self._dtype(instr.operands[0])
         init = self.reduce_defs[instr.accumulator]
         assert isinstance(init.attrs, ReduceInitAttrs)
         accumulator_dtype = reduction_accumulator_dtype(source)
-        candidate = self._cast_expr(self._expr(instr.operands[0]), source, accumulator_dtype)
+        candidate_before = self.status_uses
+        candidate_expression = self._cast_expr(self._expr(instr.operands[0]), source, accumulator_dtype)
+        candidate = self._materialize_expression(candidate_expression, accumulator_dtype, candidate_before)
+        status_before = self.status_uses
         op = ALUOp.ADD if init.attrs.op is ReduceOp.SUM else ALUOp.MAXIMUM
         self.line(f"{name} = {self._alu_expr(op, accumulator_dtype, (name, candidate))};")
         if self.status_uses != status_before:
@@ -1031,16 +1247,16 @@ class _Renderer:
 
     def _render_arg_reduce_update(self, instr: LinearInstr) -> None:
         assert instr.accumulator is not None
-        status_before = self.status_uses
         value_name, index_name = self.accumulators[instr.accumulator]
         source = self._dtype(instr.operands[0])
         dtype = reduction_accumulator_dtype(source)
-        candidate = self._cast_expr(self._expr(instr.operands[0]), source, dtype)
+        candidate_before = self.status_uses
+        candidate_expression = self._cast_expr(self._expr(instr.operands[0]), source, dtype)
+        candidate = self._materialize_expression(candidate_expression, dtype, candidate_before)
         with self.writer.block(f"if ({candidate} > {value_name})"):
+            index = self._materialize(instr.operands[1])
+            self.line(f"{index_name} = {index};")
             self.line(f"{value_name} = {candidate};")
-            self.line(f"{index_name} = {self._expr(instr.operands[1])};")
-        if self.status_uses != status_before:
-            self.line("if (status != 0) return status;")
 
     def _render_arg_reduce_final(self, instr: LinearInstr) -> None:
         assert instr.accumulator is not None and instr.result is not None
@@ -1055,7 +1271,13 @@ class _Renderer:
         # (and supplies the exact-width limit/literal macros); the other
         # headers are selected from actually emitted constructs.
         writer.include("stdint.h")
-        fragments = "\n".join((*self.writer.helpers.values(), *self.writer.lines))
+        fragments = "\n".join(
+            (
+                *self.writer.helpers.values(),
+                *self.writer.lines,
+                *self.constant_declarations,
+            )
+        )
         if any(
             token in fragments
             for token in (
@@ -1152,7 +1374,17 @@ def render_c_kernel(kernel: LinearKernelIR) -> RenderedCKernel:
 
 
 __all__ = [
-    "ABI_VERSION", "C_STATUS_OK", "C_STATUS_ASSERT", "C_STATUS_DIVIDE_BY_ZERO", "C_STATUS_CAST", "C_STATUS_BOUNDS",
-    "CCapabilityError", "CBufferMetadata", "RenderedCKernel", "render_c_kernel",
-    "LINEAR_OP_RENDERERS", "C_ALU_DISPATCH", "C_COMPARE_DISPATCH",
+    "ABI_VERSION",
+    "C_ALU_DISPATCH",
+    "C_COMPARE_DISPATCH",
+    "C_STATUS_ASSERT",
+    "C_STATUS_BOUNDS",
+    "C_STATUS_CAST",
+    "C_STATUS_DIVIDE_BY_ZERO",
+    "C_STATUS_OK",
+    "LINEAR_OP_RENDERERS",
+    "CBufferMetadata",
+    "CCapabilityError",
+    "RenderedCKernel",
+    "render_c_kernel",
 ]

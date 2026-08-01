@@ -4,14 +4,13 @@ import ctypes
 import os
 import shutil
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import numpy as np
 import pytest
 
-from backends.c import CBackend, CBufferMetadata, CKernelResource, COptions
-from backends.c.runtime import CHostBuffer, CExecutionRuntime
-import backends.c.compiler as compiler
+from backends.c import CBackend, CBufferMetadata, CKernelResource, COptions, compiler
+from backends.c.runtime import CExecutionRuntime, CHostBuffer
 from core import Tensor
 from execution import LaunchError, build_execution_plan, compile_schedule, prepare
 from schedule import create_schedule, plan_memory
@@ -249,7 +248,7 @@ def test_status_and_ctypes_failures_translate_to_launch_error() -> None:
 
     class FailingCallable:
         restype = ctypes.c_int32
-        argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        argtypes: ClassVar[list[Any]] = [ctypes.POINTER(ctypes.c_void_p)]
 
         def __call__(self, _args):
             raise RuntimeError("ctypes dispatch failure")
@@ -421,6 +420,64 @@ def test_real_compile_masked_rank_three_attention_matches_numpy() -> None:
     expected = probabilities @ value_data
     try:
         actual = np.asarray(executable.run((causal_data, query_data, key_data, value_data))[0])
+        np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-5)
+    finally:
+        executable.clear()
+
+
+@pytest.mark.skipif(shutil.which("clang") is None, reason="requires clang")
+def test_real_compile_dynamic_negative_infinity_attention_mask_matches_numpy() -> None:
+    from core.tensor import where
+
+    query = Tensor.input("runtime_dynamic_inf_mask_q", (2, 3, 4), dtype="float32")
+    key = Tensor.input("runtime_dynamic_inf_mask_k", (2, 3, 4), dtype="float32")
+    value = Tensor.input("runtime_dynamic_inf_mask_v", (2, 3, 4), dtype="float32")
+    mask = Tensor.input("runtime_dynamic_inf_mask", (3, 3), dtype="bool")
+    scores = query.matmul(key.transpose(-2, -1))
+    output = where(mask, scores, float("-inf")).softmax().matmul(value)
+
+    query_data = np.array(
+        [[[1.0, 0.0, 0.5, -0.5], [0.0, 1.0, -0.5, 0.5], [0.5, -0.5, 1.0, 0.0]],
+         [[-1.0, 0.5, 0.0, 1.0], [0.5, 1.0, -1.0, 0.0], [1.0, 0.0, 0.5, -1.0]]],
+        dtype=np.float32,
+    )
+    key_data = np.array(
+        [[[0.5, 1.0, 0.0, -0.5], [1.0, 0.0, 0.5, -1.0], [0.0, 0.5, 1.0, -0.5]],
+         [[1.0, -0.5, 0.5, 0.0], [0.0, 1.0, -0.5, 0.5], [0.5, 0.0, 1.0, -1.0]]],
+        dtype=np.float32,
+    )
+    value_data = np.array(
+        [[[1.0, 2.0, 3.0, 4.0], [4.0, 3.0, 2.0, 1.0], [2.0, 4.0, 1.0, 3.0]],
+         [[-1.0, 0.0, 1.0, 2.0], [2.0, 1.0, 0.0, -1.0], [0.5, -0.5, 1.5, -1.5]]],
+        dtype=np.float32,
+    )
+    mask_data = np.array(
+        [[True, False, True], [False, True, True], [True, True, False]], dtype=bool
+    )
+    schedule = create_schedule(output, use_cache=False)
+    memory_plan = plan_memory(schedule)
+    backend = CBackend(COptions(clang_path=shutil.which("clang")))
+    compiled = compile_schedule(schedule, backend=backend)
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    runtime = CExecutionRuntime()
+    executable = prepare(
+        plan,
+        schedule=schedule,
+        runtime=runtime,
+        memory_plan=memory_plan,
+        compiled=compiled,
+        backend=backend,
+        constants=(),
+    )
+
+    scores_data = np.matmul(query_data, np.swapaxes(key_data, -1, -2))
+    masked_scores = np.where(mask_data, scores_data, -np.inf)
+    shifted = masked_scores - masked_scores.max(axis=-1, keepdims=True)
+    probabilities = np.exp(shifted)
+    probabilities /= probabilities.sum(axis=-1, keepdims=True)
+    expected = probabilities @ value_data
+    try:
+        actual = np.asarray(executable.run((mask_data, query_data, key_data, value_data))[0])
         np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-5)
     finally:
         executable.clear()

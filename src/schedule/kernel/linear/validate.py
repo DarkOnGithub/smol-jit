@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass, fields
 from enum import Enum
 from math import isfinite, isnan
-import sys
 from typing import Any, NoReturn, cast
 
 import numpy as np
@@ -30,13 +30,13 @@ from .schema import (
     LinearOp,
     LoadAttrs,
     LoopBeginAttrs,
+    MemoryProofKind,
     NoAttrs,
     ProgramIdAttrs,
     ReduceAxisAttrs,
     ReduceInitAttrs,
     ReduceOp,
     Result,
-    MemoryProofKind,
     StoreAttrs,
     TieBreak,
     ValueType,
@@ -221,6 +221,7 @@ def validate_linear_kernel(kernel: LinearKernelIR) -> None:
     if any(type(item) is not LinearMemoryProof for item in kernel.memory_proofs):
         _fail("memory proofs must contain LinearMemoryProof records")
     proof_ids: set[int] = set()
+    error_assert_guard_ids: set[int] = set()
     buffer_extents: dict[int, int] = {}
     instruction_by_id: dict[int, LinearInstr] = {
         item.id: item for item in kernel.instructions
@@ -259,6 +260,12 @@ def validate_linear_kernel(kernel: LinearKernelIR) -> None:
         if proof.kind is MemoryProofKind.ERROR_ASSERT:
             if proof.guard_instruction_id is None:
                 _fail(f"ERROR_ASSERT proof lacks its guard at instruction {proof.instruction_id}")
+            if proof.guard_instruction_id in error_assert_guard_ids:
+                _fail(
+                    "duplicate ERROR_ASSERT guard instruction "
+                    f"{proof.guard_instruction_id}"
+                )
+            error_assert_guard_ids.add(proof.guard_instruction_id)
             guard = instruction_by_id.get(proof.guard_instruction_id)
             if (
                 guard is None
@@ -607,19 +614,23 @@ def parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
         if instr.result is not None
     }
     for instr in kernel.instructions:
-        if instr.op is LinearOp.ALU and isinstance(instr.attrs, ALUAttrs):
-            if instr.attrs.op in {ALUOp.DIV, ALUOp.MOD}:
-                result_type = instr.result.type if instr.result is not None else None
-                if result_type is not None and _kind(result_type.dtype) == "integer":
-                    _fail("parallel candidate contains integer division or modulo")
+        if (
+            instr.op is LinearOp.ALU
+            and isinstance(instr.attrs, ALUAttrs)
+            and instr.attrs.op in {ALUOp.DIV, ALUOp.MOD}
+        ):
+            result_type = instr.result.type if instr.result is not None else None
+            if result_type is not None and _kind(result_type.dtype) == "integer":
+                _fail("parallel candidate contains integer division or modulo")
         if instr.op is LinearOp.CAST and instr.result is not None and instr.operands:
             source = result_instruction.get(instr.operands[0])
-            if source is not None and source.result is not None:
-                if (
-                    _kind(source.result.type.dtype) == "floating"
-                    and _kind(instr.result.type.dtype) == "integer"
-                ):
-                    _fail("parallel candidate contains a checked float-to-integer cast")
+            if (
+                source is not None
+                and source.result is not None
+                and _kind(source.result.type.dtype) == "floating"
+                and _kind(instr.result.type.dtype) == "integer"
+            ):
+                _fail("parallel candidate contains a checked float-to-integer cast")
     if set(kernel.input_buffer_ids) & set(kernel.output_buffer_ids):
         _fail("parallel candidate input and output buffer IDs must be disjoint")
 
