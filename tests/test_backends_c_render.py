@@ -667,6 +667,87 @@ def test_false_select_error_masked_load_is_rejected_before_compile() -> None:
         render_c_kernel(_kernel(instructions, inputs=(9,), proofs=(proof,)))
 
 
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+def test_exact_false_guard_allows_inactive_error_load_without_trap() -> None:
+    boolean = ValueType(np.dtype("bool"))
+    integer = ValueType(np.dtype("int64"))
+    floating = ValueType(np.dtype("float32"))
+    instructions = [
+        LinearInstr(0, LinearOp.CONST, Result(0, boolean), (), ConstAttrs(True)),
+        LinearInstr(1, LinearOp.CONST, Result(1, integer), (), ConstAttrs(-1)),
+        LinearInstr(2, LinearOp.CONST, Result(2, boolean), (), ConstAttrs(False)),
+        LinearInstr(3, LinearOp.COMPARE, Result(3, boolean), (0, 2), CompareAttrs(CompareOp.EQ)),
+        LinearInstr(4, LinearOp.CONST, Result(4, floating), (), ConstAttrs(7.0)),
+        LinearInstr(5, LinearOp.LOAD, Result(5, floating), (1, 3, 4), LoadAttrs(9, BoundsPolicy.ERROR, True, True)),
+        LinearInstr(6, LinearOp.CONST, Result(6, floating), (), ConstAttrs(1.0)),
+        LinearInstr(7, LinearOp.SELECT, Result(7, floating), (0, 6, 5), NoAttrs()),
+        LinearInstr(8, LinearOp.CONST, Result(8, integer), (), ConstAttrs(0)),
+        LinearInstr(9, LinearOp.STORE, None, (8, 7), StoreAttrs(10, BoundsPolicy.ERROR)),
+    ]
+    proofs = (
+        LinearMemoryProof(5, 9, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),
+        LinearMemoryProof(9, 10, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),
+    )
+    output = np.zeros(1, dtype=np.float32)
+    rendered = render_c_kernel(_kernel(instructions, inputs=(9,), outputs=(10,), proofs=proofs))
+    assert _compile_and_call(rendered, np.empty(0, dtype=np.float32), output) == 0
+    assert output[0] == 1.0
+
+
+def test_masked_error_load_accepts_recursive_conjunction_of_branch_guards() -> None:
+    boolean = ValueType(np.dtype("bool"))
+    integer = ValueType(np.dtype("int64"))
+    floating = ValueType(np.dtype("float32"))
+    instructions = [
+        LinearInstr(0, LinearOp.CONST, Result(0, boolean), (), ConstAttrs(True)),
+        LinearInstr(1, LinearOp.CONST, Result(1, boolean), (), ConstAttrs(True)),
+        LinearInstr(2, LinearOp.ALU, Result(2, boolean), (0, 1), ALUAttrs(ALUOp.MINIMUM)),
+        LinearInstr(3, LinearOp.CONST, Result(3, integer), (), ConstAttrs(0)),
+        LinearInstr(4, LinearOp.CONST, Result(4, floating), (), ConstAttrs(7.0)),
+        LinearInstr(5, LinearOp.LOAD, Result(5, floating), (3, 2, 4), LoadAttrs(9, BoundsPolicy.ERROR, True, True)),
+        LinearInstr(6, LinearOp.CONST, Result(6, floating), (), ConstAttrs(1.0)),
+        LinearInstr(7, LinearOp.SELECT, Result(7, floating), (0, 5, 6), NoAttrs()),
+    ]
+    proof = LinearMemoryProof(5, 9, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1)
+    render_c_kernel(_kernel(instructions, inputs=(9,), proofs=(proof,)))
+
+
+def test_nested_select_dependencies_accumulate_branch_guards() -> None:
+    boolean = ValueType(np.dtype("bool"))
+    integer = ValueType(np.dtype("int64"))
+    floating = ValueType(np.dtype("float32"))
+    instructions = [
+        LinearInstr(0, LinearOp.CONST, Result(0, boolean), (), ConstAttrs(True)),
+        LinearInstr(1, LinearOp.CONST, Result(1, boolean), (), ConstAttrs(True)),
+        LinearInstr(2, LinearOp.ALU, Result(2, boolean), (0, 1), ALUAttrs(ALUOp.MINIMUM)),
+        LinearInstr(3, LinearOp.CONST, Result(3, integer), (), ConstAttrs(0)),
+        LinearInstr(4, LinearOp.CONST, Result(4, floating), (), ConstAttrs(7.0)),
+        LinearInstr(5, LinearOp.LOAD, Result(5, floating), (3, 2, 4), LoadAttrs(9, BoundsPolicy.CLAMP, True, True)),
+        LinearInstr(6, LinearOp.CONST, Result(6, floating), (), ConstAttrs(2.0)),
+        LinearInstr(7, LinearOp.SELECT, Result(7, floating), (2, 5, 6), NoAttrs()),
+        LinearInstr(8, LinearOp.CONST, Result(8, floating), (), ConstAttrs(3.0)),
+        LinearInstr(9, LinearOp.SELECT, Result(9, floating), (0, 7, 8), NoAttrs()),
+    ]
+    proof = LinearMemoryProof(5, 9, BoundsPolicy.CLAMP, MemoryProofKind.CLAMP_OFFSET, 1)
+    render_c_kernel(_kernel(instructions, inputs=(9,), proofs=(proof,)))
+
+
+def test_shared_select_dependency_is_checked_under_each_guard_context() -> None:
+    boolean = ValueType(np.dtype("bool"))
+    integer = ValueType(np.dtype("int64"))
+    floating = ValueType(np.dtype("float32"))
+    instructions = [
+        LinearInstr(0, LinearOp.CONST, Result(0, boolean), (), ConstAttrs(True)),
+        LinearInstr(1, LinearOp.CONST, Result(1, integer), (), ConstAttrs(-1)),
+        LinearInstr(2, LinearOp.CONST, Result(2, floating), (), ConstAttrs(7.0)),
+        LinearInstr(3, LinearOp.LOAD, Result(3, floating), (1, 0, 2), LoadAttrs(9, BoundsPolicy.ERROR, True, True)),
+        LinearInstr(4, LinearOp.SELECT, Result(4, floating), (0, 3, 3), NoAttrs()),
+    ]
+    proof = LinearMemoryProof(3, 9, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1)
+    with pytest.raises(CCapabilityError, match="SELECT.*ERROR/CLAMP masked LOAD"):
+        render_c_kernel(_kernel(instructions, inputs=(9,), proofs=(proof,)))
+
+
 def test_select_keeps_unrelated_assert_outside_branch_dependency() -> None:
     boolean = ValueType(np.dtype("bool"))
     integer = ValueType(np.dtype("int32"))

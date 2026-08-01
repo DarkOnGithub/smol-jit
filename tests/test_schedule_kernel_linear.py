@@ -12,6 +12,7 @@ from _schedule_kernel_helpers import schedule_one, single_kernel
 from backends.c.schedule import CSchedulePolicy
 from backends.triton.schedule import TritonSchedulePolicy
 from core import Tensor
+from core.tensor import where
 from schedule import create_schedule
 from schedule.fusion.ir import BoundsCheck as SourceBoundsCheck
 from schedule.fusion.ir import BoundsPolicy as SourceBoundsPolicy
@@ -243,6 +244,86 @@ def test_linearize_serial_sum_argmax_and_compound_reductions_are_lifecycled() ->
         ir = linearize(schedule_one(single_kernel(value)))
         assert expected <= {instruction.op for instruction in ir.instructions}
         validate_linear_kernel(ir)
+
+
+def test_linearize_nested_matmul_reductions_inside_enclosing_update_scope() -> None:
+    left = Tensor.input("nested_chain_left", (2, 3), dtype="float32")
+    middle = Tensor.input("nested_chain_middle", (3, 4), dtype="float32")
+    right = Tensor.input("nested_chain_right", (4, 5), dtype="float32")
+    ir = linearize(schedule_one(single_kernel(left.matmul(middle).matmul(right))))
+    validate_linear_kernel(ir)
+
+    # The second reduction is emitted while the first reduction's coordinate
+    # is lexically open.  This is the structural property which prevents the
+    # inner matmul from observing a stale or unavailable AXIS value.
+    active: list[int] = []
+    reduction_scopes = []
+    for instruction in ir.instructions:
+        if instruction.op is LinearOp.LOOP_BEGIN:
+            assert isinstance(instruction.attrs, LoopBeginAttrs)
+            active.append(instruction.attrs.axis_id)
+        elif instruction.op is LinearOp.REDUCE_INIT:
+            assert isinstance(instruction.attrs, ReduceInitAttrs)
+            reduction_scopes.append((instruction.attrs.axis_ids, tuple(active)))
+        elif instruction.op is LinearOp.LOOP_END:
+            active.pop()
+    assert len(reduction_scopes) == 2
+    first_axes, first_scope = reduction_scopes[0]
+    second_axes, second_scope = reduction_scopes[1]
+    assert first_axes
+    assert second_axes
+    assert second_scope[: len(first_scope)] == first_scope
+    assert first_axes[0] in second_scope[len(first_scope) :]
+
+
+def test_linearize_rank_three_attention_and_broadcasted_higher_rank_batch() -> None:
+    rank_three = tuple(
+        Tensor.input(f"linear_attention_{name}", (2, 3, 4), dtype="float32")
+        for name in ("q", "k", "v")
+    )
+    rank_three_attention = (
+        rank_three[0]
+        .matmul(rank_three[1].transpose(-2, -1))
+        .softmax()
+        .matmul(rank_three[2])
+    )
+    rank_three_ir = linearize(schedule_one(single_kernel(rank_three_attention)))
+    validate_linear_kernel(rank_three_ir)
+
+    query = Tensor.input("linear_attention_q", (2, 3, 4, 5), dtype="float32")
+    key = Tensor.input("linear_attention_k", (1, 3, 4, 5), dtype="float32")
+    value = Tensor.input("linear_attention_v", (2, 1, 4, 5), dtype="float32")
+    attention = query.matmul(key.transpose(-2, -1)).softmax().matmul(value)
+    ir = linearize(schedule_one(single_kernel(attention)))
+    validate_linear_kernel(ir)
+    assert sum(item.op is LinearOp.REDUCE_INIT for item in ir.instructions) >= 6
+
+
+def test_linearize_where_reduction_reopens_distinct_loop_instances_safely() -> None:
+    source = Tensor.input("where_reduction_source", (2, 3), dtype="float32")
+    condition = Tensor.input("where_reduction_condition", (2,), dtype="bool")
+    value = where(
+        condition,
+        source.sum(1),
+        Tensor.scalar(1.0, dtype="float32"),
+    )
+    ir = linearize(schedule_one(single_kernel(value)))
+    validate_linear_kernel(ir)
+
+    # The reduction is expanded once without a predicate and once for the
+    # selected branch.  Both instances use the same logical reduction axis,
+    # but each LOOP_BEGIN must own fresh lexical SSA values.
+    reduction_loops = [
+        instruction
+        for instruction in ir.instructions
+        if instruction.op is LinearOp.LOOP_BEGIN
+        and isinstance(instruction.attrs, LoopBeginAttrs)
+        and instruction.attrs.axis_id != 0
+    ]
+    assert len(reduction_loops) == 2
+    assert reduction_loops[0].result is not None
+    assert reduction_loops[1].result is not None
+    assert reduction_loops[0].result.id != reduction_loops[1].result.id
 
 
 def test_linearize_empty_serial_reduction_emits_zero_trip_loop_and_identity_final() -> None:

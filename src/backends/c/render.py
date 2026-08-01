@@ -475,16 +475,75 @@ class _Renderer:
 
     def _check_select_dependencies(self) -> None:
         """Reject trapping work which linear SSA would otherwise evaluate eagerly."""
-        visited: set[int] = set()
+        # A value can be harmless under one branch predicate and trapping under
+        # another.  Do not collapse those cases into one value-only visit.
+        visited: set[tuple[int, tuple[tuple[int, bool], ...]]] = set()
 
-        def walk(value_id: int) -> None:
-            if value_id in visited:
+        def conjunction_leaves(value_id: int) -> set[int]:
+            instr = self.producers.get(value_id)
+            if (
+                instr is not None
+                and instr.op is LinearOp.ALU
+                and isinstance(instr.attrs, ALUAttrs)
+                and instr.attrs.op is ALUOp.MINIMUM
+                and instr.result is not None
+                and instr.result.type.dtype.kind == "b"
+            ):
+                leaves: set[int] = set()
+                for operand in instr.operands:
+                    leaves.update(conjunction_leaves(operand))
+                return leaves
+            return {value_id}
+
+        def is_generated_negation(value_id: int, condition_id: int) -> bool:
+            instr = self.producers.get(value_id)
+            if (
+                instr is None
+                or instr.op is not LinearOp.COMPARE
+                or not isinstance(instr.attrs, CompareAttrs)
+                or instr.attrs.op is not CompareOp.EQ
+                or len(instr.operands) != 2
+                or instr.operands[0] != condition_id
+            ):
+                return False
+            false_value = self.constants.get(instr.operands[1])
+            return false_value is False
+
+        def mask_implies(mask_id: int, guards: tuple[tuple[int, bool], ...]) -> bool:
+            mask_leaves = conjunction_leaves(mask_id)
+            for condition_id, true_branch in guards:
+                if true_branch:
+                    if mask_id == condition_id:
+                        continue
+                    required = conjunction_leaves(condition_id)
+                    if not required.issubset(mask_leaves):
+                        return False
+                elif not is_generated_negation(mask_id, condition_id) and not any(
+                    is_generated_negation(leaf, condition_id) for leaf in mask_leaves
+                ):
+                    return False
+            return True
+
+        def is_active_guard_value(value_id: int, guards: tuple[tuple[int, bool], ...]) -> bool:
+            return any(
+                value_id == condition_id if true_branch else is_generated_negation(value_id, condition_id)
+                for condition_id, true_branch in guards
+            )
+
+        def walk(value_id: int, guards: tuple[tuple[int, bool], ...]) -> None:
+            key = (value_id, guards)
+            if key in visited:
                 return
-            visited.add(value_id)
+            visited.add(key)
+            # The branch predicate itself is evaluated eagerly as the SELECT
+            # condition.  It must not become an inactive dependency merely
+            # because a masked load reuses that exact SSA value.
+            if is_active_guard_value(value_id, guards):
+                return
             instr = self.producers.get(value_id)
             if instr is None:
                 return
-            if instr.op is LinearOp.ALU and isinstance(instr.attrs, ALUAttrs):
+            if guards and instr.op is LinearOp.ALU and isinstance(instr.attrs, ALUAttrs):
                 dtype = instr.result.type.dtype if instr.result is not None else np.dtype(np.int64)
                 if instr.attrs.op in {ALUOp.DIV, ALUOp.MOD} and dtype.kind in {"i", "u"}:
                     divisor = self.constants.get(instr.operands[1]) if len(instr.operands) > 1 else None
@@ -493,24 +552,41 @@ class _Renderer:
                             LinearOp.SELECT,
                             "inactive branch depends on dynamic integer DIV/MOD",
                         )
-            if instr.op is LinearOp.CAST and instr.result is not None and instr.operands:
+            if guards and instr.op is LinearOp.CAST and instr.result is not None and instr.operands:
                 source = self.producers.get(instr.operands[0])
                 source_dtype = source.result.type.dtype if source and source.result else None
                 if source_dtype is not None and source_dtype.kind == "f" and instr.result.type.dtype.kind in {"i", "u"}:
                     _cap(LinearOp.SELECT, "inactive branch depends on a checked floating-to-integer CAST")
-            if instr.op is LinearOp.LOAD and isinstance(instr.attrs, LoadAttrs):
+            if guards and instr.op is LinearOp.LOAD and isinstance(instr.attrs, LoadAttrs):
                 proof = self._memory_proof(instr, instr.attrs)
                 if not instr.attrs.has_mask:
                     _cap(LinearOp.SELECT, "inactive branch depends on an unpredicated LOAD")
-                if instr.attrs.bounds is not BoundsPolicy.IGNORE or proof.kind is not MemoryProofKind.IGNORE_MASK:
+                if proof.kind is MemoryProofKind.ERROR_ASSERT:
+                    _cap(LinearOp.SELECT, "inactive branch depends on an eager ERROR_ASSERT")
+                mask_id = tuple(instr.operands)[1]
+                if (
+                    instr.attrs.bounds is not BoundsPolicy.IGNORE
+                    and not mask_implies(mask_id, guards)
+                ):
                     _cap(LinearOp.SELECT, "inactive branch depends on an ERROR/CLAMP masked LOAD")
+
+            if instr.op is LinearOp.SELECT and len(instr.operands) == 3:
+                condition, true_value, false_value = instr.operands
+                # SELECT conditions are evaluated eagerly.  Only branch values
+                # receive the corresponding predicate context.
+                walk(condition, guards)
+                walk(true_value, guards + ((condition, True),))
+                walk(false_value, guards + ((condition, False),))
+                return
             for operand in instr.operands:
-                walk(operand)
+                walk(operand, guards)
 
         for instr in self.kernel.instructions:
             if instr.op is LinearOp.SELECT and len(instr.operands) == 3:
-                walk(instr.operands[1])
-                walk(instr.operands[2])
+                condition, true_value, false_value = instr.operands
+                walk(condition, ())
+                walk(true_value, ((condition, True),))
+                walk(false_value, ((condition, False),))
 
     def _cast_expr(self, expression: str, source: np.dtype, destination: np.dtype) -> str:
         source, destination = np.dtype(source), np.dtype(destination)
