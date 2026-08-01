@@ -148,7 +148,9 @@ def _validate_outputs(
         )
 
 
-def _run_case(name: str, builder: Callable[[], object], clang_path: str) -> str:
+def _run_case(
+    name: str, builder: Callable[[], object], clang_path: str
+) -> tuple[str, tuple[tuple[int, int], ...]]:
     print(f"\n=== Case: {name} ===")
     executable = None
     try:
@@ -178,7 +180,11 @@ def _run_case(name: str, builder: Callable[[], object], clang_path: str) -> str:
         try:
             values = _inputs(plan, schedule)
             expected = _expected(name, values)
-            actual = executable.run(values)
+            actual, profile = executable.run_profiled(values)
+            kernel_timings = tuple(
+                (timing.program, timing.duration_ns)
+                for timing in profile.kernel_timings
+            )
             _validate_outputs(name, actual, expected)
             for index, output in enumerate(actual):
                 print(f"output[{index}]:")
@@ -186,10 +192,10 @@ def _run_case(name: str, builder: Callable[[], object], clang_path: str) -> str:
         finally:
             executable.clear()
         print("PASS")
-        return "PASS"
+        return "PASS", kernel_timings
     except Exception as error:  # noqa: BLE001 - case runner must continue
         print(f"FAIL: {type(error).__name__}: {error}", file=sys.stderr)
-        return "FAIL"
+        return "FAIL", ()
 
 
 def main() -> int:
@@ -215,14 +221,19 @@ def main() -> int:
 
     selected = tuple(args.case) if args.case else tuple(cases)
     results = {status: [] for status in ("PASS", "UNSUPPORTED", "FAIL")}
+    timings: dict[str, tuple[tuple[int, int], ...]] = {}
     for name in selected:
-        status = _run_case(name, cases[name], clang_path)
+        status, kernel_timings = _run_case(name, cases[name], clang_path)
         results[status].append(name)
+        timings[name] = kernel_timings
 
     print("\n=== Summary ===")
     for status in results:
         names = ", ".join(results[status]) or "none"
         print(f"{status}: {len(results[status])} ({names})")
+        for name in results[status]:
+            for program, duration_ns in timings[name]:
+                print(f"  {name} kernel[{program}]: {duration_ns / 1_000:.3f} us")
     return 1 if results["FAIL"] else 0
 
 
