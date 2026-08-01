@@ -266,3 +266,86 @@ def test_real_compile_prepare_run_repeatedly_and_clear_lifecycle() -> None:
         executable.clear()
     assert artifact is not None
     assert not os.path.exists(artifact)
+
+
+@pytest.mark.skipif(shutil.which("clang") is None, reason="requires clang")
+def test_real_compile_rank_three_nested_attention_matches_numpy() -> None:
+    from core import Tensor
+
+    query = Tensor.input("runtime_attention_q", (2, 3, 4), dtype="float32")
+    key = Tensor.input("runtime_attention_k", (2, 3, 4), dtype="float32")
+    value = Tensor.input("runtime_attention_v", (2, 3, 4), dtype="float32")
+    output = query.matmul(key.transpose(-2, -1)).softmax().matmul(value)
+    schedule = create_schedule(output, use_cache=False)
+    memory_plan = plan_memory(schedule)
+    backend = CBackend(COptions(clang_path=shutil.which("clang")))
+    compiled = compile_schedule(schedule, backend=backend)
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    runtime = CExecutionRuntime()
+    executable = prepare(
+        plan,
+        schedule=schedule,
+        runtime=runtime,
+        memory_plan=memory_plan,
+        compiled=compiled,
+        backend=backend,
+        constants=(),
+    )
+    rng = np.random.default_rng(2026)
+    query_data, key_data, value_data = (
+        rng.normal(size=(2, 3, 4)).astype(np.float32) for _ in range(3)
+    )
+    scores = np.matmul(query_data, np.swapaxes(key_data, -1, -2))
+    shifted = scores - scores.max(axis=-1, keepdims=True)
+    probabilities = np.exp(shifted)
+    probabilities /= probabilities.sum(axis=-1, keepdims=True)
+    expected = probabilities @ value_data
+    try:
+        actual = np.asarray(executable.run((query_data, key_data, value_data))[0])
+        np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-5)
+    finally:
+        executable.clear()
+
+
+@pytest.mark.skipif(shutil.which("clang") is None, reason="requires clang")
+def test_real_compile_masked_rank_three_attention_matches_numpy() -> None:
+    from core import Tensor
+    from core.tensor import where
+
+    query = Tensor.input("runtime_masked_attention_q", (2, 3, 4), dtype="float32")
+    key = Tensor.input("runtime_masked_attention_k", (2, 3, 4), dtype="float32")
+    value = Tensor.input("runtime_masked_attention_v", (2, 3, 4), dtype="float32")
+    causal = Tensor.input("runtime_masked_attention_mask", (3, 3), dtype="bool")
+    scores = query.matmul(key.transpose(-2, -1))
+    output = where(causal, scores, -1.0e9).softmax().matmul(value)
+    schedule = create_schedule(output, use_cache=False)
+    memory_plan = plan_memory(schedule)
+    backend = CBackend(COptions(clang_path=shutil.which("clang")))
+    compiled = compile_schedule(schedule, backend=backend)
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    runtime = CExecutionRuntime()
+    executable = prepare(
+        plan,
+        schedule=schedule,
+        runtime=runtime,
+        memory_plan=memory_plan,
+        compiled=compiled,
+        backend=backend,
+        constants=(),
+    )
+    rng = np.random.default_rng(2027)
+    query_data, key_data, value_data = (
+        rng.normal(size=(2, 3, 4)).astype(np.float32) for _ in range(3)
+    )
+    causal_data = np.tril(np.ones((3, 3), dtype=bool))
+    scores_data = np.matmul(query_data, np.swapaxes(key_data, -1, -2))
+    masked_scores = np.where(causal_data, scores_data, -1.0e9)
+    shifted = masked_scores - masked_scores.max(axis=-1, keepdims=True)
+    probabilities = np.exp(shifted)
+    probabilities /= probabilities.sum(axis=-1, keepdims=True)
+    expected = probabilities @ value_data
+    try:
+        actual = np.asarray(executable.run((causal_data, query_data, key_data, value_data))[0])
+        np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-5)
+    finally:
+        executable.clear()

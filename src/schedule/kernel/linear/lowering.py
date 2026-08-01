@@ -102,6 +102,7 @@ class _LinearLoopFrame:
     axis_id: int
     value_id: int
     attrs: LoopBeginAttrs
+    instance_id: int
 
 
 class _Linearizer:
@@ -128,8 +129,14 @@ class _Linearizer:
         self.axis_values: dict[int, int] = {}
         self.axis_masks: dict[tuple[int, tuple[int, ...]], int] = {}
         self.loop_frames: list[_LinearLoopFrame] = []
-        self.reduction_values: dict[int, int] = {}
+        self.next_loop_instance_id = 0
+        # Reduction results are lexical values, rather than global CSE values.
+        # A result may be used in a deeper scope while its defining scope is
+        # still open, but it must not be reused after that scope has closed.
+        self.reduction_values: dict[tuple[object, ...], int] = {}
         self.reductions: list[_ReductionWork] = []
+        self.reduction_statements: dict[int, ComputeReduction] = {}
+        self.expanded_reductions: set[int] = set()
         self.skipped_axes: set[int] = set()
         self.expr_uids: dict[int, int] = {}
         self._assign_expr_uids()
@@ -155,6 +162,10 @@ class _Linearizer:
         for statement in self._scheduled_statements(self.scheduled.body):
             if isinstance(statement, ComputeReduction):
                 visit(statement.expression)
+                identity = id(statement.expression)
+                if identity in self.reduction_statements:
+                    raise ValueError("scheduled reduction expression appears more than once")
+                self.reduction_statements[identity] = statement
 
     def _scheduled_statements(self, block: Block) -> tuple[object, ...]:
         result: list[object] = []
@@ -208,7 +219,7 @@ class _Linearizer:
         key = (
             np.dtype(dtype).str,
             value,
-            tuple(frame.axis_id for frame in self.loop_frames),
+            tuple(frame.instance_id for frame in self.loop_frames),
         )
         cached = self.constant_cache.get(key)
         if cached is not None:
@@ -235,7 +246,7 @@ class _Linearizer:
             return value_id
         if value_type.shape or not shape:
             raise ValueError("linearization requires an explicit scalar-to-lane broadcast")
-        key = (value_id, shape, tuple(frame.axis_id for frame in self.loop_frames))
+        key = (value_id, shape, tuple(frame.instance_id for frame in self.loop_frames))
         cached = self.broadcast_cache.get(key)
         if cached is not None:
             return cached
@@ -321,11 +332,82 @@ class _Linearizer:
         false = self._zero(np.dtype(np.bool_), value_type.shape)
         return self._compare(CompareOp.EQ, value_id, false)
 
+    def _select(
+        self, condition: int, true_value: int, false_value: int, dtype: np.dtype
+    ) -> int:
+        true_value, false_value, shape = self._align(true_value, false_value, dtype)
+        condition_type = self.value_types[condition]
+        if condition_type.shape not in {(), shape}:
+            raise ValueError("SELECT condition shape cannot be represented linearly")
+        result = self._emit(
+            LinearOp.SELECT,
+            ValueType(dtype, shape),
+            (condition, true_value, false_value),
+            NoAttrs(),
+        )
+        assert result is not None
+        return result
+
     def _open_scope_key(self, active: int | None) -> tuple[object, ...]:
         return (
-            tuple(frame.axis_id for frame in self.loop_frames),
+            tuple(frame.instance_id for frame in self.loop_frames),
             active,
         )
+
+    def _reduction_scope_key(
+        self, expression: SourceExpr, active: int | None
+    ) -> tuple[object, ...]:
+        return (id(expression),) + self._open_scope_key(active)
+
+    def _lookup_reduction(self, expression: SourceExpr, active: int | None) -> int | None:
+        """Find a result defined in the current lexical scope or an ancestor."""
+        scope = tuple(frame.instance_id for frame in self.loop_frames)
+        # A predicate is part of the lexical definition.  In particular, do
+        # not move a reduction computed in one SELECT arm into the other arm.
+        for length in range(len(scope), -1, -1):
+            key = (id(expression), scope[:length], active)
+            result = self.reduction_values.get(key)
+            if result is not None:
+                return result
+        return None
+
+    def _reduction_is_available(self, statement: ComputeReduction) -> bool:
+        """Whether the reduction update can be formed in the current scope.
+
+        Reduction ranges are opened by ``_expand_reduction`` itself.  Every
+        other axis referenced by the update must already have an open physical
+        coordinate; otherwise this reduction is a lexical child of the
+        reduction which owns that coordinate and must be expanded there.
+        """
+        metadata = statement.expression.arg
+        if not isinstance(metadata, (SourceReduce, SourceArgReduce)):
+            raise ValueError("scheduled reduction has invalid source metadata")
+        own_axes = set(statement.axis_ids)
+        ranges: set[int] = set()
+
+        def visit(expression: SourceExpr, hidden: set[int]) -> None:
+            if expression.op is ExprOp.AXIS and isinstance(expression.arg, SourceRange):
+                if expression.arg.id not in hidden:
+                    ranges.add(expression.arg.id)
+                return
+            if expression.op in {ExprOp.REDUCE, ExprOp.ARG_REDUCE}:
+                nested = expression.arg
+                if isinstance(nested, (SourceReduce, SourceArgReduce)):
+                    hidden = hidden | {range_.id for range_ in nested.ranges}
+            for child in expression.inputs:
+                visit(child, hidden)
+
+        visit(metadata.value, set())
+        for range_id in ranges:
+            binding = self.binding_by_range.get(range_id)
+            if binding is None:
+                raise ValueError(f"linearization has no binding for range r{range_id}")
+            if any(
+                axis_id not in own_axes and axis_id not in self.axis_values
+                for axis_id in binding.axis_ids
+            ):
+                return False
+        return True
 
     def _lower_axis(self, range_: SourceRange) -> int:
         binding = self.binding_by_range.get(range_.id)
@@ -354,8 +436,19 @@ class _Linearizer:
         return result
 
     def _lower_expr(self, expression: SourceExpr, active: int | None = None) -> int:
-        reduction_value = self.reduction_values.get(id(expression))
-        if reduction_value is not None:
+        if expression.op in {ExprOp.REDUCE, ExprOp.ARG_REDUCE}:
+            reduction_value = self._lookup_reduction(expression, active)
+            if reduction_value is None:
+                statement = self.reduction_statements.get(id(expression))
+                if statement is None:
+                    raise ValueError("linearization encountered an un-scheduled reduction")
+                if not self._expand_reduction(statement, active):
+                    raise ValueError(
+                        "reduction requires an unavailable non-local axis dependency"
+                    )
+                reduction_value = self._lookup_reduction(expression, active)
+                if reduction_value is None:
+                    raise ValueError("reduction expansion did not produce a result")
             return reduction_value
         uid = self.expr_uids.get(id(expression))
         if uid is None:
@@ -414,21 +507,11 @@ class _Linearizer:
             false_active = self._and(active, self._not(condition))
             true_value = self._lower_expr(expression.inputs[1], true_active)
             false_value = self._lower_expr(expression.inputs[2], false_active)
-            true_value, false_value, shape = self._align(
-                true_value, false_value, expression.dtype
-            )
-            condition_type = self.value_types[condition]
-            if condition_type.shape not in {(), shape}:
-                raise ValueError("SELECT condition shape cannot be represented linearly")
-            result = self._emit(
-                LinearOp.SELECT,
-                ValueType(expression.dtype, shape),
-                (condition, true_value, false_value),
-                NoAttrs(),
-            )
-            assert result is not None
+            result = self._select(condition, true_value, false_value, expression.dtype)
         elif op in {ExprOp.REDUCE, ExprOp.ARG_REDUCE}:
-            raise ValueError("reduction was used before its scheduled definition")
+            # REDUCE/ARG_REDUCE are handled before ordinary expression CSE so
+            # their defining loop scope remains part of the value identity.
+            raise AssertionError("reduction dispatch must happen before memoization")
         else:
             raise ValueError(f"no linearization rule for ExprOp.{op.name}")
         self.memo[key] = result
@@ -454,8 +537,7 @@ class _Linearizer:
         binding = self.binding_by_range.get(range_id)
         if binding is None or not binding.needs_mask:
             return None
-        scope = tuple(frame.axis_id for frame in self.loop_frames)
-        key = (range_id, scope)
+        key = (range_id, tuple(frame.instance_id for frame in self.loop_frames))
         cached = self.axis_masks.get(key)
         if cached is not None:
             return cached
@@ -719,7 +801,10 @@ class _Linearizer:
             LinearOp.LOOP_BEGIN, ValueType(np.dtype(np.int64)), (), attrs
         )
         assert result is not None
-        frame = _LinearLoopFrame(axis_id, result, attrs)
+        frame = _LinearLoopFrame(
+            axis_id, result, attrs, self.next_loop_instance_id
+        )
+        self.next_loop_instance_id += 1
         self.loop_frames.append(frame)
         self.axis_values[axis_id] = result
         return frame
@@ -765,9 +850,36 @@ class _Linearizer:
             return 0
         return False
 
-    def _expand_reduction(self, statement: ComputeReduction) -> None:
+    def _mask_reduction_value(
+        self,
+        value: int,
+        active: int | None,
+        identity: ScalarLiteral,
+        dtype: np.dtype,
+    ) -> int:
+        if active is None:
+            return value
+        fallback = self._constant(identity, dtype)
+        shape = self.value_types[value].shape
+        if shape:
+            fallback = self._broadcast(fallback, shape)
+        return self._select(active, value, fallback, dtype)
+
+    def _expand_reduction(
+        self, statement: ComputeReduction, active: int | None = None
+    ) -> bool:
         expression = statement.expression
         metadata = expression.arg
+        if self._lookup_reduction(expression, active) is not None:
+            self.expanded_reductions.add(id(expression))
+            return True
+        if not self._reduction_is_available(statement):
+            # The scheduled statement is intentionally retained as a source
+            # dependency, but its expansion belongs inside the reduction that
+            # opens the missing coordinate.
+            return False
+        scope_key = self._reduction_scope_key(expression, active)
+        self.expanded_reductions.add(id(expression))
         if isinstance(metadata, SourceReduce) and expression.op is ExprOp.REDUCE:
             axis_ids = statement.axis_ids
             axis_bindings = [self.axis_by_id[axis_id].binding for axis_id in axis_ids]
@@ -775,8 +887,9 @@ class _Linearizer:
             work = _ReductionWork(expression, self.next_accumulator_id, axis_ids)
             self.reductions.append(work)
             if all(binding is AxisBinding.LANE for binding in axis_bindings):
-                value = self._lower_expr(metadata.value, None)
+                value = self._lower_expr(metadata.value, active)
                 value = self._cast(value, expression.dtype)
+                value = self._mask_reduction_value(value, active, identity, expression.dtype)
                 if len(axis_ids) != 1 or not self.value_types[value].shape:
                     raise ValueError("lane reduction requires one one-dimensional lane axis")
                 result = self._emit(
@@ -790,9 +903,9 @@ class _Linearizer:
                     ),
                 )
                 assert result is not None
-                self.reduction_values[id(expression)] = result
+                self.reduction_values[scope_key] = result
                 work.finalized = True
-                return
+                return True
             if any(binding is not AxisBinding.SERIAL for binding in axis_bindings):
                 raise ValueError("mixed serial/lane reductions are not representable in Phase 2")
             accumulator = self.next_accumulator_id
@@ -808,8 +921,9 @@ class _Linearizer:
             def visit(depth: int) -> None:
                 if depth == len(axis_ids):
                     value = self._cast(
-                        self._lower_expr(metadata.value, None), expression.dtype
+                        self._lower_expr(metadata.value, active), expression.dtype
                     )
+                    value = self._mask_reduction_value(value, active, identity, expression.dtype)
                     if self.value_types[value].shape:
                         raise ValueError("serial reduction update must be scalar")
                     self._emit(LinearOp.REDUCE_UPDATE, None, (value,), NoAttrs(), accumulator)
@@ -828,16 +942,22 @@ class _Linearizer:
                 accumulator,
             )
             assert result is not None
-            self.reduction_values[id(expression)] = result
+            self.reduction_values[scope_key] = result
             work.finalized = True
-            return
+            return True
         if isinstance(metadata, SourceArgReduce) and expression.op is ExprOp.ARG_REDUCE:
             axis_ids = statement.axis_ids
             axis_bindings = [self.axis_by_id[axis_id].binding for axis_id in axis_ids]
             work = _ReductionWork(expression, self.next_accumulator_id, axis_ids)
             self.reductions.append(work)
             if all(binding is AxisBinding.LANE for binding in axis_bindings):
-                value = self._lower_expr(metadata.value, None)
+                value = self._lower_expr(metadata.value, active)
+                value = self._mask_reduction_value(
+                    value,
+                    active,
+                    self._arg_value_identity(metadata.value.dtype),
+                    metadata.value.dtype,
+                )
                 if len(axis_ids) != 1 or not self.value_types[value].shape:
                     raise ValueError("lane arg reduction requires one one-dimensional lane axis")
                 index_type = ValueType(expression.dtype)
@@ -849,9 +969,9 @@ class _Linearizer:
                     ArgReduceAxisAttrs(0, TieBreak.FIRST),
                 )
                 assert result is not None
-                self.reduction_values[id(expression)] = result
+                self.reduction_values[scope_key] = result
                 work.finalized = True
-                return
+                return True
             if any(binding is not AxisBinding.SERIAL for binding in axis_bindings):
                 raise ValueError("mixed serial/lane arg reductions are not representable in Phase 2")
             accumulator = self.next_accumulator_id
@@ -875,7 +995,13 @@ class _Linearizer:
 
             def visit(depth: int) -> None:
                 if depth == len(axis_ids):
-                    value = self._lower_expr(metadata.value, None)
+                    value = self._lower_expr(metadata.value, active)
+                    value = self._mask_reduction_value(
+                        value,
+                        active,
+                        self._arg_value_identity(metadata.value.dtype),
+                        metadata.value.dtype,
+                    )
                     if self.value_types[value].shape:
                         raise ValueError("serial arg reduction update must be scalar")
                     index = self._arg_index(axis_ids, expression.dtype)
@@ -901,9 +1027,9 @@ class _Linearizer:
                 accumulator,
             )
             assert result is not None
-            self.reduction_values[id(expression)] = result
+            self.reduction_values[scope_key] = result
             work.finalized = True
-            return
+            return True
         raise ValueError("scheduled reduction has invalid source metadata")
 
     def _visit_block(self, block: Block) -> None:
@@ -959,6 +1085,12 @@ class _Linearizer:
             raise ValueError("linearizer left a serial loop open")
         if any(not work.finalized for work in self.reductions):
             raise ValueError("linearizer left a reduction unfinished")
+        if self.expanded_reductions != set(self.reduction_statements):
+            missing = set(self.reduction_statements) - self.expanded_reductions
+            raise ValueError(
+                "linearizer did not expand every scheduled reduction "
+                f"(missing={len(missing)})"
+            )
         result = LinearKernelIR(
             self.scheduled.input_buffer_ids,
             self.scheduled.output_buffer_ids,
