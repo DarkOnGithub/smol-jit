@@ -2,8 +2,6 @@
 
 from .builder import build_execution_plan, compile_kernels, compile_schedule
 from .errors import LaunchError
-from .replay import Replay, ReplayBuild, ReplayResource, ReplayUnavailable, replay_eligibility
-from .profiling import KernelTiming, NativeTiming, ProfileResult, ProfilingUnavailable
 from .ir import (
     ArenaBufferRef,
     BufferCopy,
@@ -19,6 +17,14 @@ from .ir import (
     render_execution_plan,
     validate_execution_plan,
 )
+from .profiling import KernelTiming, NativeTiming, ProfileResult, ProfilingUnavailable
+from .replay import (
+    Replay,
+    ReplayBuild,
+    ReplayResource,
+    ReplayUnavailable,
+    replay_eligibility,
+)
 from .runtime import (
     CompiledProgramResource,
     Executable,
@@ -26,7 +32,9 @@ from .runtime import (
     ExternalBuffer,
     PhysicalArena,
     PhysicalBuffer,
+    PreparedProgramSet,
     prepare,
+    prepare_program_set,
 )
 
 __all__ = [
@@ -44,22 +52,24 @@ __all__ = [
     "ExternalBuffer",
     "InputRef",
     "KernelCall",
-    "LaunchError",
     "KernelTiming",
+    "LaunchError",
     "NativeTiming",
     "PhysicalArena",
     "PhysicalBuffer",
-    "ReplayBuild",
-    "Replay",
-    "ReplayResource",
-    "ReplayUnavailable",
+    "PreparedProgramSet",
     "ProfileResult",
     "ProfilingUnavailable",
+    "Replay",
+    "ReplayBuild",
+    "ReplayResource",
+    "ReplayUnavailable",
     "Synchronize",
     "build_execution_plan",
     "compile_kernels",
     "compile_schedule",
     "prepare",
+    "prepare_program_set",
     "render_execution_plan",
     "replay_eligibility",
     "validate_execution_plan",

@@ -1,3 +1,4 @@
+import threading
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -16,6 +17,7 @@ from execution import (
     Synchronize,
     build_execution_plan,
     prepare,
+    prepare_program_set,
 )
 from schedule import MemoryPlan, plan_memory
 from schedule.fusion import RangeKernel
@@ -75,8 +77,18 @@ class FakeReplay:
 
 
 class ReplayBackend(FakeBackend):
+    def __init__(self, resource_count=1):
+        super().__init__(resource_count)
+        self.replay_builds = 0
+        self.replay_cleared = []
+
     def build_replay(self, plan, compiled, **context):
+        self.replay_builds += 1
         return FakeReplay()
+
+    def clear_replay(self, resource):
+        self.replay_cleared.append(resource)
+        resource.clear()
 
 
 class FakeRuntime:
@@ -481,3 +493,202 @@ def test_profiled_normal_launch_error_preserves_status_and_partial_timing() -> N
     assert caught.value.profile_result.error_program == 0
     assert caught.value.profile_result.launch_count == 1
     executable.clear()
+
+
+def test_leased_profile_completes_after_clear_marks_executable_closed() -> None:
+    schedule, memory_plan = _chain()
+    backend = FakeBackend(2)
+    compiled = _compiled()
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    executable = prepare(
+        plan, schedule=schedule, runtime=FakeRuntime(), memory_plan=memory_plan,
+        compiled=compiled, backend=backend, constants=(),
+    )
+
+    class ClearEntryCondition(threading.Condition):
+        def __init__(self):
+            super().__init__()
+            self.entered = threading.Event()
+
+        def __enter__(self):
+            result = super().__enter__()
+            self.entered.set()
+            return result
+
+    condition = ClearEntryCondition()
+    executable._condition = condition
+    clear_thread = threading.Thread(target=executable.clear)
+    try:
+        with executable._run_lease():
+            condition.entered.clear()
+            clear_thread.start()
+            assert condition.entered.wait(5)
+            with condition:
+                assert executable._cleared
+            outputs, profile = executable._run_profiled_impl(
+                (FakeBuffer((4,), np.dtype("float32")),)
+            )
+            assert len(outputs) == 1
+            assert profile.completed
+            assert clear_thread.is_alive()
+        clear_thread.join(5)
+        assert not clear_thread.is_alive()
+        with pytest.raises(RuntimeError, match="cleared"):
+            executable.run((FakeBuffer((4,), np.dtype("float32")),))
+    finally:
+        if clear_thread.is_alive():
+            clear_thread.join(5)
+        executable.clear()
+
+
+def test_prepared_program_set_shares_kernels_replay_and_keeps_arenas_independent() -> None:
+    schedule, memory_plan = _chain()
+    backend = ReplayBackend(2)
+    compiled = _compiled()
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    program_set = prepare_program_set(
+        plan, schedule=schedule, memory_plan=memory_plan,
+        compiled=compiled, backend=backend,
+    )
+    first_runtime = FakeRuntime()
+    second_runtime = FakeRuntime()
+    first = prepare(
+        plan, schedule=schedule, runtime=first_runtime, memory_plan=memory_plan,
+        program_set=program_set, constants=(),
+    )
+    second = prepare(
+        plan, schedule=schedule, runtime=second_runtime, memory_plan=memory_plan,
+        program_set=program_set, constants=(),
+    )
+    assert backend.replay_builds == 1
+    assert first._arena is not second._arena
+    program_set.close()
+    first.clear()
+    assert backend.cleared == []
+    second.run((FakeBuffer((4,), np.dtype("float32")),))
+    second.clear()
+    assert len(backend.replay_cleared) == 1
+    assert backend.cleared == ["program-0", "program-1"]
+    second.clear()
+    with pytest.raises(RuntimeError, match="creator reference"):
+        prepare(
+            plan, schedule=schedule, runtime=FakeRuntime(), memory_plan=memory_plan,
+            program_set=program_set, constants=(),
+        )
+
+
+def test_failed_borrow_only_releases_its_arena_and_reference() -> None:
+    schedule, memory_plan = _chain()
+    backend = FakeBackend(2)
+    compiled = _compiled()
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    program_set = prepare_program_set(
+        plan, schedule=schedule, memory_plan=memory_plan,
+        compiled=compiled, backend=backend,
+    )
+    first = prepare(
+        plan, schedule=schedule, runtime=FakeRuntime(), memory_plan=memory_plan,
+        program_set=program_set, constants=(),
+    )
+    class FailingViewRuntime(FakeRuntime):
+        def view(self, arena, *, offset, size_bytes):
+            raise RuntimeError("view allocation failed")
+
+    failed_runtime = FailingViewRuntime()
+    with pytest.raises(RuntimeError, match="view allocation"):
+        prepare(
+            plan, schedule=schedule, runtime=failed_runtime,
+            memory_plan=memory_plan, program_set=program_set,
+            constants=(),
+        )
+    assert backend.cleared == []
+    assert len(failed_runtime.freed) == 1
+    program_set.close()
+    first.run((FakeBuffer((4,), np.dtype("float32")),))
+    first.clear()
+    assert backend.cleared == ["program-0", "program-1"]
+
+
+def test_program_set_mismatch_and_creation_failure_preserve_exact_counts() -> None:
+    schedule, memory_plan = _chain()
+    compiled = _compiled()
+    backend = FakeBackend(2)
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    program_set = prepare_program_set(
+        plan, schedule=schedule, memory_plan=memory_plan,
+        compiled=compiled, backend=backend,
+    )
+    executable = prepare(
+        plan, schedule=schedule, runtime=FakeRuntime(), memory_plan=memory_plan,
+        program_set=program_set, constants=(),
+    )
+    mismatch = replace(plan, steps=plan.steps + (Synchronize(),))
+    with pytest.raises(ValueError, match="incompatible"):
+        prepare(
+            mismatch, schedule=schedule, runtime=FakeRuntime(),
+            memory_plan=memory_plan, program_set=program_set, constants=(),
+        )
+    assert program_set.reference_count == 2
+    program_set.close()
+    executable.clear()
+
+    class FailingReplayBackend(FakeBackend):
+        def build_replay(self, plan, compiled, **context):
+            raise RuntimeError("replay construction failed")
+
+    failed_backend = FailingReplayBackend(2)
+    with pytest.raises(RuntimeError, match="replay construction"):
+        prepare_program_set(
+            plan, schedule=schedule, memory_plan=memory_plan,
+            compiled=compiled, backend=failed_backend,
+        )
+    assert failed_backend.cleared == ["program-0", "program-1"]
+
+
+@pytest.mark.parametrize("profiled", [False, True])
+def test_clear_waits_for_active_run_before_freeing_arena(profiled: bool) -> None:
+    schedule, memory_plan = _chain()
+    backend = FakeBackend(2)
+    compiled = _compiled()
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+
+    class BlockingRuntime(FakeRuntime):
+        def __init__(self):
+            super().__init__()
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def launch(self, program, args):
+            self.entered.set()
+            assert self.release.wait(5)
+            super().launch(program, args)
+
+    runtime = BlockingRuntime()
+    executable = prepare(
+        plan, schedule=schedule, runtime=runtime, memory_plan=memory_plan,
+        compiled=compiled, backend=backend, constants=(),
+    )
+    run_error = []
+
+    def invoke():
+        try:
+            if profiled:
+                executable.run_profiled((FakeBuffer((4,), np.dtype("float32")),))
+            else:
+                executable.run((FakeBuffer((4,), np.dtype("float32")),))
+        except Exception as error:  # noqa: BLE001 - diagnostic aid
+            run_error.append(error)
+
+    runner = threading.Thread(target=invoke)
+    runner.start()
+    assert runtime.entered.wait(5)
+    clearer = threading.Thread(target=executable.clear)
+    clearer.start()
+    clearer.join(0.05)
+    assert clearer.is_alive()
+    assert runtime.freed == []
+    runtime.release.set()
+    runner.join(5)
+    clearer.join(5)
+    assert run_error == []
+    assert len(runtime.freed) == 1

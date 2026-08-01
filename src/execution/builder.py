@@ -116,12 +116,13 @@ def _validate_compiled_manifest(
         validator(manifest, resource, device)
 
 
-def build_execution_plan(
+def _build_execution_plan(
     schedule: Schedule,
     memory_plan: MemoryPlan,
     compiled: tuple[CompiledProgram, ...],
     *,
     backend: object,
+    release_compiled_on_failure: bool,
 ) -> ExecutionPlan:
     """Build the default serial kernel-call plan for one selected device."""
     if type(schedule) is not Schedule:
@@ -173,8 +174,9 @@ def build_execution_plan(
                 backend, bundle.manifest, bundle.resource, selected_device
             )
         except Exception:
-            for owned in compiled:
-                _compile_clear(backend, owned.resource)
+            if release_compiled_on_failure:
+                for owned in compiled:
+                    _compile_clear(backend, owned.resource)
             raise
 
     input_refs = tuple(
@@ -217,6 +219,40 @@ def build_execution_plan(
     plan = ExecutionPlan(input_refs, constant_refs, outputs, manifests, steps)
     validate_execution_plan(plan, memory_plan)
     return plan
+
+
+def build_execution_plan(
+    schedule: Schedule,
+    memory_plan: MemoryPlan,
+    compiled: tuple[CompiledProgram, ...],
+    *,
+    backend: object,
+) -> ExecutionPlan:
+    """Build a plan and retain the builder's historical destructive rollback."""
+    return _build_execution_plan(
+        schedule,
+        memory_plan,
+        compiled,
+        backend=backend,
+        release_compiled_on_failure=True,
+    )
+
+
+def _build_execution_plan_nonowning(
+    schedule: Schedule,
+    memory_plan: MemoryPlan,
+    compiled: tuple[CompiledProgram, ...],
+    *,
+    backend: object,
+) -> ExecutionPlan:
+    """Build/validate against borrowed resources without clearing them."""
+    return _build_execution_plan(
+        schedule,
+        memory_plan,
+        compiled,
+        backend=backend,
+        release_compiled_on_failure=False,
+    )
 
 
 def _validate_max_workers(max_workers: int | None) -> None:

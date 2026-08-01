@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ctypes
 import shutil
 from typing import cast
 
@@ -9,8 +8,17 @@ import pytest
 
 from backends.c import CBackend, CExecutionRuntime, COptions, CReplayResource
 from backends.c.replay import _source
-from execution import ArenaBufferRef, CompiledProgram, CompiledProgramManifest, ConstantRef, ExecutionPlan, InputRef, KernelCall, LaunchError
 from core import Tensor
+from execution import (
+    ArenaBufferRef,
+    CompiledProgramManifest,
+    ConstantRef,
+    ExecutionPlan,
+    InputRef,
+    KernelCall,
+    prepare,
+    prepare_program_set,
+)
 from schedule import create_schedule, plan_memory
 
 
@@ -71,3 +79,57 @@ def test_replay_runs_once_and_normal_resources_remain_usable() -> None:
         assert executable.replay_enabled
     finally:
         executable.clear()
+
+
+@pytest.mark.skipif(shutil.which("clang") is None, reason="requires clang")
+def test_shared_replay_program_set_keeps_second_c_executable_usable() -> None:
+    source = Tensor.input("shared_replay_run", (4,), dtype="float32")
+    schedule = create_schedule(source + 1, use_cache=False)
+    memory_plan = plan_memory(schedule)
+    backend = CBackend(COptions(clang_path=shutil.which("clang"), replay="required"))
+    from execution import build_execution_plan, compile_schedule
+
+    compiled = compile_schedule(schedule, backend=backend)
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    program_set = prepare_program_set(
+        plan,
+        schedule=schedule,
+        memory_plan=memory_plan,
+        compiled=compiled,
+        backend=backend,
+    )
+    first = second = None
+    runtime = CExecutionRuntime()
+    try:
+        first = prepare(
+            plan,
+            schedule=schedule,
+            runtime=runtime,
+            memory_plan=memory_plan,
+            program_set=program_set,
+            constants=(),
+        )
+        second = prepare(
+            plan,
+            schedule=schedule,
+            runtime=runtime,
+            memory_plan=memory_plan,
+            program_set=program_set,
+            constants=(),
+        )
+        assert first.replay_enabled and second.replay_enabled
+        assert first._arena is not second._arena
+        first_input = np.arange(4, dtype=np.float32)
+        second_input = np.arange(4, dtype=np.float32) + 10
+        assert np.asarray(first.run((first_input,))[0]).tolist() == [1.0, 2.0, 3.0, 4.0]
+        assert np.asarray(second.run((second_input,))[0]).tolist() == [11.0, 12.0, 13.0, 14.0]
+        program_set.close()
+        first.clear()
+        assert second.replay_enabled
+        assert np.asarray(second.run((second_input,))[0]).tolist() == [11.0, 12.0, 13.0, 14.0]
+    finally:
+        if first is not None:
+            first.clear()
+        if second is not None:
+            second.clear()
+        program_set.close()

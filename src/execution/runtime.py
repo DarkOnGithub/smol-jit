@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import suppress
 import threading
 import time
+from collections.abc import Callable
+from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 import numpy as np
@@ -14,10 +14,8 @@ from backends.backend import DeviceLike
 from schedule.ir import Schedule
 from schedule.memory import MemoryArena, MemoryPlan
 
-from .builder import build_execution_plan
+from .builder import _build_execution_plan_nonowning
 from .errors import LaunchError
-from .profiling import KernelTiming, NativeTiming, ProfileResult
-from .replay import ReplayBuild
 from .ir import (
     ArenaBufferRef,
     BufferCopy,
@@ -30,6 +28,8 @@ from .ir import (
     Synchronize,
     validate_execution_plan,
 )
+from .profiling import KernelTiming, NativeTiming, ProfileResult
+from .replay import ReplayBuild
 
 if TYPE_CHECKING:
     from core.tensor.tensor import TensorSpec
@@ -257,47 +257,175 @@ def _release_resources(backend: object, compiled: tuple[CompiledProgram, ...]) -
         raise first_error
 
 
-class Executable:
-    """Prepared owner of one arena, constants, and compiled resources."""
+def _clear_replay(backend: object, resource: object) -> None:
+    clearer = getattr(backend, "clear_replay", None)
+    if callable(clearer):
+        clearer(resource)
+    else:
+        _required_callable(resource, "clear")()
+
+
+def _signature_value(value: object) -> object:
+    """Return a stable, value-only description for compatibility checks."""
+    if isinstance(value, np.dtype):
+        return ("dtype", value.str)
+    if isinstance(value, (str, int, float, bool, type(None))):
+        return value
+    if isinstance(value, tuple):
+        return tuple(_signature_value(item) for item in value)
+    if isinstance(value, list):
+        return ("list", tuple(_signature_value(item) for item in value))
+    if isinstance(value, dict):
+        return (
+            "dict",
+            tuple(sorted((str(key), _signature_value(item)) for key, item in value.items())),
+        )
+    dataclass_fields = getattr(type(value), "__dataclass_fields__", None)
+    if dataclass_fields is not None:
+        return (
+            type(value).__module__,
+            type(value).__qualname__,
+            tuple(
+                (name, _signature_value(getattr(value, name)))
+                for name in dataclass_fields
+            ),
+        )
+    return (type(value).__module__, type(value).__qualname__, repr(value))
+
+
+def _backend_signature(backend: object) -> object:
+    custom = getattr(backend, "compatibility_signature", None)
+    if callable(custom):
+        return (type(backend), _signature_value(custom()))
+    options = getattr(backend, "options", None)
+    policy = getattr(backend, "schedule_policy", None)
+    return (
+        type(backend),
+        _signature_value(getattr(backend, "device", None)),
+        _signature_value(getattr(backend, "backend_name", None)),
+        _signature_value(getattr(backend, "capabilities", None)),
+        _signature_value(getattr(policy, "name", None)),
+        _signature_value(getattr(backend, "supports_parallel_compile", None)),
+        _signature_value(options) if options is not None else None,
+        _signature_value(getattr(backend, "configuration", None)),
+    )
+
+
+def _memory_signature(memory_plan: MemoryPlan) -> object:
+    return (
+        memory_plan.kernel_count,
+        memory_plan.buffer_count,
+        memory_plan.device,
+        memory_plan.external_input_buffer_ids,
+        memory_plan.external_constant_buffer_ids,
+        memory_plan.requested_output_buffer_ids,
+        tuple(
+            (
+                item.buffer_id,
+                item.owner,
+                item.first_use,
+                item.last_use,
+                item.shape,
+                np.dtype(item.dtype).str,
+                item.device,
+                item.alignment,
+                item.size_bytes,
+            )
+            for item in memory_plan.lifetimes
+        ),
+        tuple((item.buffer_id, item.offset, item.size_bytes) for item in memory_plan.placements),
+        (
+            memory_plan.arena.device,
+            memory_plan.arena.alignment,
+            memory_plan.arena.size_bytes,
+        ),
+        memory_plan.logical_bytes,
+        memory_plan.peak_live_bytes,
+    )
+
+
+def _plan_signature(plan: ExecutionPlan) -> object:
+    return (
+        tuple((ref.logical_buffer_id, ref.input_index) for ref in plan.inputs),
+        tuple((ref.logical_buffer_id, ref.constant_index) for ref in plan.constants),
+        tuple((ref.logical_buffer_id, ref.offset) for ref in plan.outputs),
+        tuple(
+            (item.program_id, item.input_buffer_ids, item.output_buffer_ids)
+            for item in plan.compiled_programs
+        ),
+        tuple(
+            (type(step).__name__, repr(step))
+            for step in plan.steps
+        ),
+    )
+
+
+def _schedule_signature(schedule: Schedule) -> object:
+    buffers = []
+    for buffer in schedule.buffers:
+        spec = buffer.node.spec
+        buffers.append(
+            (
+                tuple(spec.shape),
+                np.dtype(spec.dtype).str,
+                spec.device,
+                getattr(spec, "memory_space", None),
+                buffer.owner,
+                buffer.read_only,
+            )
+        )
+    return (
+        tuple(schedule.dependencies),
+        tuple(buffers),
+        tuple(
+            (boundary.reason.value, boundary.details)
+            for boundary in schedule.boundaries
+        ),
+    )
+
+
+class PreparedProgramSet:
+    """Shared, reference-counted ownership of compiled kernels and replay.
+
+    The creator owns one reference initially and must call :meth:`close` after
+    handing the set to all executables.  Executable references may outlive that
+    creator reference.  Ordinary kernel launches are not serialized here;
+    only replay dispatch is serialized because current replay ABIs are shared
+    native callables.
+    """
 
     def __init__(
         self,
-        plan: ExecutionPlan,
-        schedule: Schedule,
-        memory_plan: MemoryPlan,
-        runtime: ExecutionRuntime,
-        backend: object,
         compiled: tuple[CompiledProgram, ...],
-        arena: object,
-        arena_allocated: bool,
-        views: dict[int, object],
-        constants: tuple[object, ...],
-        constant_sizes: tuple[int, ...],
-        replay_resource: object | None = None,
-        replay_arena_base: object | None = None,
-        replay_reason: str | None = None,
+        backend: object,
+        replay_resource: object | None,
+        replay_reason: str | None,
+        compatibility_signature: object,
     ) -> None:
-        self._plan = plan
-        self._schedule = schedule
-        self._memory_plan = memory_plan
-        self._runtime = runtime
-        self._backend = backend
         self._compiled = compiled
-        self._arena = arena
-        self._arena_allocated = arena_allocated
-        self._views = views
-        self._constants = constants
-        self._constant_sizes = constant_sizes
+        self._backend = backend
         self._replay_resource = replay_resource
-        self._replay_arena_base = replay_arena_base
         self._replay_reason = replay_reason
-        self._replay_run_lock = threading.Lock()
-        self._placement_sizes = {
-            placement.buffer_id: placement.size_bytes
-            for placement in memory_plan.placements
-        }
-        self._cleared = False
-        self._programs = {bundle.manifest.program_id: bundle for bundle in compiled}
+        self._compatibility_signature = compatibility_signature
+        self._condition = threading.Condition()
+        self._references = 1
+        self._creator_open = True
+        self._active_uses = 0
+        self._closing = False
+        self._released = False
+        self._replay_lock = threading.Lock()
+
+    @property
+    def compiled(self) -> tuple[CompiledProgram, ...]:
+        return self._compiled
+
+    @property
+    def backend(self) -> object:
+        return self._backend
+
+    @property
+    def replay_resource(self) -> object | None:
+        return self._replay_resource
 
     @property
     def replay_reason(self) -> str | None:
@@ -307,9 +435,187 @@ class Executable:
     def replay_enabled(self) -> bool:
         return self._replay_resource is not None
 
+    @property
+    def compatibility_signature(self) -> object:
+        return self._compatibility_signature
+
+    @property
+    def reference_count(self) -> int:
+        with self._condition:
+            return self._references
+
+    @property
+    def creator_open(self) -> bool:
+        with self._condition:
+            return self._creator_open
+
+    def validate_compatibility(
+        self,
+        plan: ExecutionPlan,
+        schedule: Schedule,
+        memory_plan: MemoryPlan,
+    ) -> None:
+        signature = _program_set_signature(plan, schedule, memory_plan, self._backend)
+        if signature != self._compatibility_signature:
+            raise ValueError("execution inputs are incompatible with the prepared program set")
+
+    def acquire(self) -> None:
+        with self._condition:
+            if not self._creator_open:
+                raise RuntimeError("prepared program set creator reference is closed")
+            if self._closing or self._released:
+                raise RuntimeError("prepared program set has been released")
+            self._references += 1
+
+    @contextmanager
+    def active_use(self):
+        with self._condition:
+            if self._released:
+                raise RuntimeError("prepared program set has been released")
+            self._active_uses += 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._active_uses -= 1
+                self._condition.notify_all()
+
+    def close(self) -> None:
+        with self._condition:
+            if not self._creator_open:
+                return
+            self._creator_open = False
+        self._release_reference()
+
+    release = close
+
+    def _release_reference(self) -> None:
+        with self._condition:
+            if self._references <= 0:
+                return
+            self._references -= 1
+            if self._references:
+                return
+            self._closing = True
+            while self._active_uses:
+                self._condition.wait()
+            if self._released:
+                return
+            self._released = True
+            compiled = self._compiled
+            backend = self._backend
+            replay = self._replay_resource
+            self._compiled = ()
+            self._replay_resource = None
+            self._backend = None
+
+        first_error: Exception | None = None
+        if replay is not None:
+            try:
+                _clear_replay(backend, replay)
+            except Exception as error:  # noqa: BLE001 - preserve cleanup order
+                first_error = error
+        try:
+            _release_resources(backend, compiled)
+        except Exception as error:  # noqa: BLE001 - backend cleanup is opaque
+            if first_error is None:
+                first_error = error
+        if first_error is not None:
+            raise first_error
+
+    @contextmanager
+    def replay_dispatch(self):
+        with self._replay_lock:
+            yield
+
+
+def _program_set_signature(
+    plan: ExecutionPlan,
+    schedule: Schedule,
+    memory_plan: MemoryPlan,
+    backend: object,
+) -> object:
+    return (
+        _plan_signature(plan),
+        _schedule_signature(schedule),
+        _memory_signature(memory_plan),
+        _backend_signature(backend),
+        _signature_value(getattr(getattr(backend, "options", None), "replay", None)),
+    )
+
+
+class Executable:
+    """Prepared owner of one arena and one reference to a program set."""
+
+    def __init__(
+        self,
+        plan: ExecutionPlan,
+        schedule: Schedule,
+        memory_plan: MemoryPlan,
+        runtime: ExecutionRuntime,
+        program_set: PreparedProgramSet,
+        arena: object,
+        arena_allocated: bool,
+        views: dict[int, object],
+        constants: tuple[object, ...],
+        constant_sizes: tuple[int, ...],
+        replay_arena_base: object | None = None,
+    ) -> None:
+        self._plan = plan
+        self._schedule = schedule
+        self._memory_plan = memory_plan
+        self._runtime = runtime
+        self._program_set = program_set
+        # These aliases retain the old inspection surface; cleanup ownership
+        # remains exclusively in PreparedProgramSet.
+        self._backend = program_set.backend
+        self._compiled = program_set.compiled
+        self._arena = arena
+        self._arena_allocated = arena_allocated
+        self._views = views
+        self._constants = constants
+        self._constant_sizes = constant_sizes
+        self._replay_arena_base = replay_arena_base
+        self._replay_resource = program_set.replay_resource
+        self._replay_reason = program_set.replay_reason
+        self._condition = threading.Condition()
+        self._active_runs = 0
+        self._placement_sizes = {
+            placement.buffer_id: placement.size_bytes
+            for placement in memory_plan.placements
+        }
+        self._cleared = False
+        self._programs = {
+            bundle.manifest.program_id: bundle for bundle in program_set.compiled
+        }
+
+    @property
+    def replay_reason(self) -> str | None:
+        return self._replay_reason
+
+    @property
+    def replay_enabled(self) -> bool:
+        return self._replay_resource is not None
+
+    @contextmanager
+    def _run_lease(self):
+        with self._condition:
+            if self._cleared:
+                raise RuntimeError("executable has been cleared")
+            self._active_runs += 1
+        try:
+            with self._program_set.active_use():
+                yield
+        finally:
+            with self._condition:
+                self._active_runs -= 1
+                self._condition.notify_all()
+
     def run(self, inputs: tuple[ExternalBuffer, ...]) -> tuple[PhysicalBuffer, ...]:
-        if self._cleared:
-            raise RuntimeError("executable has been cleared")
+        with self._run_lease():
+            return self._run_impl(inputs)
+
+    def _run_impl(self, inputs: tuple[ExternalBuffer, ...]) -> tuple[PhysicalBuffer, ...]:
         if type(inputs) is not tuple:
             raise TypeError("inputs must be an exact tuple of external buffers")
         input_size_values = _validate_bindings(
@@ -320,11 +626,11 @@ class Executable:
             "inputs",
         )
 
-        if self._replay_resource is not None:
-            with self._replay_run_lock:
+        if self._program_set.replay_resource is not None:
+            with self._program_set.replay_dispatch():
                 try:
                     _required_callable(self._runtime, "launch")(
-                        self._replay_resource,
+                        self._program_set.replay_resource,
                         tuple(inputs) + self._constants + (self._replay_arena_base,),
                     )
                 except LaunchError as error:
@@ -476,9 +782,13 @@ class Executable:
     def run_profiled(
         self, inputs: tuple[ExternalBuffer, ...]
     ) -> tuple[tuple[PhysicalBuffer, ...], ProfileResult]:
+        with self._run_lease():
+            return self._run_profiled_impl(inputs)
+
+    def _run_profiled_impl(
+        self, inputs: tuple[ExternalBuffer, ...]
+    ) -> tuple[tuple[PhysicalBuffer, ...], ProfileResult]:
         started = time.perf_counter_ns()
-        if self._cleared:
-            raise RuntimeError("executable has been cleared")
         if type(inputs) is not tuple:
             raise TypeError("inputs must be an exact tuple of external buffers")
         input_size_values = _validate_bindings(
@@ -505,13 +815,16 @@ class Executable:
             return outputs, result
         except LaunchError as error:
             if getattr(error, "profile_kernel_timings", ()):
-                timings = tuple(getattr(error, "profile_kernel_timings"))
+                timings = tuple(cast(tuple[KernelTiming, ...], error.profile_kernel_timings))
             observation = getattr(error, "native_observation", None)
-            if isinstance(observation, NativeTiming) and error.step is not None:
-                if observation.completed_count:
-                    timings = timings + (
-                        KernelTiming(error.step, error.program or 0, observation.durations_ns[0]),
-                    )
+            if (
+                isinstance(observation, NativeTiming)
+                and error.step is not None
+                and observation.completed_count
+            ):
+                timings = timings + (
+                    KernelTiming(error.step, error.program or 0, observation.durations_ns[0]),
+                )
             profile = ProfileResult(
                 mode=mode,
                 total_ns=max(0, time.perf_counter_ns() - started),
@@ -524,7 +837,7 @@ class Executable:
                 error_program=error.program,
             )
             error.with_profile(profile)
-            raise error
+            raise
 
     def run_profiled_repeated(
         self, inputs: tuple[ExternalBuffer, ...], *, warmup: int = 0, repetitions: int = 1
@@ -540,23 +853,13 @@ class Executable:
     profile_repeated = run_profiled_repeated
 
     def clear(self) -> None:
-        if self._cleared:
-            return
-        self._cleared = True
+        with self._condition:
+            if self._cleared:
+                return
+            self._cleared = True
+            while self._active_runs:
+                self._condition.wait()
         first_error: Exception | None = None
-        if self._replay_resource is not None:
-            replay_resource = self._replay_resource
-            try:
-                clearer = getattr(self._backend, "clear_replay", None)
-                if callable(clearer):
-                    clearer(replay_resource)
-                else:
-                    _required_callable(replay_resource, "clear")()
-            except Exception as error:  # noqa: BLE001 - preserve first cleanup error
-                first_error = error
-            finally:
-                self._replay_resource = None
-                self._replay_arena_base = None
         if self._arena_allocated:
             try:
                 _required_callable(self._runtime, "free_arena")(self._arena)
@@ -564,7 +867,7 @@ class Executable:
                 if first_error is None:
                     first_error = error
         try:
-            _release_resources(self._backend, self._compiled)
+            self._program_set._release_reference()
         except Exception as error:  # noqa: BLE001 - backend cleanup errors are opaque
             if first_error is None:
                 first_error = error
@@ -580,8 +883,92 @@ class Executable:
             self._placement_sizes.clear()
             self._arena = None
             self._backend = None
+            self._replay_resource = None
+            self._replay_arena_base = None
         if first_error is not None:
             raise first_error
+
+
+def _validate_prepare_inputs(
+    plan: ExecutionPlan,
+    schedule: Schedule,
+    runtime: ExecutionRuntime,
+    memory_plan: MemoryPlan,
+) -> object:
+    if type(plan) is not ExecutionPlan:
+        raise TypeError("plan must be an exact ExecutionPlan")
+    if type(schedule) is not Schedule:
+        raise TypeError("schedule must be an exact Schedule")
+    if type(memory_plan) is not MemoryPlan:
+        raise TypeError("memory_plan must be an exact MemoryPlan")
+    validate_execution_plan(plan, memory_plan)
+    schedule.validate()
+    selected_device = memory_plan.device
+    if getattr(runtime, "selected_device", None) != selected_device:
+        raise ValueError("runtime selected device does not agree with memory plan")
+    missing = object()
+    zero_arena = getattr(runtime, "zero_arena", missing)
+    if zero_arena is missing:
+        raise TypeError("runtime must provide zero_arena")
+    _required_callable(runtime, "validate_arena")(zero_arena, selected_device)
+    return zero_arena
+
+
+def prepare_program_set(
+    plan: ExecutionPlan,
+    *,
+    schedule: Schedule,
+    memory_plan: MemoryPlan,
+    compiled: tuple[CompiledProgram, ...],
+    backend: object,
+) -> PreparedProgramSet:
+    """Create the sole owner of a compiled tuple and its optional replay."""
+    if type(compiled) is not tuple:
+        raise TypeError("compiled must be an exact tuple")
+    replay_resource: object | None = None
+    replay_reason: str | None = None
+    try:
+        if type(plan) is not ExecutionPlan:
+            raise TypeError("plan must be an exact ExecutionPlan")
+        if type(schedule) is not Schedule:
+            raise TypeError("schedule must be an exact Schedule")
+        if type(memory_plan) is not MemoryPlan:
+            raise TypeError("memory_plan must be an exact MemoryPlan")
+        validate_execution_plan(plan, memory_plan)
+        schedule.validate()
+        default_plan = _build_execution_plan_nonowning(
+            schedule, memory_plan, compiled, backend=backend
+        )
+        if (
+            plan.inputs != default_plan.inputs
+            or plan.constants != default_plan.constants
+            or plan.outputs != default_plan.outputs
+            or plan.compiled_programs != default_plan.compiled_programs
+        ):
+            raise ValueError("execution plan does not agree with schedule or compiled bundles")
+        replay_builder = getattr(backend, "build_replay", None)
+        if callable(replay_builder):
+            result = replay_builder(
+                plan, compiled, schedule=schedule, memory_plan=memory_plan
+            )
+            if isinstance(result, ReplayBuild):
+                replay_resource, replay_reason = result.resource, result.reason
+            else:
+                replay_resource = result
+        return PreparedProgramSet(
+            compiled,
+            backend,
+            replay_resource,
+            replay_reason,
+            _program_set_signature(plan, schedule, memory_plan, backend),
+        )
+    except Exception:
+        if replay_resource is not None:
+            with suppress(Exception):
+                _clear_replay(backend, replay_resource)
+        with suppress(Exception):
+            _release_resources(backend, compiled)
+        raise
 
 
 def prepare(
@@ -590,172 +977,102 @@ def prepare(
     schedule: Schedule,
     runtime: ExecutionRuntime,
     memory_plan: MemoryPlan,
-    compiled: tuple[CompiledProgram, ...],
-    backend: object,
+    compiled: tuple[CompiledProgram, ...] | None = None,
+    backend: object | None = None,
     constants: tuple[ExternalBuffer, ...],
+    program_set: PreparedProgramSet | None = None,
 ) -> Executable:
-    """Validate and acquire all physical state needed for repeated runs."""
-    if type(plan) is not ExecutionPlan:
-        raise TypeError("plan must be an exact ExecutionPlan")
-    if type(schedule) is not Schedule:
-        raise TypeError("schedule must be an exact Schedule")
-    if type(memory_plan) is not MemoryPlan:
-        raise TypeError("memory_plan must be an exact MemoryPlan")
-    if type(compiled) is not tuple or type(constants) is not tuple:
-        raise TypeError("compiled and constants must be exact tuples")
-    validate_execution_plan(plan, memory_plan)
-    schedule.validate()
+    """Prepare one independent arena, borrowing a shared program set if given."""
+    if type(constants) is not tuple:
+        raise TypeError("constants must be an exact tuple")
+    if program_set is not None:
+        if type(program_set) is not PreparedProgramSet:
+            raise TypeError("program_set must be an exact PreparedProgramSet")
+        if compiled is not None or backend is not None:
+            raise ValueError("program_set cannot be combined with compiled or backend")
+        owned_set = False
+    else:
+        if compiled is None or backend is None:
+            raise TypeError("compiled and backend are required without program_set")
+        program_set = prepare_program_set(
+            plan, schedule=schedule, memory_plan=memory_plan,
+            compiled=compiled, backend=backend,
+        )
+        owned_set = True
 
-    selected_device = memory_plan.device
-    runtime_device = getattr(runtime, "selected_device", None)
-    if runtime_device != selected_device:
-        raise ValueError("runtime selected device does not agree with memory plan")
-    missing = object()
-    zero_arena = getattr(runtime, "zero_arena", missing)
-    if zero_arena is missing:
-        raise TypeError("runtime must provide zero_arena")
-    _required_callable(runtime, "validate_arena")(zero_arena, selected_device)
-
-    # This source-aware pass also validates each compiled resource and checks
-    # that the supplied bundles agree with the immutable plan manifests.  The
-    # default builder's step list is used only as a validation oracle: explicit
-    # copy and barrier records remain legal here.
-    default_plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
-    if (
-        plan.inputs != default_plan.inputs
-        or plan.constants != default_plan.constants
-        or plan.outputs != default_plan.outputs
-        or plan.compiled_programs != default_plan.compiled_programs
-    ):
-        raise ValueError("execution plan does not agree with schedule or compiled bundles")
-
-    if len(constants) != len(plan.constants):
-        raise ValueError("constant binding count does not match the execution plan")
-    constant_sizes = _validate_bindings(
-        constants,
-        plan.constants,
-        schedule,
-        selected_device,
-        "constants",
-    )
-    constant_size_by_id = {
-        ref.logical_buffer_id: size
-        for ref, size in zip(plan.constants, constant_sizes)
-    }
-    for step in plan.steps:
-        if (
-            type(step) is BufferCopy
-            and type(step.source) is ConstantRef
-            and step.source_offset + step.nbytes
-            > constant_size_by_id[step.source.logical_buffer_id]
-        ):
-            raise ValueError("copy source range exceeds constant binding")
-
-    validate_arena = _required_callable(runtime, "validate_arena")
-    allocate = getattr(runtime, "allocate_arena", None)
+    assert program_set is not None
+    if not program_set.creator_open:
+        raise RuntimeError("prepared program set creator reference is closed")
+    try:
+        zero_arena = _validate_prepare_inputs(plan, schedule, runtime, memory_plan)
+        program_set.validate_compatibility(plan, schedule, memory_plan)
+        program_set.acquire()
+    except Exception:
+        if owned_set:
+            with suppress(Exception):
+                program_set.close()
+        raise
     arena_allocated = False
     physical_arena: object = zero_arena
     views: dict[int, object] = {}
-    # Successful plan validation transfers cleanup ownership to prepare before
-    # any allocation/view/binding operation can fail.
-    replay_resource: object | None = None
-    replay_arena_base: object | None = None
-    replay_reason: str | None = None
     try:
+        selected_device = memory_plan.device
+        constant_sizes = _validate_bindings(
+            constants, plan.constants, schedule, selected_device, "constants"
+        )
         if memory_plan.arena.size_bytes:
+            allocate = getattr(runtime, "allocate_arena", None)
             if not callable(allocate):
                 raise TypeError("runtime must provide callable allocate_arena(arena)")
             physical_arena = allocate(memory_plan.arena)
             arena_allocated = True
-            validate_arena(physical_arena, selected_device)
-        lifetimes = {lifetime.buffer_id: lifetime for lifetime in memory_plan.lifetimes}
+            _required_callable(runtime, "validate_arena")(physical_arena, selected_device)
+        lifetimes = {item.buffer_id: item for item in memory_plan.lifetimes}
         for placement in memory_plan.placements:
             lifetime = lifetimes[placement.buffer_id]
-            if placement.size_bytes == 0:
-                views[placement.buffer_id] = _typed_view(
-                    runtime,
-                    zero_arena,
-                    offset=0,
-                    size_bytes=0,
-                    dtype=lifetime.dtype,
-                    shape=lifetime.shape,
-                )
-            else:
-                views[placement.buffer_id] = _typed_view(
-                    runtime,
-                    physical_arena,
-                    offset=placement.offset,
-                    size_bytes=placement.size_bytes,
-                    dtype=lifetime.dtype,
-                    shape=lifetime.shape,
-                )
-
+            zero = placement.size_bytes == 0
+            views[placement.buffer_id] = _typed_view(
+                runtime, zero_arena if zero else physical_arena,
+                offset=0 if zero else placement.offset,
+                size_bytes=placement.size_bytes,
+                dtype=lifetime.dtype, shape=lifetime.shape,
+            )
         binder = getattr(runtime, "bind_constant", None)
         if binder is not None and not callable(binder):
             raise TypeError("runtime bind_constant must be callable")
         prepared_constants = tuple(
             binder(constant) if callable(binder) else constant for constant in constants
         )
-        replay_builder = getattr(backend, "build_replay", None)
-        if callable(replay_builder):
-            result = replay_builder(
-                plan,
-                compiled,
-                schedule=schedule,
-                memory_plan=memory_plan,
+        replay_arena_base = None
+        if program_set.replay_resource is not None:
+            replay_arena_base = _typed_view(
+                runtime,
+                zero_arena if not memory_plan.arena.size_bytes else physical_arena,
+                offset=0, size_bytes=memory_plan.arena.size_bytes,
+                dtype=np.dtype("uint8"), shape=(memory_plan.arena.size_bytes,),
             )
-            if isinstance(result, ReplayBuild):
-                replay_resource = result.resource
-                replay_reason = result.reason
-            else:
-                replay_resource = result
-            if replay_resource is not None:
-                replay_arena_base = _typed_view(
-                    runtime,
-                    zero_arena if not memory_plan.arena.size_bytes else physical_arena,
-                    offset=0,
-                    size_bytes=memory_plan.arena.size_bytes,
-                    dtype=np.dtype("uint8"),
-                    shape=(memory_plan.arena.size_bytes,),
-                )
-        return Executable(
-            plan,
-            schedule,
-            memory_plan,
-            runtime,
-            backend,
-            compiled,
-            physical_arena,
-            arena_allocated,
-            views,
-            prepared_constants,
-            constant_sizes,
-            replay_resource,
-            replay_arena_base,
-            replay_reason,
+        executable = Executable(
+            plan, schedule, memory_plan, runtime, program_set,
+            physical_arena, arena_allocated, views, prepared_constants,
+            constant_sizes, replay_arena_base,
         )
     except Exception:
-        if replay_resource is not None:
-            with suppress(Exception):
-                clearer = getattr(backend, "clear_replay", None)
-                if callable(clearer):
-                    clearer(replay_resource)
-                else:
-                    _required_callable(replay_resource, "clear")()
         if arena_allocated:
             with suppress(Exception):
                 _required_callable(runtime, "free_arena")(physical_arena)
         with suppress(Exception):
-            _release_resources(backend, compiled)
+            program_set._release_reference()
+        if owned_set:
+            with suppress(Exception):
+                program_set.close()
         raise
+    if owned_set:
+        program_set.close()
+    return executable
 
 
 __all__ = [
-    "CompiledProgramResource",
-    "Executable",
-    "ExecutionRuntime",
-    "ExternalBuffer",
-    "PhysicalArena",
-    "PhysicalBuffer",
-    "prepare",
+    "CompiledProgramResource", "Executable", "ExecutionRuntime", "ExternalBuffer",
+    "PhysicalArena", "PhysicalBuffer", "PreparedProgramSet", "prepare",
+    "prepare_program_set",
 ]
