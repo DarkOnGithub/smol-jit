@@ -8,6 +8,37 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 
+_ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(_ROOT / "src"))
+from observability import observer_scope, stage  # noqa: E402
+
+
+class StderrObserver:
+    """Plain deterministic observer suitable for terminals and redirected logs."""
+
+    def __init__(self) -> None:
+        self._last: dict[str, int] = {}
+
+    @staticmethod
+    def _write(line: str) -> None:
+        print(line, file=sys.stderr, flush=True)
+
+    def on_stage_start(self, name: str, **_context: object) -> None:
+        self._write(f"progress start {name}")
+
+    def on_stage_end(self, name: str, **context: object) -> None:
+        suffix = context.get("error")
+        self._write(f"progress {'failed' if suffix else 'done'} {name}")
+
+    def on_progress(
+        self, name: str, completed: int, total: int, **_context: object
+    ) -> None:
+        previous = self._last.get(name, -1)
+        stride = max(1, total // 10) if total else 1
+        if completed == total or (total > 10 and completed - previous >= stride):
+            self._last[name] = completed
+            self._write(f"progress {name} {completed}/{total}")
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run a prompt through the current GPT-2 runner.")
@@ -28,10 +59,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-complexity", type=int, default=100)
     parser.add_argument("--replay", choices=("auto", "off", "required"), default="auto")
     parser.add_argument("--device", choices=("cpu",), default="cpu")
+    parser.add_argument(
+        "--no-progress",
+        action="store_true",
+        help="disable progress and internal phase messages on stderr",
+    )
     return parser
 
 
-def load_tokenizer(checkpoint: str):
+def _load_tokenizer(checkpoint: str):
     """Load the tokenizer only after CLI parsing and model selection."""
     try:
         from transformers import AutoTokenizer
@@ -43,6 +79,11 @@ def load_tokenizer(checkpoint: str):
         return AutoTokenizer.from_pretrained(checkpoint)
     except Exception as error:
         raise RuntimeError(f"could not load tokenizer {checkpoint!r}") from error
+
+
+def load_tokenizer(checkpoint: str):
+    with stage("run.tokenizer_load"):
+        return _load_tokenizer(checkpoint)
 
 
 def encode_prompt(tokenizer: object, prompt: str) -> list[int]:
@@ -61,7 +102,7 @@ def encode_prompt(tokenizer: object, prompt: str) -> list[int]:
     return result
 
 
-def run(args: argparse.Namespace) -> int:
+def _run(args: argparse.Namespace) -> int:
     import numpy as np
 
     from nn.models import GPT2Runner, load_gpt2_pretrained
@@ -77,7 +118,8 @@ def run(args: argparse.Namespace) -> int:
 
     dtype = np.float16 if args.dtype == "float16" else np.float32
     checkpoint = args.checkpoint
-    model = load_gpt2_pretrained(checkpoint, dtype=dtype, device=args.device)
+    with stage("run.model_load"):
+        model = load_gpt2_pretrained(checkpoint, dtype=dtype, device=args.device)
     compile_started = time.perf_counter()
     runner = GPT2Runner(
         model,
@@ -91,13 +133,14 @@ def run(args: argparse.Namespace) -> int:
         prompt_ids = encode_prompt(tokenizer, args.prompt)
         rng = np.random.default_rng(args.seed) if args.seed is not None else None
         generation_started = time.perf_counter()
-        generated = runner.generate(
-            prompt_ids,
-            max_new_tokens=args.max_new_tokens,
-            temperature=args.temperature,
-            top_k=args.top_k,
-            rng=rng,
-        )
+        with stage("run.generation"):
+            generated = runner.generate(
+                prompt_ids,
+                max_new_tokens=args.max_new_tokens,
+                temperature=args.temperature,
+                top_k=args.top_k,
+                rng=rng,
+            )
         generation_seconds = time.perf_counter() - generation_started
         output_ids = generated[len(prompt_ids) :].tolist()
         print(tokenizer.decode(output_ids, skip_special_tokens=True))
@@ -111,6 +154,12 @@ def run(args: argparse.Namespace) -> int:
     finally:
         runner.close()
     return 0
+
+
+def run(args: argparse.Namespace) -> int:
+    observer = None if getattr(args, "no_progress", False) else StderrObserver()
+    with observer_scope(observer):
+        return _run(args)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

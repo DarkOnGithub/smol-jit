@@ -9,6 +9,7 @@ from backends.backend import BackendCapabilities
 from graph.canonicalize import canonicalize_graph_outputs, graph_cache_key_outputs
 from graph.ops import GraphOp
 from graph.traversal import topological_order_outputs
+from observability import progress, stage
 
 from .fusion.lower import LoweringResult, lower_rangeified
 from .fusion.rangeify import KernelGroup, RangeifyResult, rangeify
@@ -299,7 +300,8 @@ def create_schedule(
     if not isinstance(limits, KernelLimits):
         raise TypeError("limits must be KernelLimits or None")
     requested = _normalize_outputs(outputs)
-    canonical_raw = tuple(canonicalize_graph_outputs(requested))
+    with stage("scheduler.canonicalization"):
+        canonical_raw = tuple(canonicalize_graph_outputs(requested))
     canonical = tuple(
         node
         for index, node in enumerate(canonical_raw)
@@ -322,15 +324,19 @@ def create_schedule(
     forced = _capability_forced(graph_nodes, capabilities, canonical)
 
     while True:
-        rangeified = rangeify(
-            canonical,
-            forced_materializations=tuple(forced),
-            _canonical=True,
-        )
-        lowered = lower_rangeified(rangeified)
+        with stage("scheduler.rangeification"):
+            rangeified = rangeify(
+                canonical,
+                forced_materializations=tuple(forced),
+                _canonical=True,
+            )
+        with stage("scheduler.lowering"):
+            lowered = lower_rangeified(rangeified)
         if _apply_limits(rangeified, lowered, limits, forced, canonical):
             continue
-        schedule = _build_schedule(canonical, rangeified, lowered)
+        with stage("scheduler.schedule_build"):
+            schedule = _build_schedule(canonical, rangeified, lowered)
+            progress("scheduler.schedule_build", len(schedule.kernels), len(schedule.kernels))
         if use_cache:
             _CACHE[cache_key] = schedule
         return schedule

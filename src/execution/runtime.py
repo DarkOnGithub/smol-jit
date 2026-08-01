@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 import numpy as np
 
 from backends.backend import DeviceLike
+from observability import progress, stage
 from schedule.ir import Schedule
 from schedule.memory import MemoryArena, MemoryPlan
 
@@ -914,7 +915,7 @@ def _validate_prepare_inputs(
     return zero_arena
 
 
-def prepare_program_set(
+def _prepare_program_set(
     plan: ExecutionPlan,
     *,
     schedule: Schedule,
@@ -971,7 +972,7 @@ def prepare_program_set(
         raise
 
 
-def prepare(
+def _prepare(
     plan: ExecutionPlan,
     *,
     schedule: Schedule,
@@ -1069,6 +1070,52 @@ def prepare(
     if owned_set:
         program_set.close()
     return executable
+
+
+def prepare_program_set(
+    plan: ExecutionPlan,
+    *,
+    schedule: Schedule,
+    memory_plan: MemoryPlan,
+    compiled: tuple[CompiledProgram, ...],
+    backend: object,
+) -> PreparedProgramSet:
+    with stage("runtime.program_preparation"):
+        result = _prepare_program_set(
+            plan,
+            schedule=schedule,
+            memory_plan=memory_plan,
+            compiled=compiled,
+            backend=backend,
+        )
+        progress("runtime.program_preparation", 1, 1)
+    return result
+
+
+def prepare(
+    plan: ExecutionPlan,
+    *,
+    schedule: Schedule,
+    runtime: ExecutionRuntime,
+    memory_plan: MemoryPlan,
+    compiled: tuple[CompiledProgram, ...] | None = None,
+    backend: object | None = None,
+    constants: tuple[ExternalBuffer, ...],
+    program_set: PreparedProgramSet | None = None,
+) -> Executable:
+    with stage("runtime.prepare"):
+        result = _prepare(
+            plan,
+            schedule=schedule,
+            runtime=runtime,
+            memory_plan=memory_plan,
+            compiled=compiled,
+            backend=backend,
+            constants=constants,
+            program_set=program_set,
+        )
+        progress("runtime.prepare", 1, 1)
+    return result
 
 
 __all__ = [

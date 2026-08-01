@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, cast
 import numpy as np
 
 from graph.ops import GraphOp
+from observability import progress, stage
 from schedule.ir import MaterializationReason, Schedule
 from schedule.kernel.linear import LinearKernelIR, linearize
 from schedule.kernel.scheduled import schedule_global
@@ -116,7 +117,7 @@ def _validate_compiled_manifest(
         validator(manifest, resource, device)
 
 
-def _build_execution_plan(
+def _build_execution_plan_impl(
     schedule: Schedule,
     memory_plan: MemoryPlan,
     compiled: tuple[CompiledProgram, ...],
@@ -221,6 +222,26 @@ def _build_execution_plan(
     return plan
 
 
+def _build_execution_plan(
+    schedule: Schedule,
+    memory_plan: MemoryPlan,
+    compiled: tuple[CompiledProgram, ...],
+    *,
+    backend: object,
+    release_compiled_on_failure: bool,
+) -> ExecutionPlan:
+    with stage("execution.plan_build"):
+        plan = _build_execution_plan_impl(
+            schedule,
+            memory_plan,
+            compiled,
+            backend=backend,
+            release_compiled_on_failure=release_compiled_on_failure,
+        )
+        progress("execution.plan_build", 1, 1)
+    return plan
+
+
 def build_execution_plan(
     schedule: Schedule,
     memory_plan: MemoryPlan,
@@ -284,6 +305,7 @@ def _compile_serial(
     try:
         for index, kernel in enumerate(kernels):
             resources.append(compiler(kernel))
+            progress("execution.kernel_compilation", index + 1, len(kernels))
     except Exception:
         for resource in resources:
             _compile_clear(backend, resource)
@@ -337,6 +359,7 @@ def _compile_parallel(
                 continue
             try:
                 results[index] = future.result()
+                progress("execution.kernel_compilation", len(results), len(kernels))
             except Exception as error:  # noqa: BLE001 - backend compiler errors are opaque
                 failures[index] = error
                 for pending in futures:
@@ -374,21 +397,24 @@ def compile_kernels(
             raise TypeError(f"kernel {index} must be an exact LinearKernelIR")
         kernel.validate()
     if not kernels:
+        with stage("execution.kernel_compilation", total=0):
+            progress("execution.kernel_compilation", 0, 0)
         return ()
 
     parallel = getattr(backend, "supports_parallel_compile", False)
     if type(parallel) is not bool:
         raise TypeError("backend supports_parallel_compile must be a bool")
-    if not parallel or max_workers == 1:
-        return _compile_serial(kernels, backend)
-    worker_count = (
-        min(len(kernels), max(1, os.cpu_count() or 1))
-        if max_workers is None
-        else min(len(kernels), max_workers)
-    )
-    if worker_count <= 1:
-        return _compile_serial(kernels, backend)
-    return _compile_parallel(kernels, backend, worker_count)
+    with stage("execution.kernel_compilation", total=len(kernels)):
+        if not parallel or max_workers == 1:
+            return _compile_serial(kernels, backend)
+        worker_count = (
+            min(len(kernels), max(1, os.cpu_count() or 1))
+            if max_workers is None
+            else min(len(kernels), max_workers)
+        )
+        if worker_count <= 1:
+            return _compile_serial(kernels, backend)
+        return _compile_parallel(kernels, backend, worker_count)
 
 
 def compile_schedule(
@@ -401,8 +427,12 @@ def compile_schedule(
     policy = getattr(backend, "schedule_policy", None)
     if policy is None:
         raise ValueError("backend has no schedule policy")
-    scheduled = schedule_global(schedule, policy=policy)
-    linear = tuple(linearize(item) for item in scheduled)
+    with stage("execution.global_scheduling"):
+        scheduled = schedule_global(schedule, policy=policy)
+        progress("execution.global_scheduling", len(scheduled), len(schedule.kernels))
+    with stage("execution.linearization"):
+        linear = tuple(linearize(item) for item in scheduled)
+        progress("execution.linearization", len(linear), len(scheduled))
     return compile_kernels(linear, backend, max_workers=max_workers)
 
 

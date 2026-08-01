@@ -12,6 +12,7 @@ from core.tensor.dtypes import normalize_dtype
 from core.tensor.shape import numel
 from core.validation import require_integer
 from graph.ops import GraphOp
+from observability import progress, stage
 
 from .ir import (
     MaterializationReason,
@@ -359,7 +360,7 @@ def _constraints_for(
     return result
 
 
-def plan_memory(
+def _plan_memory(
     schedule: Schedule,
     *,
     constraints: MemoryConstraints | MemoryPlanningPolicy = MemoryConstraints(),  # noqa: B008
@@ -514,6 +515,18 @@ def plan_memory(
         logical_bytes,
         peak_live_bytes,
     )
+
+
+def plan_memory(
+    schedule: Schedule,
+    *,
+    constraints: MemoryConstraints | MemoryPlanningPolicy = MemoryConstraints(),  # noqa: B008
+) -> MemoryPlan:
+    """Derive lifetimes and deterministic arena offsets from ``schedule``."""
+    with stage("memory.planning"):
+        plan = _plan_memory(schedule, constraints=constraints)
+        progress("memory.planning", plan.buffer_count, plan.buffer_count)
+    return plan
 
 
 def render_memory_plan(plan: MemoryPlan) -> str:

@@ -21,6 +21,7 @@ from execution import (
     prepare_program_set,
 )
 from graph.ops import GraphOp
+from observability import progress, stage
 from schedule import KernelLimits, create_schedule, plan_memory
 
 from ..layers import LayerNorm, Linear
@@ -262,11 +263,13 @@ def _build_graph_spec(
     *,
     backend: Any,
     limits: KernelLimits | None = None,
+    name: str,
 ) -> _GraphSpec:
-    schedule = create_schedule(outputs, limits=limits, use_cache=False)
-    memory_plan = plan_memory(schedule)
-    compiled = compile_schedule(schedule, backend=backend)
-    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    with stage(f"gpt2.graph.{name}"):
+        schedule = create_schedule(outputs, limits=limits, use_cache=False)
+        memory_plan = plan_memory(schedule)
+        compiled = compile_schedule(schedule, backend=backend)
+        plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
     return _GraphSpec(outputs, schedule, plan, memory_plan, compiled)
 
 
@@ -376,7 +379,8 @@ class GPT2Runner:
                     )
                 if self.runtime is None:
                     self.runtime = CExecutionRuntime()
-            self._compile_graphs(built)
+            with stage("gpt2.runner.compile", graphs=3):
+                self._compile_graphs(built)
         except Exception:
             for executable in reversed(built):
                 with suppress(Exception):
@@ -425,7 +429,11 @@ class GPT2Runner:
         position = Tensor.input("position", (1,), dtype=np.int64)
         wte = Tensor.input("transformer.wte.weight", (config.vocab_size, config.embd_size), dtype=dtype)
         wpe = Tensor.input("transformer.wpe.weight", (config.context_length, config.embd_size), dtype=dtype)
-        embed_spec = _build_graph_spec((wte.embedding(token_ids) + wpe.embedding(position),), backend=self.backend)
+        embed_spec = _build_graph_spec(
+            (wte.embedding(token_ids) + wpe.embedding(position),),
+            backend=self.backend,
+            name="embed",
+        )
         self.embed_executable = _prepare_graph_with_backend(embed_spec, runtime=self.runtime, backend=self.backend)
         built.append(self.embed_executable)
 
@@ -472,6 +480,7 @@ class GPT2Runner:
             (block_hidden, block_key, block_value),
             backend=self.backend,
             limits=KernelLimits(max_complexity=self.max_complexity),
+            name="block",
         )
         try:
             constants = _constant_bindings(block_spec.schedule, block_spec.plan)
@@ -529,7 +538,9 @@ class GPT2Runner:
         norm.bias = ln_bias
         projection = Linear(config.embd_size, config.vocab_size, bias=False, dtype=dtype)
         projection.weight = lm_head_weight
-        head_spec = _build_graph_spec((projection(norm(head_hidden)),), backend=self.backend)
+        head_spec = _build_graph_spec(
+            (projection(norm(head_hidden)),), backend=self.backend, name="head"
+        )
         self.head_executable = _prepare_graph_with_backend(head_spec, runtime=self.runtime, backend=self.backend)
         built.append(self.head_executable)
 
@@ -653,16 +664,19 @@ class GPT2Runner:
 
     def _prefill_validated(self, values: np.ndarray) -> np.ndarray:
         logits: np.ndarray | None = None
-        for token in values:
+        total = len(values)
+        for index, token in enumerate(values, start=1):
             logits = self._step_validated(int(token))
+            progress("gpt2.generation.prefill", index, total)
         assert logits is not None
         return logits
 
     def prefill(self, token_ids: Sequence[int] | np.ndarray) -> np.ndarray:
         values = self._preflight_tokens(token_ids)
-        return self._prefill_validated(values)
+        with stage("gpt2.generation.prefill", total=len(values)):
+            return self._prefill_validated(values)
 
-    def generate(
+    def _generate(
         self,
         token_ids: Sequence[int] | np.ndarray,
         *,
@@ -679,9 +693,10 @@ class GPT2Runner:
         prompt = self._preflight_tokens(
             token_ids, reserved_future_steps=max_new_tokens
         )
-        logits = self._prefill_validated(prompt)
+        with stage("gpt2.generation.prefill", total=len(prompt)):
+            logits = self._prefill_validated(prompt)
         generated: list[int] = []
-        for _ in range(max_new_tokens):
+        for index in range(1, max_new_tokens + 1):
             token = _sample_validated_logits(
                 _validated_logits(logits[0]),
                 temperature=temperature_value,
@@ -690,7 +705,26 @@ class GPT2Runner:
             )
             generated.append(token)
             logits = self.step(token)
+            progress("gpt2.generation.decode", index, max_new_tokens)
         return np.concatenate((prompt, np.asarray(generated, dtype=np.int64)))
+
+    def generate(
+        self,
+        token_ids: Sequence[int] | np.ndarray,
+        *,
+        max_new_tokens: int,
+        temperature: float = 0.0,
+        top_k: int | None = None,
+        rng: np.random.Generator | None = None,
+    ) -> np.ndarray:
+        with stage("gpt2.generation", max_new_tokens=max_new_tokens):
+            return self._generate(
+                token_ids,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_k=top_k,
+                rng=rng,
+            )
 
     def close(self) -> None:
         if self._closed:
