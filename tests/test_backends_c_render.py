@@ -18,6 +18,7 @@ from backends.c.render import (
     C_STATUS_ASSERT,
     C_STATUS_BOUNDS,
     C_STATUS_CAST,
+    C_STATUS_DIVIDE_BY_ZERO,
     LINEAR_OP_RENDERERS,
     RenderedCKernel,
     render_c_kernel,
@@ -119,6 +120,8 @@ def test_simple_add_emits_no_unused_arithmetic_helpers() -> None:
     assert "f32_max(" not in source
     assert "float_to_i" not in source
     assert "floor_i64(" not in source
+    assert "int32_t status" not in source
+    assert "if (status != 0)" not in source
     assert "smol_" not in source and "SMOL_" not in source
 
 
@@ -138,6 +141,12 @@ def test_openmp_renderer_parallelizes_only_independently_proven_candidate() -> N
     assert "#pragma omp parallel for" in automatic.source
     assert "#include <omp.h>" in parallel.source
     assert "#include <omp.h>" in automatic.source
+    assert "const float *restrict in_0" in parallel.source
+    assert "float *restrict out_1" in parallel.source
+    assert "&status" not in parallel.source
+    assert "int32_t status" not in parallel.source
+    assert "if (status != 0)" not in parallel.source
+    assert "restrict" not in render_c_kernel(_constant_op(np.float32, ALUOp.ADD, 1.0, 2.0)).source
 
     instructions = list(linear.instructions)
     arithmetic = next(index for index, item in enumerate(instructions) if item.op is LinearOp.ALU)
@@ -391,6 +400,34 @@ def test_native_integer_widths_and_floor_edges(dtype, left, right, op, expected)
 
 
 @pytest.mark.skipif(CLANG is None, reason="requires clang")
+@pytest.mark.parametrize("op", [ALUOp.DIV, ALUOp.MOD])
+def test_native_integer_divide_and_modulo_zero_return_exact_status(op) -> None:
+    integer = ValueType(np.dtype("int64"))
+    instructions = [
+        LinearInstr(0, LinearOp.CONST, Result(0, integer), (), ConstAttrs(7)),
+        LinearInstr(1, LinearOp.CONST, Result(1, integer), (), ConstAttrs(0)),
+        LinearInstr(2, LinearOp.LOAD, Result(2, integer), (1,), LoadAttrs(9, BoundsPolicy.ERROR)),
+        LinearInstr(3, LinearOp.ALU, Result(3, integer), (0, 2), ALUAttrs(op)),
+        LinearInstr(4, LinearOp.CONST, Result(4, integer), (), ConstAttrs(0)),
+        LinearInstr(5, LinearOp.STORE, None, (4, 3), StoreAttrs(4, BoundsPolicy.ERROR)),
+    ]
+    rendered = render_c_kernel(
+        _kernel(
+            instructions,
+            inputs=(9,),
+            outputs=(4,),
+            proofs=(
+                LinearMemoryProof(2, 9, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),
+                LinearMemoryProof(5, 4, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),
+            ),
+        )
+    )
+    assert "int32_t status = STATUS_OK;" in rendered.source
+    assert rendered.source.count("if (status != 0) return status;") == 1
+    assert _compile_and_call(rendered, np.zeros(1, dtype=np.int64), np.zeros(1, dtype=np.int64)) == C_STATUS_DIVIDE_BY_ZERO
+
+
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
 def test_native_int64_boundary_literal_and_negation() -> None:
     minimum = -(1 << 63)
     rendered = render_c_kernel(_constant_op(np.int64, ALUOp.NEG, minimum))
@@ -489,6 +526,8 @@ def test_native_float_to_int_out_of_range_returns_stable_cast_status() -> None:
         )
     )
     output = np.zeros(1, dtype=np.int8)
+    assert "int32_t status = STATUS_OK;" in rendered.source
+    assert rendered.source.count("if (status != 0) return status;") == 1
     assert _compile_and_call(rendered, output) == C_STATUS_CAST
 
 

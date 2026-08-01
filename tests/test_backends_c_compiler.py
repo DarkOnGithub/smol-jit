@@ -48,12 +48,23 @@ def test_options_are_immutable_and_fast_math_is_a_bool() -> None:
 
 def test_fast_math_true_and_linux_shared_library_argv() -> None:
     argv = compiler.build_clang_argv(COptions(), compiler.ClangProbe("clang", "test", "native"), Path("kernel.c"), Path("kernel.so"))
+    assert COptions().optimization == "O3"
+    assert "-O3" in argv
     assert "-ffast-math" in argv
     assert "-fno-fast-math" not in argv
     assert argv[-1] == "-lm"
     assert "kernel.so" in argv
     assert not any(value.endswith(".dll") for value in argv)
     assert "-fopenmp" not in argv
+
+
+def test_optimization_override_is_preserved_in_argv() -> None:
+    options = COptions(optimization="O2")
+    argv = compiler.build_clang_argv(
+        options, compiler.ClangProbe("clang", "test", "native"), Path("kernel.c"), Path("kernel.so")
+    )
+    assert options.optimization == "O2"
+    assert "-O2" in argv and "-O3" not in argv
 
 
 def test_serial_argv_omits_openmp_linking() -> None:

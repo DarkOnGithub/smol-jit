@@ -75,7 +75,7 @@ class COptions:
     clang_path: str | None = None
     target: str | None = None
     fast_math: bool = True
-    optimization: str = "O2"
+    optimization: str = "O3"
     optimization_flags: tuple[str, ...] = ()
     diagnostic_flags: tuple[str, ...] = ()
     timeout: float = 30.0
@@ -86,7 +86,7 @@ class COptions:
         clang_path: str | None = None,
         target: str | None = None,
         fast_math: bool = True,
-        optimization: str = "O2",
+        optimization: str = "O3",
         optimization_flags: tuple[str, ...] = (),
         diagnostic_flags: tuple[str, ...] = (),
         timeout: float = 30.0,

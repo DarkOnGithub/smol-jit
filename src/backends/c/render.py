@@ -374,6 +374,7 @@ class _Renderer:
         self.parallelized = self.parallel_facts is not None
         self.producers: dict[int, LinearInstr] = {}
         self.constants: dict[int, object] = {}
+        self.status_uses = 0
         for instr in kernel.instructions:
             if instr.result is not None:
                 self.producers[instr.result.id] = instr
@@ -519,13 +520,20 @@ class _Renderer:
             return f"((uint8_t)(({expression}) != 0))"
         if source.kind == "f" and destination.kind == "i":
             bits = destination.itemsize * 8
+            self._status_helper(f"float_to_i{bits}")
             self._helper(f"float_to_i{bits}")
             return f"float_to_i{bits}((double)({expression}), &status)"
         if source.kind == "f" and destination.kind == "u":
             bits = destination.itemsize * 8
+            self._status_helper(f"float_to_u{bits}")
             self._helper(f"float_to_u{bits}")
             return f"float_to_u{bits}((double)({expression}), &status)"
         return f"(({_ctype(destination)})({expression}))"
+
+    def _status_helper(self, name: str) -> None:
+        if self.parallelized:
+            _cap(name, "parallel kernels cannot use mutable status")
+        self.status_uses += 1
 
     def _alu_expr(self, op: ALUOp, dtype: np.dtype, args: tuple[str, ...]) -> str:
         dtype = np.dtype(dtype)
@@ -535,9 +543,11 @@ class _Renderer:
                 if op in {ALUOp.DIV, ALUOp.MOD}:
                     if dtype.kind == "i":
                         name = "floor_i64" if op is ALUOp.DIV else "mod_i64"
+                        self._status_helper(name)
                         self._helper(name)
                         return f"(({ctype}){name}((int64_t)({args[0]}), (int64_t)({args[1]}), &status))"
                     name = "udiv_u64" if op is ALUOp.DIV else "umod_u64"
+                    self._status_helper(name)
                     self._helper(name)
                     return f"(({ctype}){name}((uint64_t)({args[0]}), (uint64_t)({args[1]}), &status))"
                 if op is ALUOp.NEG:
@@ -590,13 +600,13 @@ class _Renderer:
         role = "in" if input_buffer else "out"
         return f"{role}_{buffer_id}"
 
-    def _value_declaration(self, result: Result, expression: str) -> None:
+    def _value_declaration(self, result: Result, expression: str, *, check_status: bool = False) -> None:
         dtype = np.dtype(result.type.dtype)
         ctype = _scalar_type(result.type, "SSA")
         self.types[result.id] = dtype
         self.values[result.id] = f"v_{result.id}"
         self.line(f"{ctype} v_{result.id} = {expression};")
-        if not self.parallelized:
+        if check_status:
             self.line("if (status != 0) return status;")
 
     def render_instruction(self, instr: LinearInstr) -> None:
@@ -654,17 +664,21 @@ class _Renderer:
     def _render_cast(self, instr: LinearInstr) -> None:
         attrs = instr.attrs
         assert isinstance(attrs, CastAttrs) and instr.result is not None
+        status_before = self.status_uses
         self._value_declaration(
             instr.result,
             self._cast_expr(self._expr(instr.operands[0]), self._dtype(instr.operands[0]), attrs.dtype),
+            check_status=self.status_uses != status_before,
         )
 
     def _render_alu(self, instr: LinearInstr) -> None:
         attrs = instr.attrs
         assert isinstance(attrs, ALUAttrs) and instr.result is not None
+        status_before = self.status_uses
         self._value_declaration(
             instr.result,
             self._alu_expr(attrs.op, instr.result.type.dtype, tuple(self._expr(item) for item in instr.operands)),
+            check_status=self.status_uses != status_before,
         )
 
     def _render_compare(self, instr: LinearInstr) -> None:
@@ -762,8 +776,6 @@ class _Renderer:
                 emit_access()
         else:
             emit_access()
-            if load and not self.parallelized:
-                self.line("if (status != 0) return status;")
 
     def _render_load(self, instr: LinearInstr) -> None:
         attrs = instr.attrs
@@ -789,6 +801,7 @@ class _Renderer:
 
     def _render_reduce_update(self, instr: LinearInstr) -> None:
         assert instr.accumulator is not None
+        status_before = self.status_uses
         name = self.accumulators[instr.accumulator][0]
         source = self._dtype(instr.operands[0])
         init = self.reduce_defs[instr.accumulator]
@@ -797,14 +810,20 @@ class _Renderer:
         candidate = self._cast_expr(self._expr(instr.operands[0]), source, accumulator_dtype)
         op = ALUOp.ADD if init.attrs.op is ReduceOp.SUM else ALUOp.MAXIMUM
         self.line(f"{name} = {self._alu_expr(op, accumulator_dtype, (name, candidate))};")
-        self.line("if (status != 0) return status;")
+        if self.status_uses != status_before:
+            self.line("if (status != 0) return status;")
 
     def _render_reduce_final(self, instr: LinearInstr) -> None:
         assert instr.accumulator is not None and instr.result is not None
+        status_before = self.status_uses
         name = self.accumulators[instr.accumulator][0]
         init = self.reduce_defs[instr.accumulator]
         assert isinstance(init.attrs, ReduceInitAttrs)
-        self._value_declaration(instr.result, self._cast_expr(name, reduction_accumulator_dtype(init.attrs.value_type.dtype), instr.result.type.dtype))
+        self._value_declaration(
+            instr.result,
+            self._cast_expr(name, reduction_accumulator_dtype(init.attrs.value_type.dtype), instr.result.type.dtype),
+            check_status=self.status_uses != status_before,
+        )
 
     def _render_arg_reduce_init(self, instr: LinearInstr) -> None:
         attrs = instr.attrs
@@ -818,6 +837,7 @@ class _Renderer:
 
     def _render_arg_reduce_update(self, instr: LinearInstr) -> None:
         assert instr.accumulator is not None
+        status_before = self.status_uses
         value_name, index_name = self.accumulators[instr.accumulator]
         source = self._dtype(instr.operands[0])
         dtype = reduction_accumulator_dtype(source)
@@ -825,7 +845,8 @@ class _Renderer:
         with self.writer.block(f"if ({candidate} > {value_name})"):
             self.line(f"{value_name} = {candidate};")
             self.line(f"{index_name} = {self._expr(instr.operands[1])};")
-        self.line("if (status != 0) return status;")
+        if self.status_uses != status_before:
+            self.line("if (status != 0) return status;")
 
     def _render_arg_reduce_final(self, instr: LinearInstr) -> None:
         assert instr.accumulator is not None and instr.result is not None
@@ -852,7 +873,8 @@ class _Renderer:
             writer.helper(name, source)
         writer.line(f"int32_t {symbol}(void *const buffers[]) {{")
         writer.indent = 1
-        writer.line("int32_t status = STATUS_OK;")
+        if self.status_uses:
+            writer.line("int32_t status = STATUS_OK;")
         for buffer_ids, input_buffer, index_offset in (
             (self.kernel.input_buffer_ids, True, 0),
             (self.kernel.output_buffer_ids, False, len(self.kernel.input_buffer_ids)),
@@ -863,12 +885,13 @@ class _Renderer:
                     continue
                 storage = "_Float16" if dtype == F16 else _ctype(dtype)
                 qualifier = "const " if input_buffer else ""
+                restrict = "restrict " if self.parallelized else ""
                 name = self._buffer_name(buffer_id, input_buffer=input_buffer)
                 writer.line(
-                    f"{qualifier}{storage} *{name} = ({qualifier}{storage} *)buffers[{index_offset + index}];"
+                    f"{qualifier}{storage} *{restrict}{name} = ({qualifier}{storage} *)buffers[{index_offset + index}];"
                 )
         writer.extend(self.writer.lines)
-        writer.line("return status;")
+        writer.line("return status;" if self.status_uses else "return STATUS_OK;")
         writer.line("}")
         return writer.render()
 
