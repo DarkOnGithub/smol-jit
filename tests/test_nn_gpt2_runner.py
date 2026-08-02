@@ -88,6 +88,136 @@ def test_block_template_parameter_names_are_stable_and_layer_free() -> None:
     assert all(parameter.node.op.name == "INPUT" for _, parameter in block.named_parameters())
 
 
+def test_gpu_block_template_keeps_all_parameter_inputs_on_gpu() -> None:
+    block = Block(_config(), device="gpu")
+    _replace_parameter_inputs(block, np.dtype(np.float32), device="gpu")
+    assert all(parameter.device == "gpu" for _, parameter in block.named_parameters())
+
+
+def test_runner_rejects_incompatible_gpu_backend_before_binding() -> None:
+    class Backend:
+        device = "cpu"
+
+    class Runtime:
+        selected_device = "gpu"
+
+    model = GPT(_config(), device="gpu")
+    with pytest.raises(ValueError, match="backend device"):
+        GPT2Runner(model, device="gpu", backend=Backend(), runtime=Runtime())
+
+
+class _FakeGpuRuntime:
+    selected_device = "gpu"
+
+    def __init__(self, **kwargs: object) -> None:
+        self.kwargs = kwargs
+        self.clears = 0
+        self._torch = None
+
+    def clear(self) -> None:
+        self.clears += 1
+
+
+@pytest.mark.parametrize("error_checks", [False, True])
+def test_created_gpu_runtime_aligns_backend_error_checks_and_is_owned(
+    monkeypatch: pytest.MonkeyPatch, error_checks: bool
+) -> None:
+    import backends.triton.runtime as triton_runtime
+
+    created: list[_FakeGpuRuntime] = []
+
+    def create_runtime(**kwargs: object) -> _FakeGpuRuntime:
+        runtime = _FakeGpuRuntime(**kwargs)
+        created.append(runtime)
+        return runtime
+
+    class Backend:
+        device = "gpu"
+        options = SimpleNamespace(error_checks=error_checks)
+
+    monkeypatch.setattr(triton_runtime, "TorchCudaExecutionRuntime", create_runtime)
+    monkeypatch.setattr(GPT2Runner, "_initialize_gpu_storage", lambda self, _shape: None)
+    monkeypatch.setattr(GPT2Runner, "_compile_graphs", lambda self, _built: None)
+    runner = GPT2Runner(
+        GPT(_config(), device="gpu"), device="gpu", backend=Backend()
+    )
+    assert runner._owns_runtime is True
+    assert created[-1].kwargs == {"error_checks": error_checks}
+    runner.close()
+    assert created[-1].clears == 1
+    runner.close()
+
+
+@pytest.mark.parametrize("error_checks", [False, True])
+def test_default_triton_backend_runtime_policy_is_aligned_without_cuda(
+    monkeypatch: pytest.MonkeyPatch, error_checks: bool
+) -> None:
+    import backends.triton.runtime as triton_runtime
+    from backends import triton
+
+    class Backend:
+        device = "gpu"
+
+        def __init__(self, options: object) -> None:
+            self.options = options
+
+    created: list[_FakeGpuRuntime] = []
+
+    def create_runtime(**kwargs: object) -> _FakeGpuRuntime:
+        runtime = _FakeGpuRuntime(**kwargs)
+        created.append(runtime)
+        return runtime
+
+    monkeypatch.setattr(triton, "TritonBackend", Backend)
+    monkeypatch.setattr(triton_runtime, "TorchCudaExecutionRuntime", create_runtime)
+    monkeypatch.setattr(GPT2Runner, "_initialize_gpu_storage", lambda self, _shape: None)
+    monkeypatch.setattr(GPT2Runner, "_compile_graphs", lambda self, _built: None)
+    options = triton.TritonOptions(error_checks=error_checks)
+    runner = GPT2Runner(
+        GPT(_config(), device="gpu"),
+        device="gpu",
+        triton_options=options,
+    )
+    assert runner.backend.options.error_checks is error_checks
+    assert created[-1].kwargs == {"error_checks": error_checks}
+    runner.close()
+
+
+def test_injected_gpu_runtime_is_borrowed_on_close_and_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    injected = _FakeGpuRuntime()
+
+    class Backend:
+        device = "gpu"
+        options = SimpleNamespace(error_checks=False)
+
+    monkeypatch.setattr(GPT2Runner, "_initialize_gpu_storage", lambda self, _shape: None)
+    monkeypatch.setattr(GPT2Runner, "_compile_graphs", lambda self, _built: None)
+    runner = GPT2Runner(
+        GPT(_config(), device="gpu"),
+        device="gpu",
+        backend=Backend(),
+        runtime=injected,
+    )
+    assert runner._owns_runtime is False
+    runner.close()
+    assert injected.clears == 0
+
+    def fail_compile(self: GPT2Runner, _built: list[GraphExecutable]) -> None:
+        raise RuntimeError("synthetic compile failure")
+
+    monkeypatch.setattr(GPT2Runner, "_compile_graphs", fail_compile)
+    with pytest.raises(RuntimeError, match="synthetic compile"):
+        GPT2Runner(
+            GPT(_config(), device="gpu"),
+            device="gpu",
+            backend=Backend(),
+            runtime=injected,
+        )
+    assert injected.clears == 0
+
+
 def test_sampling_is_deterministic_and_validates_numerics() -> None:
     logits = np.asarray([0.0, 2.0, 1.0], dtype=np.float32)
     assert sample_logits(logits) == 1

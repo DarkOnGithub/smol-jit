@@ -12,7 +12,7 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -40,6 +40,12 @@ def _model_dtype(dtype: Any) -> np.dtype:
     if result not in (np.dtype(np.float16), np.dtype(np.float32)):
         raise ValueError("GPT-2 model dtype must be np.float16 or np.float32")
     return result
+
+
+def _validate_device(device: DeviceLike) -> DeviceLike:
+    if not isinstance(device, str) or device not in {"cpu", "gpu"}:
+        raise ValueError("device must be one of {'cpu', 'gpu'}")
+    return cast(DeviceLike, device)
 
 
 @dataclass
@@ -114,13 +120,17 @@ class GPTConfig:
 class CausalSelfAttention(Module):
     """GPT-2 attention which writes one dynamic row into fixed cache views."""
 
+    device: DeviceLike
+
     def __init__(self, config: GPTConfig, *, dtype: Any = np.float32, device: DeviceLike = "cpu") -> None:
         super().__init__()
+        device = _validate_device(device)
         self.num_heads = config.num_heads
         self.embd_size = config.embd_size
         self.head_dim = config.embd_size // config.num_heads
         self.context_length = config.context_length
         self.dtype = _model_dtype(dtype)
+        self.device = device
         self.c_attn = Linear(config.embd_size, 3 * config.embd_size, dtype=self.dtype, device=device)
         self.c_proj = Linear(config.embd_size, config.embd_size, dtype=self.dtype, device=device)
 
@@ -131,6 +141,8 @@ class CausalSelfAttention(Module):
         key_cache: Tensor,
         value_cache: Tensor,
     ) -> None:
+        if x.device != self.device:
+            raise ValueError(f"attention input must be on device {self.device!r}")
         if x.ndim != 2 or x.shape[-1] != self.embd_size:
             raise ValueError(
                 f"attention input must have shape (B, {self.embd_size}), got {x.shape}"
@@ -139,6 +151,8 @@ class CausalSelfAttention(Module):
             raise ValueError("position must be an int64 scalar or a tensor with shape (1,)")
         if position.dtype != np.dtype(np.int64):
             raise ValueError("position must have dtype np.int64")
+        if position.device != self.device:
+            raise ValueError(f"position must be on device {self.device!r}")
         batch = x.shape[0]
         expected = (batch, self.num_heads, self.context_length, self.head_dim)
         for name, cache in (("key", key_cache), ("value", value_cache)):
@@ -168,9 +182,7 @@ class CausalSelfAttention(Module):
         new_key = key.reshape((batch, self.num_heads, 1, self.head_dim))
         new_value = value.reshape((batch, self.num_heads, 1, self.head_dim))
 
-        positions = Tensor.arange(
-            self.context_length, dtype=np.int64, device=x.device
-        )
+        positions = Tensor.arange(self.context_length, dtype=np.int64, device=self.device)
         selector = positions.eq(position_vector).reshape(
             (1, 1, self.context_length, 1)
         )
@@ -195,22 +207,32 @@ class CausalSelfAttention(Module):
 class MLP(Module):
     """GPT-2 four-times-expanded MLP with tanh GELU."""
 
+    device: DeviceLike
+
     def __init__(self, config: GPTConfig, *, dtype: Any = np.float32, device: DeviceLike = "cpu") -> None:
         super().__init__()
+        device = _validate_device(device)
         model_dtype = _model_dtype(dtype)
+        self.device = device
         self.c_fc = Linear(config.embd_size, 4 * config.embd_size, dtype=model_dtype, device=device)
         self.c_proj = Linear(4 * config.embd_size, config.embd_size, dtype=model_dtype, device=device)
 
     def forward(self, x: Tensor) -> Tensor:
+        if x.device != self.device:
+            raise ValueError(f"input must be on device {self.device!r}")
         return self.c_proj(self.c_fc(x).gelu())
 
 
 class Block(Module):
     """One GPT-2 transformer block."""
 
+    device: DeviceLike
+
     def __init__(self, config: GPTConfig, *, dtype: Any = np.float32, device: DeviceLike = "cpu") -> None:
         super().__init__()
+        device = _validate_device(device)
         model_dtype = _model_dtype(dtype)
+        self.device = device
         self.ln_1 = LayerNorm(config.embd_size, dtype=model_dtype, device=device)
         self.attn = CausalSelfAttention(config, dtype=model_dtype, device=device)
         self.ln_2 = LayerNorm(config.embd_size, dtype=model_dtype, device=device)
@@ -223,6 +245,7 @@ class Block(Module):
         key_cache: Tensor,
         value_cache: Tensor,
     ) -> tuple[Tensor, Tensor, Tensor]:
+        self.attn._validate_inputs(x, position, key_cache, value_cache)
         attention, new_key, new_value = self.attn.forward_step(
             self.ln_1(x), position, key_cache, value_cache
         )
@@ -237,9 +260,13 @@ class Block(Module):
 class Transformer(Module):
     """GPT-2 embedding stack and transformer blocks."""
 
+    device: DeviceLike
+
     def __init__(self, config: GPTConfig, *, dtype: Any = np.float32, device: DeviceLike = "cpu") -> None:
         super().__init__()
+        device = _validate_device(device)
         model_dtype = _model_dtype(dtype)
+        self.device = device
         self.wte = Embedding(config.vocab_size, config.embd_size, dtype=model_dtype, device=device)
         self.wpe = Embedding(config.context_length, config.embd_size, dtype=model_dtype, device=device)
         self.h = ModuleList(
@@ -257,6 +284,10 @@ class Transformer(Module):
         key_cache: Sequence[Tensor],
         value_cache: Sequence[Tensor],
     ) -> tuple[Tensor, tuple[Tensor, ...], tuple[Tensor, ...]]:
+        if token_ids.device != self.device:
+            raise ValueError(f"token_ids must be on device {self.device!r}")
+        if position.device != self.device:
+            raise ValueError(f"position must be on device {self.device!r}")
         batch = token_ids.shape[0]
         position_vector = position if position.ndim == 1 else position.unsqueeze(0)
         x = self.wte(token_ids) + self.wpe(position_vector).expand((batch, self.embd_size))
@@ -274,6 +305,8 @@ class Transformer(Module):
 class GPT(Module):
     """A compile-reuse-oriented GPT-2 language-model graph."""
 
+    device: DeviceLike
+
     def __init__(
         self,
         config: GPTConfig,
@@ -284,10 +317,10 @@ class GPT(Module):
         super().__init__()
         if not isinstance(config, GPTConfig):
             raise TypeError("config must be a GPTConfig")
-        if device != "cpu":
-            raise ValueError("GPT-2 models currently support device='cpu' only")
+        device = _validate_device(device)
         self.config = config
         self.dtype = _model_dtype(dtype)
+        self.device = device
         self.transformer = Transformer(config, dtype=self.dtype, device=device)
         self.lm_head = Linear(config.embd_size, config.vocab_size, bias=False, dtype=self.dtype, device=device)
         # Keep the alias by identity: Module.load_state_dict also preserves it.
@@ -305,8 +338,8 @@ class GPT(Module):
             raise ValueError(f"token_ids must have shape (B,), got {token_ids.shape}")
         if token_ids.dtype != np.dtype(np.int64):
             raise ValueError("token_ids must have dtype np.int64")
-        if token_ids.device != "cpu":
-            raise ValueError("token_ids must be on device 'cpu'")
+        if token_ids.device != self.device:
+            raise ValueError(f"token_ids must be on device {self.device!r}")
         if position.ndim not in (0, 1) or (position.ndim == 1 and position.shape != (1,)):
             raise ValueError("position must be an int64 scalar or a tensor with shape (1,)")
         if position.dtype != np.dtype(np.int64):
@@ -331,7 +364,7 @@ class GPT(Module):
             if key.dtype != self.dtype or value.dtype != self.dtype:
                 raise ValueError(f"cache layer {layer} must use model dtype {self.dtype.name}")
             if key.device != token_ids.device or value.device != token_ids.device:
-                raise ValueError(f"cache layer {layer} must be on device 'cpu'")
+                raise ValueError(f"cache layer {layer} must be on device {self.device!r}")
 
     def forward_step(
         self,

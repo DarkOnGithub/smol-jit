@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -18,6 +18,12 @@ def _float_dtype(dtype: Any) -> np.dtype:
     if result not in (np.dtype(np.float16), np.dtype(np.float32)):
         raise ValueError("NN layer dtype must be np.float16 or np.float32")
     return result
+
+
+def _validate_device(device: DeviceLike) -> DeviceLike:
+    if not isinstance(device, str) or device not in {"cpu", "gpu"}:
+        raise ValueError("device must be one of {'cpu', 'gpu'}")
+    return cast(DeviceLike, device)
 
 
 def _normalized_shape(value: int | Sequence[int]) -> tuple[int, ...]:
@@ -42,14 +48,14 @@ class LayerNorm(Module):
         device: DeviceLike = "cpu",
     ) -> None:
         super().__init__()
-        if device != "cpu":
-            raise ValueError("NN layers currently support device='cpu' only")
+        device = _validate_device(device)
         if eps <= 0:
             raise ValueError("eps must be positive")
         if not isinstance(elementwise_affine, bool):
             raise TypeError("elementwise_affine must be a bool")
         self.normalized_shape = _normalized_shape(normalized_shape)
         self.eps = float(eps)
+        self.device = device
         dtype = _float_dtype(dtype)
         if elementwise_affine:
             self.weight = Tensor.tensor(
@@ -63,6 +69,8 @@ class LayerNorm(Module):
             self.bias = None
 
     def forward(self, input: Tensor) -> Tensor:
+        if input.device != self.device:
+            raise ValueError(f"input must be on device {self.device!r}")
         if input.shape[-len(self.normalized_shape) :] != self.normalized_shape:
             raise ValueError(
                 f"input trailing shape {input.shape} does not match {self.normalized_shape}"

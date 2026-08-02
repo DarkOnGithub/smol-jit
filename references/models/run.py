@@ -1,8 +1,9 @@
-"""Thin current-API command-line entrypoint for the C GPT-2 runner."""
+"""Thin current-API command-line entrypoint for the C/Triton GPT-2 runner."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from collections.abc import Sequence
@@ -11,7 +12,7 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_ROOT / "src"))
-from observability import observer_scope, stage  # noqa: E402
+from observability import observer_scope, stage
 
 
 class StderrObserver:
@@ -58,7 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dtype", choices=("float32", "float16"), default="float32")
     parser.add_argument("--max-complexity", type=int, default=100)
     parser.add_argument("--replay", choices=("auto", "off", "required"), default="auto")
-    parser.add_argument("--device", choices=("cpu",), default="cpu")
+    parser.add_argument("--device", choices=("cpu", "gpu"), default="cpu")
     parser.add_argument(
         "--no-progress",
         action="store_true",
@@ -151,6 +152,9 @@ def _run(args: argparse.Namespace) -> int:
             f"Generated {generated_count} tokens in {generation_seconds:.2f}s "
             f"({rate:.1f} tok/s)"
         )
+        if args.device == "gpu":
+            print("GPU diagnostics:")
+            print(json.dumps(runner.diagnostics, sort_keys=True))
     finally:
         runner.close()
     return 0

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -19,6 +19,12 @@ def _float_dtype(dtype: Any) -> np.dtype:
     if result not in (np.dtype(np.float16), np.dtype(np.float32)):
         raise ValueError("NN layer dtype must be np.float16 or np.float32")
     return result
+
+
+def _validate_device(device: DeviceLike) -> DeviceLike:
+    if not isinstance(device, str) or device not in {"cpu", "gpu"}:
+        raise ValueError("device must be one of {'cpu', 'gpu'}")
+    return cast(DeviceLike, device)
 
 
 def _zeros(shape: tuple[int, ...], dtype: np.dtype, device: DeviceLike) -> Tensor:
@@ -44,8 +50,7 @@ class Linear(Module):
         device: DeviceLike = "cpu",
     ) -> None:
         super().__init__()
-        if device != "cpu":
-            raise ValueError("NN layers currently support device='cpu' only")
+        device = _validate_device(device)
         in_features = _positive_int("in_features", in_features)
         out_features = _positive_int("out_features", out_features)
         dtype = _float_dtype(dtype)
@@ -53,12 +58,15 @@ class Linear(Module):
             raise TypeError("bias must be a bool")
         self.in_features = in_features
         self.out_features = out_features
+        self.device = device
         self.weight = normal(
             (out_features, in_features), mean=0.0, std=0.02, dtype=dtype, device=device
         )
         self.bias = _zeros((out_features,), dtype, device) if bias else None
 
     def forward(self, input: Tensor) -> Tensor:
+        if input.device != self.device:
+            raise ValueError(f"input must be on device {self.device!r}")
         return linear(input, self.weight, self.bias)
 
 
@@ -80,8 +88,7 @@ class Conv1D(Module):
         device: DeviceLike = "cpu",
     ) -> None:
         super().__init__()
-        if device != "cpu":
-            raise ValueError("NN layers currently support device='cpu' only")
+        device = _validate_device(device)
         in_features = _positive_int("in_features", in_features)
         out_features = _positive_int("out_features", out_features)
         dtype = _float_dtype(dtype)
@@ -89,11 +96,14 @@ class Conv1D(Module):
             raise TypeError("bias must be a bool")
         self.in_features = in_features
         self.out_features = out_features
+        self.device = device
         self.weight = normal(
             (in_features, out_features), mean=0.0, std=0.02, dtype=dtype, device=device
         )
         self.bias = _zeros((out_features,), dtype, device) if bias else None
 
     def forward(self, input: Tensor) -> Tensor:
+        if input.device != self.device:
+            raise ValueError(f"input must be on device {self.device!r}")
         result = input.matmul(self.weight)
         return result if self.bias is None else result + self.bias

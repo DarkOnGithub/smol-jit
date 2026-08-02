@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -18,6 +18,12 @@ def _float_dtype(dtype: Any) -> np.dtype:
     if result not in (np.dtype(np.float16), np.dtype(np.float32)):
         raise ValueError("NN layer dtype must be np.float16 or np.float32")
     return result
+
+
+def _validate_device(device: DeviceLike) -> DeviceLike:
+    if not isinstance(device, str) or device not in {"cpu", "gpu"}:
+        raise ValueError("device must be one of {'cpu', 'gpu'}")
+    return cast(DeviceLike, device)
 
 
 def _positive_int(name: str, value: int) -> int:
@@ -38,13 +44,13 @@ class Embedding(Module):
         device: DeviceLike = "cpu",
     ) -> None:
         super().__init__()
-        if device != "cpu":
-            raise ValueError("NN layers currently support device='cpu' only")
+        device = _validate_device(device)
         num_embeddings = _positive_int("num_embeddings", num_embeddings)
         embedding_dim = _positive_int("embedding_dim", embedding_dim)
         dtype = _float_dtype(dtype)
         self.num_embeddings = num_embeddings
         self.embedding_dim = embedding_dim
+        self.device = device
         self.weight = normal(
             (num_embeddings, embedding_dim),
             mean=0.0,
@@ -54,4 +60,6 @@ class Embedding(Module):
         )
 
     def forward(self, indices: Tensor) -> Tensor:
+        if indices.device != self.device:
+            raise ValueError(f"indices must be on device {self.device!r}")
         return self.weight.embedding(indices)

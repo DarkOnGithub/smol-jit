@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, Callable, cast
 
 import numpy as np
 import pytest
@@ -98,6 +99,39 @@ def test_layer_shapes_dtypes_and_orientations() -> None:
     x = Tensor.input("x", (2, 4), dtype=np.float32)
     assert linear_layer(x).shape == (2, 3)
     assert conv(x).shape == (2, 3)
+
+
+def test_layers_preserve_gpu_device_specs() -> None:
+    linear_layer = Linear(4, 3, device="gpu")
+    conv = Conv1D(4, 3, device="gpu")
+    embedding = Embedding(10, 6, device="gpu")
+    layer_norm = LayerNorm((4, 6), device="gpu")
+    x = Tensor.input("gpu_x", (2, 4), device="gpu")
+    ids = Tensor.input("gpu_ids", (2, 4), dtype=np.int64, device="gpu")
+
+    assert linear_layer.bias is not None
+    assert conv.bias is not None
+    assert linear_layer.weight.device == linear_layer.bias.device == "gpu"
+    assert conv.weight.device == conv.bias.device == "gpu"
+    assert embedding.weight.device == "gpu"
+    assert layer_norm.weight is not None
+    assert layer_norm.bias is not None
+    assert layer_norm.weight.device == layer_norm.bias.device == "gpu"
+    assert linear_layer(x).device == conv(x).device == "gpu"
+    assert layer_norm(embedding(ids)).device == "gpu"
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda: Linear(2, 2, device=cast(Any, "tpu")),
+        lambda: LayerNorm(2, device=cast(Any, "tpu")),
+        lambda: Embedding(2, 2, device=cast(Any, "tpu")),
+    ],
+)
+def test_layers_reject_devices_outside_cpu_and_gpu(factory: Callable[[], Any]) -> None:
+    with pytest.raises(ValueError, match=r"one of \{'cpu', 'gpu'\}"):
+        factory()
 
 
 def test_embedding_and_layer_norm() -> None:

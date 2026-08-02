@@ -208,8 +208,10 @@ def load_gpt2_pretrained(
     ``transformers`` is imported only when this optional external-loading API
     is called.  The pure ``load_gpt2_state_dict`` path has no such dependency.
     """
-    if device != "cpu":
-        raise ValueError("GPT-2 checkpoint loading currently supports device='cpu' only")
+    if not isinstance(device, str) or device not in {"cpu", "gpu"}:
+        raise ValueError(
+            f"invalid GPT-2 checkpoint device {device!r}; expected exactly 'cpu' or 'gpu'"
+        )
     model_dtype = _model_dtype(dtype)
     source = Path(checkpoint_or_model_id).expanduser()
     local = source.is_dir()

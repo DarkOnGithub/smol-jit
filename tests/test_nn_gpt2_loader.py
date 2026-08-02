@@ -167,5 +167,39 @@ def test_pretrained_wrapper_reads_local_config_and_lazily_maps_external_model(
 
     assert calls == [str(tmp_path)]
     assert loaded.config == GPTConfig.from_hf_config(config)
+    assert loaded.device == loaded.transformer.device == "cpu"
     assert loaded.transformer.wte.weight is loaded.lm_head.weight
     np.testing.assert_array_equal(_value(loaded, "transformer.wte.weight"), external_source["transformer.wte.weight"])
+    assert all(parameter.device == "cpu" for parameter in loaded.state_dict().values())
+
+
+def test_pretrained_wrapper_constructs_gpu_specs_from_synthetic_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = {"n_positions": 8, "vocab_size": 32, "n_layer": 2, "n_embd": 8, "n_head": 2}
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    external_source = _source_state(_model())
+
+    class FakeExternalModel:
+        config = types.SimpleNamespace(to_dict=lambda: config)
+
+        def state_dict(self) -> dict[str, np.ndarray]:
+            return external_source
+
+    class FakeExternalClass:
+        @classmethod
+        def from_pretrained(cls, name: str) -> FakeExternalModel:
+            return FakeExternalModel()
+
+    monkeypatch.setitem(sys.modules, "transformers", types.SimpleNamespace(GPT2LMHeadModel=FakeExternalClass))
+    loaded = load_gpt2_pretrained(tmp_path, device="gpu")
+
+    assert loaded.device == loaded.transformer.device == "gpu"
+    assert all(parameter.device == "gpu" for parameter in loaded.state_dict().values())
+    assert loaded.transformer.wte.weight is loaded.lm_head.weight
+    np.testing.assert_array_equal(_value(loaded, "transformer.wte.weight"), external_source["transformer.wte.weight"])
+
+
+def test_pretrained_wrapper_rejects_invalid_device() -> None:
+    with pytest.raises(ValueError, match="expected exactly 'cpu' or 'gpu'"):
+        load_gpt2_pretrained("gpt2", device="tpu")  # type: ignore[arg-type]
