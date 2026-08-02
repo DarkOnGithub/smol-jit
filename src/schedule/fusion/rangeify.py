@@ -506,6 +506,13 @@ def _propagate_fixpoint(
     for group_index, group in enumerate(groups):
         seen[group_index].update(id(demand.node) for demand in group.demands)
 
+    canonical_by_id = {
+        id(node): node for node in topological_order_outputs(canonical)
+    }
+    users_by_id = {
+        id(node): tuple(users)
+        for node, users in compute_users_outputs(canonical).items()
+    }
     group_ids: dict[int, set[int]] = {}
     while queue:
         group_index, demand = queue.popleft()
@@ -526,16 +533,19 @@ def _propagate_fixpoint(
     for node, ids in group_ids.items():
         if len(ids) < 2:
             continue
-        actual = next(
-            item.node
-            for group in groups
-            for item in group.demands
-            if id(item.node) == node
-        )
+        actual = canonical_by_id[node]
         if (
             is_source_node(actual)
             or any(actual is item for item in retained)
             or any(actual is item for item in requested_nodes)
+        ):
+            continue
+        direct_users = _unique_identity(users_by_id.get(node, ()))
+        if (
+            actual.op in ELEMENTWISE_OPS
+            and actual.op is not GraphOp.WHERE
+            and len(direct_users) == 1
+            and direct_users[0].op in {GraphOp.SUM, GraphOp.MAX, GraphOp.ARGMAX}
         ):
             continue
         added.append(actual)

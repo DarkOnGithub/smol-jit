@@ -315,6 +315,10 @@ def test_tiny_c_runner_reuses_block_program_and_matches_numpy() -> None:
     model.load_state_dict(state)
     runner = cast(Any, GPT2Runner(model, replay="off"))
     try:
+        assert runner.max_complexity == 100
+        assert runner.backend.options.fast_math is True
+        block_schedule = runner.block_executables[0].schedule
+        assert len(runner.block_executables[0].compiled) == len(block_schedule.kernels)
         assert runner.block_executables[0].program_set is runner.block_executables[1].program_set
         assert runner.block_executables[0].compiled is runner.block_executables[1].compiled
         assert runner.block_executables[0].executable._arena is not runner.block_executables[1].executable._arena

@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any, Self, cast
 
 import numpy as np
 
 from backends.backend import DeviceLike
-from graph.ops import GraphOp
+from graph.ops import SEMANTIC_ATTR, GraphOp, GraphSemantic
 
 from .dtypes import (
     DEFAULT_DTYPE,
@@ -18,14 +18,6 @@ from .dtypes import (
     normalize_dtype,
     promote_dtype,
 )
-from .shape import (
-    Shape,
-    broadcast_shapes,
-    normalize_axes,
-    normalize_shape,
-    reduction_shape,
-)
-from .shapetracker import ShapeTracker
 from .mixins import (
     CreationTensorMixin,
     ElementwiseTensorMixin,
@@ -35,6 +27,14 @@ from .mixins import (
     MovementTensorMixin,
     ReductionTensorMixin,
 )
+from .shape import (
+    Shape,
+    broadcast_shapes,
+    normalize_axes,
+    normalize_shape,
+    reduction_shape,
+)
+from .shapetracker import ShapeTracker
 
 
 def _normalize_device(value: object) -> DeviceLike:
@@ -85,11 +85,17 @@ class TensorNode:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "inputs", tuple(self.inputs))
+        attrs = dict(self.attrs)
+        semantic = attrs.get(SEMANTIC_ATTR)
+        if semantic is not None:
+            if semantic != GraphSemantic.NONLINEAR_ACTIVATION:
+                raise ValueError(f"unsupported graph semantic marker: {semantic!r}")
+            attrs[SEMANTIC_ATTR] = GraphSemantic.NONLINEAR_ACTIVATION
         object.__setattr__(
             self,
             "attrs",
             MappingProxyType(
-                {key: _freeze(value) for key, value in self.attrs.items()}
+                {key: _freeze(value) for key, value in attrs.items()}
             ),
         )
 
@@ -125,6 +131,15 @@ class Tensor(
     @classmethod
     def _wrap(cls, node: TensorNode) -> Self:
         return cls(node)
+
+    def _mark_semantic(self, semantic: GraphSemantic) -> Self:
+        """Return this root with one validated immutable graph marker."""
+        return type(self)._wrap(
+            replace(
+                self.node,
+                attrs={**self.node.attrs, SEMANTIC_ATTR: semantic},
+            )
+        )
 
     @property
     def shape(self) -> Shape:

@@ -1,9 +1,11 @@
 import pytest
 
 from core import Tensor
-from schedule import create_schedule
+from schedule import MaterializationReason, create_schedule
 from schedule.fusion.ir import ExprOp
-
+from schedule.fusion.lower import lower_rangeified
+from schedule.fusion.rangeify import rangeify
+from schedule.ir import Materialization
 
 SPECIALIZED_OP_NAMES = {
     "LOG1P",
@@ -64,6 +66,27 @@ def test_linear_bias_gelu_has_exactly_one_logical_reduction() -> None:
     ]
     assert len(reductions) == 1
     assert schedule.render().count("reduce(") == 1
+
+
+def test_forced_map_boundary_before_reduce_has_no_dead_singleton_group() -> None:
+    source = _float_input("forced_map_boundary", (2, 3))
+    mapped = source + 1
+    reduced = mapped.sum(1)
+    forced = Materialization(mapped.node, MaterializationReason.FUTURE_SIDE_EFFECT)
+
+    rangeified = rangeify(reduced.node, forced_materializations=(forced,))
+    lowered = lower_rangeified(rangeified)
+
+    assert tuple(item.node for item in rangeified.materializations) == (
+        reduced.node,
+        mapped.node,
+    )
+    assert all(group.demands for group in rangeified.kernel_groups)
+    assert [kernel.outputs for kernel in lowered.kernels] == [
+        (mapped.node,),
+        (reduced.node,),
+    ]
+    assert "reduce(sum" in lowered.kernels[-1].render()
 
 
 def test_mean_and_stable_softmax_keep_reductions_in_one_kernel() -> None:
@@ -136,7 +159,11 @@ def test_transformer_shaped_nested_attention_and_mlp_schedule() -> None:
     schedule = create_schedule(projected + mlp)
     schedule.validate()
 
-    assert len(schedule.kernels) == 1
+    assert any(
+        boundary.node.shape == (1, 4, 32)
+        and boundary.reason is MaterializationReason.INCOMPATIBLE_REDUCTION_SCOPE
+        for boundary in schedule.boundaries
+    )
     assert schedule.render().count("reduce(") >= 12
 
 

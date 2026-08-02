@@ -4,10 +4,11 @@ import pytest
 
 import core
 from core import Tensor
-from core.tensor.tensor import TensorSpec
 from core.tensor.shape import infer_reshape
 from core.tensor.shapetracker import ShapeTracker
-from graph.ops import GraphOp
+from core.tensor.tensor import TensorSpec
+from graph.canonicalize import canonicalize_graph_outputs
+from graph.ops import SEMANTIC_ATTR, GraphOp, GraphSemantic
 
 
 def ops(value: Tensor) -> list[GraphOp]:
@@ -127,6 +128,49 @@ def test_tanh_and_gelu_are_available_composites() -> None:
     assert {GraphOp.MAXIMUM, GraphOp.EXP, GraphOp.GE, GraphOp.WHERE} <= set(gelu_ops)
     assert GraphOp.CAST in gelu_ops
     assert GraphOp.MUL in gelu_ops
+
+
+@pytest.mark.parametrize("method", ["gelu", "relu", "sigmoid", "silu"])
+def test_supported_activation_marks_only_its_composite_root(method: str) -> None:
+    source = Tensor.input(f"marked_{method}", (2, 4))
+    result = getattr(source, method)()
+
+    marked = [
+        node
+        for node in result.topo_sort()
+        if node.node.attrs.get(SEMANTIC_ATTR) is GraphSemantic.NONLINEAR_ACTIVATION
+    ]
+    assert len(marked) == 1
+    assert marked[0].node is result.node
+
+    canonical = canonicalize_graph_outputs((result.node,))[0]
+    assert canonical.attrs.get(SEMANTIC_ATTR) is GraphSemantic.NONLINEAR_ACTIVATION
+    with pytest.raises(TypeError):
+        result.node.attrs[SEMANTIC_ATTR] = GraphSemantic.NONLINEAR_ACTIVATION
+
+
+def test_activation_marker_is_not_inferred_from_comparisons_or_leaked_by_cse() -> None:
+    source = Tensor.input("marker_comparison", (2, 4))
+    comparison = source.ge(0)
+    marked = source.sigmoid()
+    unmarked = source._sigmoid_unmarked()
+
+    assert SEMANTIC_ATTR not in comparison.node.attrs
+    canonical_marked, canonical_unmarked = canonicalize_graph_outputs(
+        (marked.node, unmarked.node)
+    )
+    assert canonical_marked is not canonical_unmarked
+    assert canonical_marked.attrs.get(SEMANTIC_ATTR) is GraphSemantic.NONLINEAR_ACTIVATION
+    assert SEMANTIC_ATTR not in canonical_unmarked.attrs
+    with pytest.raises(ValueError, match="unsupported graph semantic marker"):
+        Tensor._from_op(
+            GraphOp.ADD,
+            (source,),
+            shape=source.shape,
+            dtype=source.dtype,
+            device=source.device,
+            attrs={SEMANTIC_ATTR: "NOT_A_MARKER"},
+        )
 
 
 def test_operations_live_in_their_family_mixins() -> None:

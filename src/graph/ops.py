@@ -2,6 +2,14 @@ from __future__ import annotations
 
 from enum import Enum, auto
 
+SEMANTIC_ATTR = "semantic"
+
+
+class GraphSemantic(str, Enum):
+    """Validated semantic markers attached to graph composite roots."""
+
+    NONLINEAR_ACTIVATION = "NONLINEAR_ACTIVATION"
+
 
 class GraphOp(Enum):
     """Primitive lazy graph operations grouped by source, elementwise, movement, indexing, and reduction roles.

@@ -375,7 +375,7 @@ class GPT2Runner:
                             "GPT-2 runner requires clang; install clang or provide a backend"
                         ) from error
                     self.backend = CBackend(
-                        COptions(clang_path=clang, fast_math=False, replay=replay)
+                        COptions(clang_path=clang, fast_math=True, replay=replay)
                     )
                 if self.runtime is None:
                     self.runtime = CExecutionRuntime()

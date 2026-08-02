@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from graph.ops import GraphOp
+from graph.ops import GraphOp, GraphSemantic
 
 from ..dtypes import BOOL_DTYPE, DEFAULT_DTYPE, is_float_dtype, normalize_dtype
 
@@ -105,21 +105,30 @@ class ElementwiseTensorMixin:
 
     def relu(self: Tensor) -> Tensor:
         """Lower ReLU through MAXIMUM with zero."""
-        return self.maximum(0)
+        return self.maximum(0)._mark_semantic(GraphSemantic.NONLINEAR_ACTIVATION)
 
-    def sigmoid(self: Tensor) -> Tensor:
+    def _sigmoid_unmarked(self: Tensor) -> Tensor:
         """Lower sigmoid through negation, EXP, addition, and division."""
         return 1 / (1 + (-self).exp())
 
+    def sigmoid(self: Tensor) -> Tensor:
+        return self._sigmoid_unmarked()._mark_semantic(
+            GraphSemantic.NONLINEAR_ACTIVATION
+        )
+
     def silu(self: Tensor) -> Tensor:
         """Compute the SiLU composite ``x * sigmoid(x)``."""
-        return self * self.sigmoid()
+        return (self * self._sigmoid_unmarked())._mark_semantic(
+            GraphSemantic.NONLINEAR_ACTIVATION
+        )
 
     def gelu(self: Tensor) -> Tensor:
         """Compute the tanh-approximated GELU composite lazily."""
         cube = self * self * self
         inner = 0.7978845608028654 * (self + 0.044715 * cube)
-        return 0.5 * self * (1 + inner.tanh())
+        return (0.5 * self * (1 + inner.tanh()))._mark_semantic(
+            GraphSemantic.NONLINEAR_ACTIVATION
+        )
 
     def __bool__(self: Tensor) -> bool:
         raise TypeError("lazy Tensor truth value is ambiguous")

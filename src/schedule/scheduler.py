@@ -7,13 +7,13 @@ from typing import Any
 
 from backends.backend import BackendCapabilities
 from graph.canonicalize import canonicalize_graph_outputs, graph_cache_key_outputs
-from graph.ops import GraphOp
-from graph.traversal import topological_order_outputs
+from graph.ops import SEMANTIC_ATTR, GraphOp, GraphSemantic
+from graph.traversal import compute_users_outputs, topological_order_outputs
 from observability import progress, stage
 
+from .fusion.ir import RangeKernel
 from .fusion.lower import LoweringResult, lower_rangeified
 from .fusion.rangeify import KernelGroup, RangeifyResult, rangeify
-from .fusion.ir import RangeKernel
 from .ir import (
     KernelLimits,
     Materialization,
@@ -22,7 +22,6 @@ from .ir import (
     SymbolicBuffer,
     is_external_source_node,
 )
-
 
 _CACHE: dict[tuple[object, ...], Schedule] = {}
 _CACHE_HITS = 0
@@ -124,6 +123,206 @@ def _capability_forced(
                     {"feature": "compound_reductions"},
                     requested,
                 )
+    return forced
+
+
+_REDUCTION_OPS = frozenset({GraphOp.SUM, GraphOp.MAX, GraphOp.ARGMAX})
+_UNPROVEN_SCOPE_OPS = frozenset(
+    {
+        GraphOp.PERMUTE,
+        GraphOp.RESHAPE,
+        GraphOp.EXPAND,
+        GraphOp.SLICE,
+        GraphOp.CONCAT,
+        GraphOp.GATHER,
+    }
+)
+
+
+def _first_reduction_domains(
+    node: Any,
+    users: dict[Any, tuple[Any, ...]],
+) -> tuple[Any, ...]:
+    """Return the first reduction domains reached.
+
+    A reduction nested below another reduction is not automatically a fusion
+    error.  Compound reductions such as softmax deliberately rely on that
+    form, and the inner result is consumed by the next reduction in the same
+    domain.  Stopping at the first reduction keeps those compound reductions
+    intact while still exposing a reduction that is fed into a later reduction
+    domain.
+    """
+    reductions: list[Any] = []
+    queue = list(users.get(node, ()))
+    seen: set[int] = set()
+    while queue:
+        current = queue.pop(0)
+        identifier = id(current)
+        if identifier in seen:
+            continue
+        seen.add(identifier)
+        if current.op in _REDUCTION_OPS:
+            reductions.append(current)
+            continue
+        queue.extend(users.get(current, ()))
+    return tuple(reductions)
+
+
+def _activation_reaches_reduction(
+    node: Any,
+    domain: Any,
+    users: dict[Any, tuple[Any, ...]],
+) -> bool:
+    """Whether an activation occurs before one of the first reductions.
+
+    This deliberately stops at the first reduction on each path.  Thus the
+    MAX/SUM pair inside softmax remains a compound reduction, while a matmul
+    followed by GELU and another matmul exposes the producer that would
+    otherwise be recomputed in the second matmul's domain.
+    """
+    queue = [(user, False) for user in users.get(node, ())]
+    seen: set[tuple[int, bool]] = set()
+    while queue:
+        current, activated = queue.pop(0)
+        state = (id(current), activated)
+        if state in seen:
+            continue
+        seen.add(state)
+        if current.op in _REDUCTION_OPS:
+            if current is domain and activated:
+                return True
+            continue
+        activated = activated or (
+            current.attrs.get(SEMANTIC_ATTR)
+            is GraphSemantic.NONLINEAR_ACTIVATION
+        )
+        queue.extend((user, activated) for user in users.get(current, ()))
+    return False
+
+
+def _reduction_axes(node: Any) -> tuple[int, ...] | None:
+    if node.op not in _REDUCTION_OPS or len(node.inputs) != 1:
+        return None
+    raw_axes = node.attrs.get("axis")
+    if not isinstance(raw_axes, tuple) or not all(
+        isinstance(axis, int) and not isinstance(axis, bool) for axis in raw_axes
+    ):
+        return None
+    rank = len(node.inputs[0].shape)
+    axes = tuple(axis + rank if axis < 0 else axis for axis in raw_axes)
+    if any(axis < 0 or axis >= rank for axis in axes):
+        return None
+    return axes
+
+
+def _reduction_shape_is_valid(node: Any, axes: tuple[int, ...]) -> bool:
+    keepdims = node.attrs.get("keepdims")
+    if not isinstance(keepdims, bool):
+        return False
+    input_shape = node.inputs[0].shape
+    if keepdims:
+        expected = tuple(
+            1 if index in axes else size for index, size in enumerate(input_shape)
+        )
+    else:
+        expected = tuple(
+            size for index, size in enumerate(input_shape) if index not in axes
+        )
+    return expected == node.shape
+
+
+def _scope_paths_are_proven(producer: Any, consumer: Any) -> bool:
+    """Whether every producer-to-consumer path preserves coordinate meaning."""
+    stack = [(consumer, False)]
+    seen: set[tuple[int, bool]] = set()
+    found_path = False
+    while stack:
+        current, unproven = stack.pop()
+        state = (id(current), unproven)
+        if state in seen:
+            continue
+        seen.add(state)
+        if current is producer:
+            found_path = True
+            if unproven:
+                return False
+            continue
+        unproven = unproven or current.op in _UNPROVEN_SCOPE_OPS
+        stack.extend((child, unproven) for child in current.inputs)
+    return found_path
+
+
+def _reduction_scope_compatible(producer: Any, consumer: Any) -> bool:
+    """Prove that ``producer`` does not vary over ``consumer``'s reduction.
+
+    Reduction axes are mapped through the actual broadcast alignment between
+    the producer and the consumer's reduction input.  Equal output shapes are
+    insufficient: square chained matmuls have equal shapes but the producer's
+    output dimension is consumed as the later matmul's reduction dimension.
+    Missing axis or shape evidence is deliberately treated as incompatible.
+    """
+    if not _scope_paths_are_proven(producer, consumer):
+        return False
+    producer_axes = _reduction_axes(producer)
+    consumer_axes = _reduction_axes(consumer)
+    if (
+        producer_axes is None
+        or consumer_axes is None
+        or not _reduction_shape_is_valid(producer, producer_axes)
+        or not _reduction_shape_is_valid(consumer, consumer_axes)
+    ):
+        return False
+    reduction_input = consumer.inputs[0]
+    offset = len(reduction_input.shape) - len(producer.shape)
+    if offset < 0:
+        return False
+    for producer_size, input_size in zip(
+        producer.shape, reduction_input.shape[offset:], strict=True
+    ):
+        if producer_size not in (1, input_size):
+            return False
+    for axis in consumer_axes:
+        producer_axis = axis - offset
+        if producer_axis >= 0 and producer.shape[producer_axis] != 1:
+            return False
+    return True
+
+
+def _reuse_forced(
+    nodes: tuple[Any, ...], requested: tuple[Any, ...]
+) -> list[Materialization]:
+    """Retain reductions whose values cross an incompatible later domain.
+
+    Lowering a reduction directly inside another reduction domain makes
+    the producer run once per consumer-domain element.  That is useful for
+    compatible compound reductions, but is pathological for chains such as
+    ``matmul -> activation -> matmul``: the first matmul is recomputed for
+    every output of the second one.  The existing rangeifier then owns the
+    actual boundary and dependency construction.
+    """
+    users = compute_users_outputs(nodes)
+    forced: list[Materialization] = []
+    for node in nodes:
+        if node.op not in _REDUCTION_OPS or _contains_node(requested, node):
+            continue
+        domains = tuple(
+            domain
+            for domain in _first_reduction_domains(node, users)
+        )
+        if not any(
+            _activation_reaches_reduction(node, domain, users)
+            and not _reduction_scope_compatible(node, domain)
+            for domain in domains
+        ):
+            continue
+        direct_users = users.get(node, ())
+        forced.append(
+            Materialization(
+                node,
+                MaterializationReason.INCOMPATIBLE_REDUCTION_SCOPE,
+                consumer=direct_users[0] if len(direct_users) == 1 else None,
+            )
+        )
     return forced
 
 
@@ -322,6 +521,9 @@ def create_schedule(
         return _CACHE[cache_key]
 
     forced = _capability_forced(graph_nodes, capabilities, canonical)
+    for item in _reuse_forced(graph_nodes, canonical):
+        if not any(existing.node is item.node for existing in forced):
+            forced.append(item)
 
     while True:
         with stage("scheduler.rangeification"):
