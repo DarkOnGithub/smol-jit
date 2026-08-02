@@ -1196,6 +1196,8 @@ class _Renderer:
     def _render_reduce_init(self, instr: LinearInstr) -> None:
         attrs = instr.attrs
         assert isinstance(attrs, ReduceInitAttrs) and instr.accumulator is not None
+        if attrs.value_type.shape:
+            _cap(instr.op, "lane-shaped accumulator has no scalar C representation")
         dtype = reduction_accumulator_dtype(attrs.value_type.dtype)
         _check_dtype(dtype, instr.op.name)
         name = f"acc_{instr.accumulator}"
@@ -1238,6 +1240,8 @@ class _Renderer:
     def _render_arg_reduce_init(self, instr: LinearInstr) -> None:
         attrs = instr.attrs
         assert isinstance(attrs, ArgReduceInitAttrs) and instr.accumulator is not None
+        if attrs.value_type.shape or attrs.index_type.shape:
+            _cap(instr.op, "lane-shaped accumulator has no scalar C representation")
         dtype = reduction_accumulator_dtype(attrs.value_type.dtype)
         _check_dtype(dtype, instr.op.name)
         value_name, index_name = f"arg_{instr.accumulator}_value", f"arg_{instr.accumulator}_index"

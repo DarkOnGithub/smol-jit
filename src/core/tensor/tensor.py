@@ -280,7 +280,16 @@ class Tensor(
 
 def _where(condition: Any, x: Any, y: Any) -> Tensor:
     """Build a broadcasted conditional-select primitive."""
-    reference = x if isinstance(x, Tensor) else y if isinstance(y, Tensor) else None
+    branch_reference = x if isinstance(x, Tensor) else y if isinstance(y, Tensor) else None
+    reference = (
+        x
+        if isinstance(x, Tensor)
+        else y
+        if isinstance(y, Tensor)
+        else condition
+        if isinstance(condition, Tensor)
+        else None
+    )
     device: DeviceLike = reference.device if reference is not None else "cpu"
     cond = Tensor._ensure_tensor(condition, device=device)
     if not is_bool_dtype(cond.dtype):
@@ -288,12 +297,16 @@ def _where(condition: Any, x: Any, y: Any) -> Tensor:
     lhs = Tensor._ensure_tensor(
         x,
         device=device,
-        dtype=reference.dtype if reference is not None and is_scalar_value(x) else None,
+        dtype=branch_reference.dtype
+        if branch_reference is not None and is_scalar_value(x)
+        else None,
     )
     rhs = Tensor._ensure_tensor(
         y,
         device=device,
-        dtype=reference.dtype if reference is not None and is_scalar_value(y) else None,
+        dtype=branch_reference.dtype
+        if branch_reference is not None and is_scalar_value(y)
+        else None,
     )
     return Tensor._from_op(
         GraphOp.WHERE,

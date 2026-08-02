@@ -8,6 +8,8 @@ from typing import cast
 
 import numpy as np
 
+from core.tensor.dtypes import is_float_dtype
+
 from ...fusion.ir import ArgReduce as SourceArgReduce
 from ...fusion.ir import BoundsPolicy as SourceBoundsPolicy
 from ...fusion.ir import Expr as SourceExpr
@@ -373,9 +375,13 @@ class _Linearizer:
             (left, right),
             ALUAttrs(op),
         )
-        if divisor is not None and dtype.kind in "iu":
-            if isinstance(divisor, (int, np.integer)) and int(divisor) > 0:
-                self.modulo_divisors[result] = int(divisor)
+        if (
+            divisor is not None
+            and dtype.kind in "iu"
+            and isinstance(divisor, (int, np.integer))
+            and int(divisor) > 0
+        ):
+            self.modulo_divisors[result] = int(divisor)
         return result
 
     def _compare(self, op: CompareOp, left: int, right: int) -> int:
@@ -456,7 +462,7 @@ class _Linearizer:
         """
         metadata = statement.expression.arg
         if not isinstance(metadata, (SourceReduce, SourceArgReduce)):
-            raise ValueError("scheduled reduction has invalid source metadata")
+            raise TypeError("scheduled reduction has invalid source metadata")
         own_axes = set(statement.axis_ids)
         ranges: set[int] = set()
 
@@ -563,10 +569,7 @@ class _Linearizer:
             left = self._lower_expr(expression.inputs[0], active)
             right = self._lower_expr(expression.inputs[1], active)
             result = self._compare(_SOURCE_COMPARE[op], left, right)
-        elif op is ExprOp.CAST:
-            child = self._lower_expr(expression.inputs[0], active)
-            result = self._cast(child, expression.dtype)
-        elif op is ExprOp.REF:
+        elif op is ExprOp.CAST or op is ExprOp.REF:
             child = self._lower_expr(expression.inputs[0], active)
             result = self._cast(child, expression.dtype)
         elif op is ExprOp.SELECT:
@@ -910,7 +913,7 @@ class _Linearizer:
         return result
 
     def _arg_value_identity(self, dtype: np.dtype) -> ScalarLiteral:
-        if dtype.kind == "f":
+        if is_float_dtype(dtype):
             return float("-inf")
         if dtype.kind == "i":
             return int(np.iinfo(dtype).min)
@@ -932,6 +935,103 @@ class _Linearizer:
         if shape:
             fallback = self._broadcast(fallback, shape)
         return self._select(active, value, fallback, dtype)
+
+    def _reduction_open_shape(
+        self, expression: SourceExpr, reduction_axes: tuple[int, ...]
+    ) -> tuple[int, ...]:
+        """Return the one open lane shape carried by a serial reduction.
+
+        Serial reduction axes are opened as lexical loops below the init.  The
+        only dimensions which may remain in the accumulator are physical lane
+        axes already available at the reduction site.  Do not infer a shape
+        from arbitrary expression metadata: more than one independent lane
+        axis is deliberately rejected until the IR has a multi-axis lane
+        contract.
+        """
+        lane_axis_ids: set[int] = set()
+        hidden: set[int] = set()
+
+        def visit(value: SourceExpr, hidden_axes: set[int]) -> None:
+            if value.op is ExprOp.AXIS and isinstance(value.arg, SourceRange):
+                if value.arg.id in hidden_axes:
+                    return
+                binding = self.binding_by_range.get(value.arg.id)
+                if binding is None:
+                    raise ValueError(
+                        f"linearization has no binding for range r{value.arg.id}"
+                    )
+                # ``ComputeReduction.axis_ids`` are physical axis IDs, while
+                # source AXIS nodes carry logical range IDs.  They are not
+                # interchangeable (and can numerically collide).
+                if any(axis_id in reduction_axes for axis_id in binding.axis_ids):
+                    return
+                lane_axis_ids.update(
+                    axis_id
+                    for axis_id in binding.axis_ids
+                    if self.axis_by_id[axis_id].binding is AxisBinding.LANE
+                )
+                return
+            if value.op in {ExprOp.REDUCE, ExprOp.ARG_REDUCE}:
+                nested = value.arg
+                nested_ranges = (
+                    nested.ranges
+                    if isinstance(nested, (SourceReduce, SourceArgReduce))
+                    else ()
+                )
+                hidden_axes = hidden_axes | {range_.id for range_ in nested_ranges}
+            for child in value.inputs:
+                visit(child, hidden_axes)
+
+        visit(expression, hidden)
+        if len(lane_axis_ids) > 1:
+            raise ValueError(
+                "serial reduction has multiple open lane shapes; "
+                "multi-axis lane accumulators are unsupported"
+            )
+        if not lane_axis_ids:
+            return ()
+        axis_id = next(iter(lane_axis_ids))
+        extent = self.axis_by_id[axis_id].extent
+        if extent <= 0:
+            raise ValueError("serial reduction lane shape must be positive")
+        return (extent,)
+
+    def _reduction_lane_tail_mask(
+        self, expression: SourceExpr, reduction_axes: tuple[int, ...]
+    ) -> int | None:
+        """Build the inactive-lane predicate for a serial reduction update."""
+        lane_ranges: set[int] = set()
+        hidden: set[int] = set()
+
+        def visit(value: SourceExpr, hidden_ranges: set[int]) -> None:
+            if value.op is ExprOp.AXIS and isinstance(value.arg, SourceRange):
+                if value.arg.id in hidden_ranges:
+                    return
+                binding = self.binding_by_range.get(value.arg.id)
+                if binding is None:
+                    raise ValueError(
+                        f"linearization has no binding for range r{value.arg.id}"
+                    )
+                if any(axis_id in reduction_axes for axis_id in binding.axis_ids):
+                    return
+                if any(
+                    self.axis_by_id[axis_id].binding is AxisBinding.LANE
+                    for axis_id in binding.axis_ids
+                ):
+                    lane_ranges.add(value.arg.id)
+                return
+            if value.op in {ExprOp.REDUCE, ExprOp.ARG_REDUCE}:
+                nested = value.arg
+                if isinstance(nested, (SourceReduce, SourceArgReduce)):
+                    hidden_ranges = hidden_ranges | {range_.id for range_ in nested.ranges}
+            for child in value.inputs:
+                visit(child, hidden_ranges)
+
+        visit(expression, hidden)
+        mask: int | None = None
+        for range_id in sorted(lane_ranges):
+            mask = self._and(mask, self._range_tail_mask(range_id))
+        return mask
 
     def _expand_reduction(
         self, statement: ComputeReduction, active: int | None = None
@@ -976,13 +1076,20 @@ class _Linearizer:
                 return True
             if any(binding is not AxisBinding.SERIAL for binding in axis_bindings):
                 raise ValueError("mixed serial/lane reductions are not representable in Phase 2")
+            open_shape = self._reduction_open_shape(metadata.value, axis_ids)
+            lane_tail = self._reduction_lane_tail_mask(metadata.value, axis_ids)
             accumulator = self.next_accumulator_id
             self.next_accumulator_id += 1
             self._emit(
                 LinearOp.REDUCE_INIT,
                 None,
                 (),
-                ReduceInitAttrs(ReduceOp[metadata.op.name], ValueType(expression.dtype), identity, axis_ids),
+                ReduceInitAttrs(
+                    ReduceOp[metadata.op.name],
+                    ValueType(expression.dtype, open_shape),
+                    identity,
+                    axis_ids,
+                ),
                 accumulator,
             )
 
@@ -991,9 +1098,14 @@ class _Linearizer:
                     value = self._cast(
                         self._lower_expr(metadata.value, active), expression.dtype
                     )
-                    value = self._mask_reduction_value(value, active, identity, expression.dtype)
-                    if self.value_types[value].shape:
-                        raise ValueError("serial reduction update must be scalar")
+                    update_active = self._and(active, lane_tail)
+                    value = self._mask_reduction_value(
+                        value, update_active, identity, expression.dtype
+                    )
+                    if self.value_types[value].shape != open_shape:
+                        raise ValueError(
+                            "serial reduction update shape does not match its open lane shape"
+                        )
                     self._emit(LinearOp.REDUCE_UPDATE, None, (value,), NoAttrs(), accumulator)
                     return
                 frame = self._begin_loop(axis_ids[depth])
@@ -1004,7 +1116,7 @@ class _Linearizer:
             visit(0)
             result = self._emit(
                 LinearOp.REDUCE_FINAL,
-                ValueType(expression.dtype),
+                ValueType(expression.dtype, open_shape),
                 (),
                 NoAttrs(),
                 accumulator,
@@ -1042,10 +1154,12 @@ class _Linearizer:
                 return True
             if any(binding is not AxisBinding.SERIAL for binding in axis_bindings):
                 raise ValueError("mixed serial/lane arg reductions are not representable in Phase 2")
+            open_shape = self._reduction_open_shape(metadata.value, axis_ids)
+            lane_tail = self._reduction_lane_tail_mask(metadata.value, axis_ids)
             accumulator = self.next_accumulator_id
             self.next_accumulator_id += 1
-            value_type = ValueType(metadata.value.dtype)
-            index_type = ValueType(expression.dtype)
+            value_type = ValueType(metadata.value.dtype, open_shape)
+            index_type = ValueType(expression.dtype, open_shape)
             self._emit(
                 LinearOp.ARG_REDUCE_INIT,
                 None,
@@ -1064,15 +1178,20 @@ class _Linearizer:
             def visit(depth: int) -> None:
                 if depth == len(axis_ids):
                     value = self._lower_expr(metadata.value, active)
+                    update_active = self._and(active, lane_tail)
                     value = self._mask_reduction_value(
                         value,
-                        active,
+                        update_active,
                         self._arg_value_identity(metadata.value.dtype),
                         metadata.value.dtype,
                     )
-                    if self.value_types[value].shape:
-                        raise ValueError("serial arg reduction update must be scalar")
+                    if self.value_types[value].shape != open_shape:
+                        raise ValueError(
+                            "serial arg reduction update shape does not match its open lane shape"
+                        )
                     index = self._arg_index(axis_ids, expression.dtype)
+                    if open_shape:
+                        index = self._broadcast(index, open_shape)
                     self._emit(
                         LinearOp.ARG_REDUCE_UPDATE,
                         None,
@@ -1164,6 +1283,7 @@ class _Linearizer:
             self.scheduled.output_buffer_ids,
             len(program_axes),
             tuple(self.instructions),
+            tuple(axis.extent for axis in program_axes),
             tuple(self.memory_proofs),
         )
         result.validate()

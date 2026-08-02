@@ -8,6 +8,7 @@ from typing import Any, Final, cast
 
 import numpy as np
 
+from core.tensor.dtypes import is_numeric_dtype, normalize_dtype
 from core.validation import require_integer
 
 ValueId = int
@@ -32,7 +33,7 @@ def _dtype(value: object, name: str) -> np.dtype:
     if value is None:
         raise TypeError(f"{name} must be an explicit numpy dtype")
     try:
-        result = np.dtype(cast(Any, value))
+        result = normalize_dtype(cast(Any, value))
     except (TypeError, ValueError) as error:
         raise TypeError(f"{name} must be an explicit numpy dtype") from error
     return result
@@ -54,7 +55,7 @@ class ValueType:
 
     def __post_init__(self) -> None:
         dtype = _dtype(self.dtype, "value dtype")
-        if dtype.kind not in {"b", "i", "u", "f"}:
+        if not is_numeric_dtype(dtype):
             raise ValueError("value dtype must be boolean, integer, or floating point")
         object.__setattr__(self, "dtype", dtype)
         object.__setattr__(self, "shape", _shape(self.shape, "value shape"))
@@ -228,7 +229,10 @@ class CastAttrs(LinearAttrs):
     dtype: np.dtype
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "dtype", _dtype(self.dtype, "cast dtype"))
+        dtype = _dtype(self.dtype, "cast dtype")
+        if not is_numeric_dtype(dtype):
+            raise ValueError("cast dtype must be boolean, integer, or floating point")
+        object.__setattr__(self, "dtype", dtype)
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,13 +322,26 @@ class LinearKernelIR:
     output_buffer_ids: tuple[int, ...]
     program_rank: int
     instructions: tuple[LinearInstr, ...]
+    program_extents: tuple[int, ...] = ()
     memory_proofs: tuple[LinearMemoryProof, ...] = ()
 
     def __post_init__(self) -> None:
+        # Before program_extents was added, the fifth positional argument was
+        # memory_proofs.  Keep rank-zero positional fixtures source-compatible
+        # while exposing the new field in its required position.
+        if (
+            not self.memory_proofs
+            and isinstance(self.program_extents, tuple)
+            and self.program_extents
+            and all(type(item) is LinearMemoryProof for item in self.program_extents)
+        ):
+            object.__setattr__(self, "memory_proofs", self.program_extents)
+            object.__setattr__(self, "program_extents", ())
         object.__setattr__(self, "input_buffer_ids", _tuple_int(self.input_buffer_ids, "input buffer IDs"))
         object.__setattr__(self, "output_buffer_ids", _tuple_int(self.output_buffer_ids, "output buffer IDs"))
         _int(self.program_rank, "program_rank", non_negative=True)
         object.__setattr__(self, "instructions", tuple(self.instructions))
+        object.__setattr__(self, "program_extents", _tuple_int(self.program_extents, "program extents"))
         object.__setattr__(self, "memory_proofs", tuple(self.memory_proofs))
 
     def validate(self) -> None:

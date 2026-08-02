@@ -43,7 +43,7 @@ def render_linear_kernel(kernel: LinearKernelIR) -> str:
     """Render stable diagnostic text; this is neither C nor Triton syntax."""
     validate_linear_kernel(kernel)
     lines = [
-        f"linear kernel inputs=[{', '.join(map(str, kernel.input_buffer_ids))}] outputs=[{', '.join(map(str, kernel.output_buffer_ids))}] program_rank={kernel.program_rank}",
+        f"linear kernel inputs=[{', '.join(map(str, kernel.input_buffer_ids))}] outputs=[{', '.join(map(str, kernel.output_buffer_ids))}] program_rank={kernel.program_rank} program_extents={kernel.program_extents}",
     ]
     for instr in kernel.instructions:
         result = "" if instr.result is None else f"%{instr.result.id}:{_render_value(instr.result.type)} = "

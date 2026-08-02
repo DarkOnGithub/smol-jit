@@ -14,6 +14,7 @@ from execution import (
     Executable,
     InputRef,
     LaunchError,
+    NativeTiming,
     Synchronize,
     build_execution_plan,
     prepare,
@@ -88,6 +89,26 @@ class ReplayBackend(FakeBackend):
 
     def clear_replay(self, resource):
         self.replay_cleared.append(resource)
+        resource.clear()
+
+
+class BoundReplayBackend(FakeBackend):
+    def __init__(self, resource_count=1, *, events=None, fail=False):
+        super().__init__(resource_count)
+        self.bound = None
+        self.bound_replay = None
+        self.events = [] if events is None else events
+        self.fail = fail
+
+    def build_bound_replay(self, plan, compiled, runtime, arena, views, constants):
+        self.bound = (runtime, arena, dict(views), constants)
+        if self.fail:
+            raise RuntimeError("bound replay construction failed")
+        self.bound_replay = FakeReplay()
+        return self.bound_replay
+
+    def clear_replay(self, resource):
+        self.events.append("replay")
         resource.clear()
 
 
@@ -469,6 +490,91 @@ def test_run_profiled_bypasses_replay_and_reports_normal_launches() -> None:
     assert profile.mode == "per_kernel"
     assert profile.launch_count == 2
     assert len(runtime.launches) == 2
+    executable.clear()
+
+
+def test_bound_replay_is_built_after_bindings_and_bypasses_shared_dispatch() -> None:
+    schedule, memory_plan = _chain()
+    compiled = _compiled()
+    events = []
+    backend = BoundReplayBackend(2, events=events)
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    runtime = FakeRuntime()
+    executable = prepare(
+        plan, schedule=schedule, runtime=runtime, memory_plan=memory_plan,
+        compiled=compiled, backend=backend, constants=(),
+    )
+    assert backend.bound is not None
+    assert backend.bound[0] is runtime
+    assert backend.bound[1] is executable._arena
+    assert backend.bound[2] == executable._views
+    assert executable.replay_enabled
+
+    executable.run((FakeBuffer((4,), np.dtype("float32")),))
+    assert runtime.launches[0][0] is backend.bound_replay
+    assert len(runtime.launches) == 1
+    executable.clear()
+
+
+def test_bound_replay_failure_rolls_back_bound_storage_and_programs() -> None:
+    schedule, memory_plan = _chain()
+    compiled = _compiled()
+    backend = BoundReplayBackend(2, fail=True)
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    runtime = FakeRuntime()
+    with pytest.raises(RuntimeError, match="bound replay construction"):
+        prepare(
+            plan, schedule=schedule, runtime=runtime, memory_plan=memory_plan,
+            compiled=compiled, backend=backend, constants=(),
+        )
+    assert backend.bound is not None
+    assert len(runtime.freed) == 1
+    assert backend.cleared == ["program-0", "program-1"]
+
+
+def test_bound_replay_cleanup_precedes_arena_and_program_set_cleanup() -> None:
+    schedule, memory_plan = _chain()
+    compiled = _compiled()
+    events = []
+    backend = BoundReplayBackend(2, events=events)
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+
+    class OrderedRuntime(FakeRuntime):
+        def free_arena(self, arena):
+            events.append("arena")
+            super().free_arena(arena)
+
+    executable = prepare(
+        plan, schedule=schedule, runtime=OrderedRuntime(), memory_plan=memory_plan,
+        compiled=compiled, backend=backend, constants=(),
+    )
+    executable.clear()
+    assert events == ["replay", "arena"]
+    assert backend.cleared == ["program-0", "program-1"]
+
+
+def test_native_timing_hook_supplies_kernel_durations() -> None:
+    schedule, memory_plan = _chain()
+    compiled = _compiled()
+    backend = FakeBackend(2)
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+
+    class TimedRuntime(FakeRuntime):
+        def __init__(self):
+            super().__init__()
+            self.native_durations = iter((101, 202))
+
+        def launch_timed(self, program, args):
+            super().launch(program, args)
+            return NativeTiming((next(self.native_durations),), 1)
+
+    runtime = TimedRuntime()
+    executable = prepare(
+        plan, schedule=schedule, runtime=runtime, memory_plan=memory_plan,
+        compiled=compiled, backend=backend, constants=(),
+    )
+    _, profile = executable.run_profiled((FakeBuffer((4,), np.dtype("float32")),))
+    assert tuple(item.duration_ns for item in profile.kernel_ns) == (101, 202)
     executable.clear()
 
 

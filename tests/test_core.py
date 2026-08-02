@@ -4,6 +4,7 @@ import pytest
 
 import core
 from core import Tensor
+from core.tensor import where
 from core.tensor.shape import infer_reshape
 from core.tensor.shapetracker import ShapeTracker
 from core.tensor.tensor import TensorSpec
@@ -67,6 +68,47 @@ def test_broadcasting_and_comparisons() -> None:
     assert (left + right).shape == (2, 4, 3)
     assert (left < right).dtype.name == "bool"
     assert (left >= right).node.op is GraphOp.GE
+
+
+def test_where_scalar_branches_follow_tensor_condition_device() -> None:
+    condition = Tensor.input("gpu_condition", (2, 1), dtype="bool", device="gpu")
+    result = where(condition, 1.0, -1.0)
+
+    assert result.device == "gpu"
+    assert all(node.device == "gpu" for node in result.topo_sort())
+    assert tuple(node.node.op for node in result.topo_sort()).count(GraphOp.CONST) == 2
+
+    cpu_result = where(Tensor.input("cpu_condition", (2, 1), dtype="bool"), 1.0, -1.0)
+    assert cpu_result.device == "cpu"
+    assert all(node.device == "cpu" for node in cpu_result.topo_sort())
+
+
+def test_where_preserves_mixed_device_validation() -> None:
+    condition = Tensor.input("gpu_condition_mixed", (2,), dtype="bool", device="gpu")
+    cpu_branch = Tensor.input("cpu_branch", (2,))
+
+    with pytest.raises(ValueError, match="device"):
+        where(condition, cpu_branch, 0.0)
+    with pytest.raises(ValueError, match="device"):
+        where(condition, Tensor.input("gpu_branch", (2,), device="gpu"), cpu_branch)
+
+
+def test_tanh_and_gelu_keep_one_device_for_cpu_and_gpu_graphs() -> None:
+    cpu_value = Tensor.input("cpu_activation", (2, 4))
+    gpu_value = Tensor.input("gpu_activation", (2, 4), device="gpu")
+    cpu_tanh, gpu_tanh = cpu_value.tanh(), gpu_value.tanh()
+    cpu_gelu, gpu_gelu = cpu_value.gelu(), gpu_value.gelu()
+
+    assert all(node.device == "cpu" for node in cpu_tanh.topo_sort())
+    assert all(node.device == "gpu" for node in gpu_tanh.topo_sort())
+    assert all(node.device == "cpu" for node in cpu_gelu.topo_sort())
+    assert all(node.device == "gpu" for node in gpu_gelu.topo_sort())
+    assert [node.node.op for node in cpu_tanh.topo_sort()] == [
+        node.node.op for node in gpu_tanh.topo_sort()
+    ]
+    assert [node.node.op for node in cpu_gelu.topo_sort()] == [
+        node.node.op for node in gpu_gelu.topo_sort()
+    ]
 
 
 def test_matmul_and_softmax_are_primitive_composites() -> None:

@@ -60,7 +60,12 @@ CLANG = shutil.which("clang")
 
 def _kernel(instructions, *, inputs=(), outputs=(), rank=0, proofs=()):
     return LinearKernelIR(
-        tuple(inputs), tuple(outputs), rank, tuple(instructions), tuple(proofs)
+        tuple(inputs),
+        tuple(outputs),
+        rank,
+        tuple(instructions),
+        (1,) * rank,
+        tuple(proofs),
     )
 
 
@@ -334,6 +339,38 @@ def test_named_scalar_capability_rejections(op, attrs, result, rank, reason) -> 
         instructions = [LinearInstr(0, op, result, (), attrs)]
     with pytest.raises(CCapabilityError, match=reason):
         render_c_kernel(_kernel(instructions, rank=rank))
+
+
+@pytest.mark.parametrize("arg", [False, True])
+def test_c_defensively_rejects_shaped_reduction_accumulators(arg: bool) -> None:
+    scalar = ValueType(np.dtype("float32"))
+    lane = ValueType(np.dtype("float32"), (4,))
+    index = ValueType(np.dtype("int64"))
+    lane_index = ValueType(np.dtype("int64"), (4,))
+    if not arg:
+        instructions = (
+            LinearInstr(0, LinearOp.REDUCE_INIT, None, (), ReduceInitAttrs(ReduceOp.SUM, lane, 0.0, (7,)), 0),
+            LinearInstr(1, LinearOp.IOTA, Result(0, lane_index), (), IotaAttrs(0, 4)),
+            LinearInstr(2, LinearOp.CONST, Result(1, scalar), (), ConstAttrs(1.0)),
+            LinearInstr(3, LinearOp.BROADCAST, Result(2, lane), (1,), BroadcastAttrs((4,))),
+            LinearInstr(4, LinearOp.LOOP_BEGIN, Result(3, index), (), LoopBeginAttrs(7, 0, 1, 1)),
+            LinearInstr(5, LinearOp.REDUCE_UPDATE, None, (2,), NoAttrs(), 0),
+            LinearInstr(6, LinearOp.LOOP_END, None, (3,), NoAttrs()),
+            LinearInstr(7, LinearOp.REDUCE_FINAL, Result(4, lane), (), NoAttrs(), 0),
+        )
+    else:
+        instructions = (
+            LinearInstr(0, LinearOp.ARG_REDUCE_INIT, None, (), ArgReduceInitAttrs(lane, float("-inf"), lane_index, 0, TieBreak.FIRST, (7,)), 0),
+            LinearInstr(1, LinearOp.IOTA, Result(0, lane_index), (), IotaAttrs(0, 4)),
+            LinearInstr(2, LinearOp.CONST, Result(1, scalar), (), ConstAttrs(1.0)),
+            LinearInstr(3, LinearOp.BROADCAST, Result(2, lane), (1,), BroadcastAttrs((4,))),
+            LinearInstr(4, LinearOp.LOOP_BEGIN, Result(3, index), (), LoopBeginAttrs(7, 0, 1, 1)),
+            LinearInstr(5, LinearOp.ARG_REDUCE_UPDATE, None, (2, 0), NoAttrs(), 0),
+            LinearInstr(6, LinearOp.LOOP_END, None, (3,), NoAttrs()),
+            LinearInstr(7, LinearOp.ARG_REDUCE_FINAL, Result(4, lane_index), (), NoAttrs(), 0),
+        )
+    with pytest.raises(CCapabilityError, match="lane-shaped accumulator"):
+        render_c_kernel(_kernel(instructions))
 
 
 def test_all_linear_op_matrix_keys_are_explicit() -> None:

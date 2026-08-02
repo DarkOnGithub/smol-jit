@@ -10,6 +10,8 @@ from typing import Any, NoReturn, cast
 
 import numpy as np
 
+from core.tensor.dtypes import is_bfloat16_dtype, is_numeric_dtype
+
 from .schema import (
     ALU_RULES,
     OP_ATTRS,
@@ -117,6 +119,8 @@ def _product(values: tuple[int, ...] | list[int]) -> int:
 
 
 def _kind(dtype: np.dtype) -> str:
+    if is_bfloat16_dtype(dtype):
+        return "floating"
     return {"b": "boolean", "i": "integer", "u": "integer", "f": "floating"}.get(dtype.kind, "other")
 
 
@@ -187,7 +191,7 @@ def _operand(values: dict[int, tuple[ValueType, int]], value_id: int, name: str)
 def _validate_value_type(value_type: ValueType, name: str) -> None:
     if type(value_type) is not ValueType or not isinstance(value_type.dtype, np.dtype):
         _fail(f"{name} must be a ValueType")
-    if value_type.dtype.kind not in {"b", "i", "u", "f"}:
+    if not is_numeric_dtype(value_type.dtype):
         _fail(f"{name} dtype must be numeric")
     if not value_type.dtype.isnative and value_type.dtype.itemsize > 1:
         _fail(f"{name} dtype must use native byte order on {sys.byteorder}-endian host")
@@ -216,6 +220,10 @@ def validate_linear_kernel(kernel: LinearKernelIR) -> None:
         if len(set(ids)) != len(ids):
             _fail(f"duplicate {name} buffer ID")
     _int(kernel.program_rank, "program_rank", non_negative=True)
+    if len(kernel.program_extents) != kernel.program_rank:
+        _fail("program_extents must contain exactly program_rank entries")
+    if any(type(extent) is not int or extent <= 0 for extent in kernel.program_extents):
+        _fail("program_extents entries must be positive integers")
     if not isinstance(kernel.instructions, tuple) or any(not isinstance(item, LinearInstr) for item in kernel.instructions):
         raise TypeError("instructions must contain LinearInstr records")
     if any(type(item) is not LinearMemoryProof for item in kernel.memory_proofs):
@@ -285,6 +293,22 @@ def validate_linear_kernel(kernel: LinearKernelIR) -> None:
     open_loops: list[tuple[int, int, int]] = []  # axis, induction value, scope depth
     all_loop_positions: dict[int, list[int]] = {}
     accumulators: dict[int, _AccumulatorState] = {}
+
+    # A shaped serial accumulator is legal only when its shape is supplied by
+    # an already-open physical lane value.  IOTA is the closed IR witness for
+    # such a lane; serial loops and PROGRAM_ID values are scalar witnesses.
+    lane_shapes = {
+        instr.result.type.shape
+        for instr in kernel.instructions
+        if instr.op is LinearOp.IOTA
+        and instr.result is not None
+        and instr.result.type.shape
+    }
+    if len(lane_shapes) > 1:
+        _fail(
+            "Linear IR supports one distinct non-scalar IOTA lane shape; "
+            f"found {len(lane_shapes)}"
+        )
 
     # A pre-scan allows reduction attrs to name loops which occur later.
     for position, instr in enumerate(kernel.instructions):
@@ -474,7 +498,16 @@ def validate_linear_kernel(kernel: LinearKernelIR) -> None:
             if len(operand_types) != 1 or _kind(operand_types[0].dtype) != "boolean":
                 _fail("ASSERT condition must be boolean")
         elif instr.op in {LinearOp.REDUCE_INIT, LinearOp.ARG_REDUCE_INIT, LinearOp.REDUCE_UPDATE, LinearOp.ARG_REDUCE_UPDATE, LinearOp.REDUCE_FINAL, LinearOp.ARG_REDUCE_FINAL}:
-            _validate_lifecycle(instr, operand_types, result, open_loops, accumulators, all_loop_positions, position)
+            _validate_lifecycle(
+                instr,
+                operand_types,
+                result,
+                open_loops,
+                accumulators,
+                all_loop_positions,
+                position,
+                lane_shapes,
+            )
         elif instr.op is LinearOp.REDUCE_AXIS:
             attrs = instr.attrs
             assert isinstance(attrs, ReduceAxisAttrs)
@@ -814,6 +847,7 @@ def _validate_lifecycle(
     accumulators: dict[int, _AccumulatorState],
     loop_positions: dict[int, list[int]],
     position: int,
+    lane_shapes: set[tuple[int, ...]],
 ) -> None:
     op = instr.op
     acc = instr.accumulator
@@ -822,7 +856,12 @@ def _validate_lifecycle(
         attrs = instr.attrs
         if instr.operands or result is not None or not attrs.axis_ids or len(set(attrs.axis_ids)) != len(attrs.axis_ids):
             _fail("REDUCE_INIT has invalid operands, result, or axis_ids")
-        if type(attrs.op) is not ReduceOp or type(attrs.value_type) is not ValueType or attrs.value_type.shape or not _literal_ok(attrs.identity, attrs.value_type.dtype, exact=True):
+        if (
+            type(attrs.op) is not ReduceOp
+            or type(attrs.value_type) is not ValueType
+            or (attrs.value_type.shape and attrs.value_type.shape not in lane_shapes)
+            or not _literal_ok(attrs.identity, attrs.value_type.dtype, exact=True)
+        ):
             _fail("REDUCE_INIT has invalid state type or identity")
         assert acc is not None
         if any(axis not in loop_positions or not any(item > position for item in loop_positions[axis]) for axis in attrs.axis_ids):
@@ -838,7 +877,16 @@ def _validate_lifecycle(
         attrs = instr.attrs
         if instr.operands or result is not None or not attrs.axis_ids or len(set(attrs.axis_ids)) != len(attrs.axis_ids):
             _fail("ARG_REDUCE_INIT has invalid operands, result, or axis_ids")
-        if type(attrs.value_type) is not ValueType or type(attrs.index_type) is not ValueType or attrs.value_type.shape or attrs.index_type.shape or _kind(attrs.index_type.dtype) != "integer" or not _literal_ok(attrs.value_identity, attrs.value_type.dtype, exact=True) or not _literal_ok(attrs.index_identity, attrs.index_type.dtype, exact=True) or attrs.tie_break is not TieBreak.FIRST:
+        if (
+            type(attrs.value_type) is not ValueType
+            or type(attrs.index_type) is not ValueType
+            or attrs.value_type.shape != attrs.index_type.shape
+            or (attrs.value_type.shape and attrs.value_type.shape not in lane_shapes)
+            or _kind(attrs.index_type.dtype) != "integer"
+            or not _literal_ok(attrs.value_identity, attrs.value_type.dtype, exact=True)
+            or not _literal_ok(attrs.index_identity, attrs.index_type.dtype, exact=True)
+            or attrs.tie_break is not TieBreak.FIRST
+        ):
             _fail("ARG_REDUCE_INIT has invalid state types, identities, or tie break")
         assert acc is not None
         if any(axis not in loop_positions or not any(item > position for item in loop_positions[axis]) for axis in attrs.axis_ids):

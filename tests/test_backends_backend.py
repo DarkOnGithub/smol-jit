@@ -34,6 +34,7 @@ def test_common_backend_keeps_compile_and_resource_seams() -> None:
     with pytest.raises(NotImplementedError):
         backend.compile(object())  # type: ignore[arg-type]
     assert backend.validate_resource(object(), "cpu") is None
+    assert backend.build_bound_replay(object(), object(), object(), object(), {}, ()) is None
     assert backend.clear(object()) is None
 
 

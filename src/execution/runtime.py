@@ -561,6 +561,8 @@ class Executable:
         constants: tuple[object, ...],
         constant_sizes: tuple[int, ...],
         replay_arena_base: object | None = None,
+        local_replay_resource: object | None = None,
+        local_replay_reason: str | None = None,
     ) -> None:
         self._plan = plan
         self._schedule = schedule
@@ -577,9 +579,22 @@ class Executable:
         self._constants = constants
         self._constant_sizes = constant_sizes
         self._replay_arena_base = replay_arena_base
-        self._replay_resource = program_set.replay_resource
-        self._replay_reason = program_set.replay_reason
+        self._local_replay_resource = local_replay_resource
+        self._local_replay_reason = local_replay_reason
+        self._replay_resource = (
+            local_replay_resource
+            if local_replay_resource is not None
+            else program_set.replay_resource
+        )
+        self._replay_reason = (
+            None
+            if local_replay_resource is not None
+            else local_replay_reason
+            if local_replay_reason is not None
+            else program_set.replay_reason
+        )
         self._condition = threading.Condition()
+        self._replay_lock = threading.Lock()
         self._active_runs = 0
         self._placement_sizes = {
             placement.buffer_id: placement.size_bytes
@@ -626,6 +641,19 @@ class Executable:
             self._memory_plan.device,
             "inputs",
         )
+
+        if self._local_replay_resource is not None:
+            with self._replay_lock:
+                try:
+                    _required_callable(self._runtime, "launch")(
+                        self._local_replay_resource,
+                        tuple(inputs) + self._constants + (self._replay_arena_base,),
+                    )
+                except LaunchError as error:
+                    raise _contextual_launch_error(
+                        error, step=None, program=None, operation="replay"
+                    ) from error
+            return tuple(self._views[ref.logical_buffer_id] for ref in self._plan.outputs)
 
         if self._program_set.replay_resource is not None:
             with self._program_set.replay_dispatch():
@@ -731,10 +759,26 @@ class Executable:
                     args = tuple(resolve(ref) for ref in step.args)
                     launch_count += 1
                     kernel_started = time.perf_counter_ns()
-                    _required_callable(self._runtime, "launch")(
-                        self._programs[step.program_id].resource, args
-                    )
-                    timings.append(KernelTiming(step_index, step.program_id, time.perf_counter_ns() - kernel_started))
+                    program = self._programs[step.program_id].resource
+                    native_launcher = getattr(self._runtime, "launch_timed", None)
+                    if callable(native_launcher):
+                        observation = native_launcher(program, args)
+                        if type(observation) is not NativeTiming:
+                            raise TypeError(
+                                "runtime launch_timed(...) must return NativeTiming"
+                            )
+                        if (
+                            observation.completed_count != 1
+                            or len(observation.durations_ns) != 1
+                        ):
+                            raise ValueError(
+                                "runtime launch_timed(...) must report one completed kernel"
+                            )
+                        duration_ns = observation.durations_ns[0]
+                    else:
+                        _required_callable(self._runtime, "launch")(program, args)
+                        duration_ns = time.perf_counter_ns() - kernel_started
+                    timings.append(KernelTiming(step_index, step.program_id, duration_ns))
                 elif type(step) is BufferCopy:
                     source = resolve(step.source)
                     destination = resolve(step.destination)
@@ -861,12 +905,29 @@ class Executable:
             while self._active_runs:
                 self._condition.wait()
         first_error: Exception | None = None
+        # Bound replay is executable-owned.  It must be gone before any
+        # storage it captured is released; the shared program-set replay is
+        # deliberately left to PreparedProgramSet.
+        with self._replay_lock:
+            local_replay = self._local_replay_resource
+            self._local_replay_resource = None
+            if (
+                local_replay is not None
+                and local_replay is not self._program_set.replay_resource
+            ):
+                try:
+                    _clear_replay(self._backend, local_replay)
+                except Exception as error:  # noqa: BLE001 - replay cleanup is opaque
+                    first_error = error
         if self._arena_allocated:
             try:
                 _required_callable(self._runtime, "free_arena")(self._arena)
             except Exception as error:  # noqa: BLE001 - runtime cleanup errors are opaque
                 if first_error is None:
                     first_error = error
+        self._views.clear()
+        self._constants = ()
+        self._constant_sizes = ()
         try:
             self._program_set._release_reference()
         except Exception as error:  # noqa: BLE001 - backend cleanup errors are opaque
@@ -876,15 +937,13 @@ class Executable:
             # Release executable-owned references only after native resources
             # and arena storage have had their chance to clean up.  The plan
             # itself remains immutable and inspectable after clear.
-            self._views.clear()
-            self._constants = ()
-            self._constant_sizes = ()
             self._compiled = ()
             self._programs.clear()
             self._placement_sizes.clear()
             self._arena = None
             self._backend = None
             self._replay_resource = None
+            self._local_replay_reason = None
             self._replay_arena_base = None
         if first_error is not None:
             raise first_error
@@ -1016,6 +1075,8 @@ def _prepare(
     arena_allocated = False
     physical_arena: object = zero_arena
     views: dict[int, object] = {}
+    local_replay_resource: object | None = None
+    local_replay_reason: str | None = None
     try:
         selected_device = memory_plan.device
         constant_sizes = _validate_bindings(
@@ -1044,8 +1105,33 @@ def _prepare(
         prepared_constants = tuple(
             binder(constant) if callable(binder) else constant for constant in constants
         )
+        backend_object = program_set.backend
+        replay_options = getattr(backend_object, "options", None)
+        replay_mode = getattr(replay_options, "replay", None)
+        bound_builder = getattr(backend_object, "build_bound_replay", None)
+        bound_replay_enabled = callable(bound_builder) and replay_mode != "off"
+        if bound_replay_enabled:
+            try:
+                bound_result = cast(Callable[..., object], bound_builder)(
+                    plan,
+                    program_set.compiled,
+                    runtime,
+                    physical_arena,
+                    views,
+                    prepared_constants,
+                )
+                if isinstance(bound_result, ReplayBuild):
+                    local_replay_resource = bound_result.resource
+                    local_replay_reason = bound_result.reason
+                else:
+                    local_replay_resource = bound_result
+            except Exception as error:
+                if replay_mode == "auto":
+                    local_replay_reason = f"bound replay unavailable: {error}"
+                else:
+                    raise
         replay_arena_base = None
-        if program_set.replay_resource is not None:
+        if program_set.replay_resource is not None or local_replay_resource is not None:
             replay_arena_base = _typed_view(
                 runtime,
                 zero_arena if not memory_plan.arena.size_bytes else physical_arena,
@@ -1056,11 +1142,16 @@ def _prepare(
             plan, schedule, memory_plan, runtime, program_set,
             physical_arena, arena_allocated, views, prepared_constants,
             constant_sizes, replay_arena_base,
+            local_replay_resource, local_replay_reason,
         )
     except Exception:
+        if local_replay_resource is not None and local_replay_resource is not program_set.replay_resource:
+            with suppress(Exception):
+                _clear_replay(program_set.backend, local_replay_resource)
         if arena_allocated:
             with suppress(Exception):
                 _required_callable(runtime, "free_arena")(physical_arena)
+        views.clear()
         with suppress(Exception):
             program_set._release_reference()
         if owned_set:

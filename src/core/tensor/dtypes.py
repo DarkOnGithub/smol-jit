@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from typing import Any
 
+import ml_dtypes
 import numpy as np
 
 DType = np.dtype
 BOOL_DTYPE = np.dtype(np.bool_)
 DEFAULT_DTYPE = np.dtype(np.float32)
+BFLOAT16_DTYPE = np.dtype(ml_dtypes.bfloat16)
 
 
 def normalize_dtype(dtype: Any | None) -> np.dtype:
@@ -17,6 +19,8 @@ def normalize_dtype(dtype: Any | None) -> np.dtype:
         result = np.dtype(dtype)
     except (TypeError, ValueError) as error:
         raise ValueError(f"unsupported dtype: {dtype!r}") from error
+    if result == BFLOAT16_DTYPE:
+        return result
     if result.kind in {"O", "S", "U", "M", "m", "c", "V"}:
         raise ValueError(f"unsupported dtype: {dtype!r}")
     return result
@@ -27,6 +31,11 @@ def is_bool_dtype(dtype: Any) -> bool:
     return normalize_dtype(dtype) == BOOL_DTYPE
 
 
+def is_bfloat16_dtype(dtype: Any) -> bool:
+    """Return whether ``dtype`` is the canonical ml-dtypes bfloat16 dtype."""
+    return normalize_dtype(dtype) == BFLOAT16_DTYPE
+
+
 def is_integer_dtype(dtype: Any) -> bool:
     """Return whether ``dtype`` is an integer dtype."""
     return np.issubdtype(normalize_dtype(dtype), np.integer)
@@ -34,7 +43,8 @@ def is_integer_dtype(dtype: Any) -> bool:
 
 def is_float_dtype(dtype: Any) -> bool:
     """Return whether ``dtype`` is a floating-point dtype."""
-    return np.issubdtype(normalize_dtype(dtype), np.floating)
+    result = normalize_dtype(dtype)
+    return is_bfloat16_dtype(result) or np.issubdtype(result, np.floating)
 
 
 def is_numeric_dtype(dtype: Any) -> bool:

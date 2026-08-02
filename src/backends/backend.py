@@ -109,6 +109,25 @@ class Backend(ABC):
         """Optionally construct one backend replay resource for an execution plan."""
         return None
 
+    def build_bound_replay(
+        self,
+        plan: object,
+        compiled: object,
+        runtime: object,
+        arena: object,
+        views: dict[int, object],
+        constants: tuple[object, ...],
+    ) -> object | None:
+        """Optionally construct replay using one executable's bound storage.
+
+        Unlike :meth:`build_replay`, a result from this hook is owned by the
+        resulting executable.  The common runtime treats the result as opaque
+        (or as an ``execution.replay.ReplayBuild`` value) and releases it with
+        ``clear_replay``; compiled resources and the prepare-time replay remain
+        owned by :class:`PreparedProgramSet`.
+        """
+        return None
+
     def clear_replay(self, resource: object) -> None:
         """Release an optional replay resource; the base backend owns nothing."""
         clearer = getattr(resource, "clear", None)
