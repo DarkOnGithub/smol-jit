@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import numpy as np
 import pytest
-
-from core import Tensor
-from schedule.fusion.ir import Reduce
-
 from _schedule_kernel_helpers import schedule_one, scheduled, single_kernel
 
+from core import Tensor
+from nn.models.gpt2 import Block, GPTConfig
+from schedule import create_schedule
+from schedule.fusion.ir import Expr, ExprOp, Range, RangeKernel, RangeKind, Reduce
+from schedule.kernel.linear import LinearOp, ReduceInitAttrs, linearize
 
 triton_schedule = pytest.importorskip("backends.triton.schedule")
 TritonSchedulePolicy = triton_schedule.TritonSchedulePolicy
@@ -51,20 +55,128 @@ def test_triton_policy_requires_tail_mask_for_non_divisible_extent() -> None:
     assert binding.needs_mask is True
 
 
-def test_triton_leaves_other_ranges_and_reductions_serial() -> None:
+def test_triton_reduction_program_axis_covers_odd_output_extent_exactly() -> None:
+    source = Tensor.input("triton_reduction_odd", (5, 10), dtype="float32")
+    kernel = single_kernel(source.sum(1))
+    ir = schedule_one(kernel, TritonSchedulePolicy(block_size=4))
+    scheduled.validate_scheduled_kernel(ir)
+
+    binding = _binding_for(ir, kernel.loop_ranges[0].id)
+    assert [axis.binding for axis in ir.axes] == [
+        scheduled.AxisBinding.PROGRAM,
+        scheduled.AxisBinding.LANE,
+        scheduled.AxisBinding.SERIAL,
+    ]
+    assert ir.axes[0].extent == 2
+    assert ir.axes[1].extent == 4
+    assert binding.axis_ids == (ir.axes[0].id, ir.axes[1].id)
+    assert binding.strides == (4, 1)
+    assert binding.needs_mask is True
+
+
+def test_triton_reduction_detection_is_value_expression_specific() -> None:
+    source = Tensor.input("triton_unrelated_reduction", (5, 10), dtype="float32")
+    kernel = single_kernel(source + source.sum())
+    ir = schedule_one(kernel, TritonSchedulePolicy(block_size=4))
+    scheduled.validate_scheduled_kernel(ir)
+
+    output_range = kernel.loop_ranges[-1]
+    binding = _binding_for(ir, output_range.id)
+    assert binding.axis_ids == (ir.axes[-4].id, ir.axes[-3].id)
+    assert binding.strides == (4, 1)
+    assert binding.needs_mask is True
+
+
+def test_triton_multiple_reductions_keep_all_reduction_axes_serial() -> None:
+    left = Tensor.input("triton_multiple_left", (5, 10), dtype="float32")
+    right = Tensor.input("triton_multiple_right", (5, 10), dtype="float32")
+    kernel = single_kernel(left.sum(1) + right.sum(1))
+    ir = schedule_one(kernel, TritonSchedulePolicy(block_size=4))
+    scheduled.validate_scheduled_kernel(ir)
+
+    assert ir.axes[0].binding is scheduled.AxisBinding.PROGRAM
+    assert ir.axes[0].extent == 2
+    assert ir.axes[1].binding is scheduled.AxisBinding.LANE
+    assert all(axis.binding is scheduled.AxisBinding.SERIAL for axis in ir.axes[2:])
+
+
+def test_tiny_gpu_gpt2_block_schedules_and_linearizes_all_kernels() -> None:
+    config = GPTConfig(
+        vocab_size=32,
+        context_length=8,
+        num_layers=1,
+        embd_size=8,
+        num_heads=2,
+    )
+    block = Block(config, device="gpu")
+    hidden = Tensor.input("triton_gpt_hidden", (1, 8), dtype="float32", device="gpu")
+    position = Tensor.input("triton_gpt_position", (1,), dtype="int64", device="gpu")
+    key_cache = Tensor.input("triton_gpt_key_cache", (1, 2, 8, 4), dtype="float32", device="gpu")
+    value_cache = Tensor.input("triton_gpt_value_cache", (1, 2, 8, 4), dtype="float32", device="gpu")
+    output = block.forward_step(hidden, position, key_cache, value_cache)[0]
+    schedule = create_schedule(output, use_cache=False)
+    schedule.validate()
+
+    assert schedule.kernels
+    affected = 0
+    for kernel in schedule.kernels:
+        planned = schedule_one(kernel, TritonSchedulePolicy(block_size=128))
+        planned.validate()
+        linear = linearize(planned)
+        reduction_kernel = "reduce(" in kernel.render()
+        has_program = any(axis.binding is scheduled.AxisBinding.PROGRAM for axis in planned.axes)
+        has_lane = any(axis.binding is scheduled.AxisBinding.LANE for axis in planned.axes)
+        if reduction_kernel and has_program:
+            affected += 1
+            assert has_lane is True
+            assert any(
+                instruction.op is LinearOp.REDUCE_INIT
+                and isinstance(instruction.attrs, ReduceInitAttrs)
+                and instruction.attrs.value_type.shape == (128,)
+                for instruction in linear.instructions
+            )
+            program_axis = next(axis for axis in planned.axes if axis.binding is scheduled.AxisBinding.PROGRAM)
+            assert program_axis.extent > 0
+            assert any(
+                binding.axis_ids[:1] == (program_axis.id,)
+                and len(binding.axis_ids) == 2
+                and binding.strides[-1] == 1
+                for binding in planned.bindings
+            )
+    assert affected > 0
+
+
+def test_triton_uses_program_and_lane_for_reduction_output_coordinates() -> None:
     source = Tensor.input("triton_reduction", (3, 10), dtype="float32")
     kernel = single_kernel(source.sum(1))
     ir = schedule_one(kernel, TritonSchedulePolicy(block_size=4))
     scheduled.validate_scheduled_kernel(ir)
     bindings = {binding.range_id: binding for binding in ir.bindings}
-    assert bindings[kernel.loop_ranges[0].id].axis_ids == (ir.axes[0].id, ir.axes[1].id)
+    output_binding = bindings[kernel.loop_ranges[0].id]
+    assert output_binding.axis_ids == (ir.axes[0].id, ir.axes[1].id)
+    assert output_binding.strides == (4, 1)
+    assert output_binding.needs_mask is True
     metadata = kernel.stores[0].value.arg
     assert isinstance(metadata, Reduce)
     reduction_range = metadata.ranges[0]
     assert bindings[reduction_range.id].axis_ids == (ir.axes[2].id,)
     assert ir.axes[0].binding is scheduled.AxisBinding.PROGRAM
+    assert ir.axes[0].extent == 1
     assert ir.axes[1].binding is scheduled.AxisBinding.LANE
     assert ir.axes[2].binding is scheduled.AxisBinding.SERIAL
+
+
+def test_unrepresentable_target_shape_is_marked_for_serial_baseline_fallback() -> None:
+    # A validated Reduce cannot reuse a LOOP range as its reduction range, so
+    # exercise the closed-policy helper directly with adversarial metadata.
+    target = Range(0, 4, RangeKind.LOOP)
+    reduction = Expr(
+        ExprOp.REDUCE,
+        np.dtype("float32"),
+        arg=SimpleNamespace(ranges=(target,)),
+    )
+    kernel = RangeKernel((target,), (), (), (), (reduction,))
+    assert triton_schedule._target_has_unrepresentable_reduction_shape(kernel, target.id)
 
 
 @pytest.mark.parametrize(
@@ -80,6 +192,15 @@ def test_triton_scalar_and_zero_rank_use_serial_fallback(value) -> None:
     assert all(axis.binding not in {scheduled.AxisBinding.PROGRAM, scheduled.AxisBinding.LANE} for axis in ir.axes)
     assert ir.bindings == ()
     assert len(ir.output_buffer_ids) == len(kernel.outputs)
+
+
+def test_triton_full_reduction_keeps_the_serial_baseline() -> None:
+    source = Tensor.input("triton_full_reduction", (5, 10), dtype="float32")
+    kernel = single_kernel(source.sum())
+    ir = schedule_one(kernel, TritonSchedulePolicy(block_size=4))
+    scheduled.validate_scheduled_kernel(ir)
+    assert all(axis.binding is scheduled.AxisBinding.SERIAL for axis in ir.axes)
+    assert all(axis.binding not in {scheduled.AxisBinding.PROGRAM, scheduled.AxisBinding.LANE} for axis in ir.axes)
 
 
 def test_triton_block_size_is_validated_and_source_exprs_remain_unchanged() -> None:

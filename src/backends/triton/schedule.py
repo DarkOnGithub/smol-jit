@@ -38,6 +38,50 @@ def _eligible_output_range(kernel: RangeKernel) -> int | None:
     return None
 
 
+def _reduction_values(kernel: RangeKernel) -> tuple[Expr, ...]:
+    """Discover reductions in stable DAG identity order without importing scheduling."""
+    roots = tuple(kernel.values) + tuple(
+        root
+        for store in kernel.stores
+        for root in (store.value, *store.indices)
+    )
+    seen: set[int] = set()
+    reductions: list[Expr] = []
+
+    def visit(expression: Expr) -> None:
+        identity = id(expression)
+        if identity in seen:
+            return
+        seen.add(identity)
+        if expression.op in {ExprOp.REDUCE, ExprOp.ARG_REDUCE}:
+            reductions.append(expression)
+        for child in expression.inputs:
+            visit(child)
+
+    for root in roots:
+        visit(root)
+    return tuple(reductions)
+
+
+def _target_has_unrepresentable_reduction_shape(
+    kernel: RangeKernel, target_range_id: int
+) -> bool:
+    """Conservatively identify reductions which cannot keep one open lane.
+
+    Stage B supports a serial reduction over K with one non-reduced output
+    lane.  A target which is itself one of a reduction's logical axes would
+    require a mixed SERIAL/LANE reduction, which is intentionally rejected by
+    the common linear lowering.  Other ordinary GPT/output reductions are
+    representable and must not use the old PROGRAM-only plan.
+    """
+    for reduction in _reduction_values(kernel):
+        metadata = reduction.arg
+        ranges = getattr(metadata, "ranges", ())
+        if target_range_id in {range_.id for range_ in ranges}:
+            return True
+    return False
+
+
 @dataclass(frozen=True, slots=True)
 class TritonSchedulePolicy:
     """Minimal fixed-block Triton policy.
@@ -90,6 +134,14 @@ class TritonSchedulePolicy:
             return baseline
 
         extent = target_binding.extent
+        if extent <= 0:
+            return baseline
+        # A target which is itself a reduction axis cannot be safely blocked:
+        # PROGRAM binding would leave that reduction axis in an invalid
+        # partially-vectorized plan.  The common serial baseline is the only
+        # honest fallback.  Ordinary output reductions use PROGRAM+LANE.
+        if _target_has_unrepresentable_reduction_shape(kernel, target_range_id):
+            return baseline
         program_extent = (extent + self.block_size - 1) // self.block_size
 
         # Renumber in physical outer-to-inner order.  This leaves IDs compact

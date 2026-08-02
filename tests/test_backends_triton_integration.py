@@ -1,0 +1,362 @@
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from _schedule_kernel_helpers import schedule_one, single_kernel
+
+from backends.triton import (
+    TorchCudaExecutionRuntime,
+    TritonBackend,
+    TritonOptions,
+)
+from backends.triton.schedule import TritonSchedulePolicy
+from core import Tensor
+from execution import (
+    build_execution_plan,
+    compile_schedule,
+    prepare,
+    prepare_program_set,
+)
+from execution.errors import LaunchError
+from execution.ir import (
+    CompiledProgram,
+    CompiledProgramManifest,
+    ExecutionPlan,
+    KernelCall,
+)
+from execution.replay import ReplayUnavailable
+from schedule import create_schedule, plan_memory
+from schedule.kernel.linear import (
+    ConstAttrs,
+    LinearInstr,
+    LinearKernelIR,
+    LinearOp,
+    NoAttrs,
+    Result,
+    ValueType,
+    linearize,
+)
+
+
+def _target_cuda_available() -> bool:
+    try:
+        import torch
+
+        return (
+            bool(torch.cuda.is_available())
+            and int(torch.cuda.device_count()) == 1
+            and torch.cuda.get_device_name(0)
+            == "NVIDIA GeForce RTX 3070 Laptop GPU"
+            and tuple(torch.cuda.get_device_capability(0)) == (8, 6)
+        )
+    except (AttributeError, ImportError, RuntimeError):
+        return False
+
+
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+@pytest.mark.parametrize("shape", [(), (5,), (257,), (3, 4)])
+def test_real_renderer_backend_runtime_scalar_tail_and_multidimensional(
+    shape: tuple[int, ...],
+) -> None:
+    import torch
+
+    expression = Tensor.input(f"triton_e2e_{shape}", shape, dtype="float32") + 1
+    linear = linearize(
+        schedule_one(
+            single_kernel(expression), TritonSchedulePolicy(block_size=128)
+        )
+    )
+    backend = TritonBackend(TritonOptions(replay="off"))
+    resource = backend.compile(linear)
+    runtime = TorchCudaExecutionRuntime(resource_type=type(resource))
+    element_count = 1
+    for extent in shape:
+        element_count *= extent
+    source = torch.arange(
+        max(1, element_count), device="cuda:0", dtype=torch.float32
+    ).reshape(shape)
+    destination = torch.empty(shape, device="cuda:0", dtype=torch.float32)
+    try:
+        assert resource.launch_kwargs == {
+            "num_warps": resource.num_warps,
+            "num_stages": resource.num_stages,
+            "num_ctas": 1,
+        }
+        assert f"def {resource.symbol}(" in resource.source
+        assert "error_ptr" in resource.source
+        assert resource.input_buffers[0].shape is None
+        with torch.cuda.stream(runtime.stream):
+            resource.warmup((source, destination, runtime.error_tensor))
+        runtime.synchronize()
+        runtime.launch(resource, (source, destination))
+        runtime.synchronize()
+        torch.testing.assert_close(destination, source + 1)
+    finally:
+        runtime.clear()
+        resource.clear()
+
+
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+def test_real_renderer_common_schedule_prepare_run_replay_off() -> None:
+    import torch
+
+    expression = Tensor.input("triton_common_e2e", (257,), dtype="float32", device="gpu") + 1
+    schedule = create_schedule(expression, use_cache=False)
+    memory_plan = plan_memory(schedule)
+    backend = TritonBackend(TritonOptions(replay="off"))
+    compiled = compile_schedule(schedule, backend=backend)
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    runtime = TorchCudaExecutionRuntime(resource_type=type(compiled[0].resource))
+    executable = prepare(
+        plan,
+        schedule=schedule,
+        runtime=runtime,
+        memory_plan=memory_plan,
+        compiled=compiled,
+        backend=backend,
+        constants=(),
+    )
+    source = torch.arange(257, device="cuda:0", dtype=torch.float32)
+    try:
+        result = executable.run((runtime.adapt_buffer(source, writable=False),))
+        torch.testing.assert_close(result[0].tensor, source + 1)
+        assert executable.replay_reason == "replay disabled by Triton options"
+    finally:
+        executable.clear()
+        runtime.clear()
+
+
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+def test_real_launch_waits_for_non_owned_producer_stream() -> None:
+    import torch
+
+    expression = Tensor.input("triton_stream_launch", (257,), dtype="float32") + 1
+    linear = linearize(
+        schedule_one(single_kernel(expression), TritonSchedulePolicy(block_size=128))
+    )
+    backend = TritonBackend(TritonOptions(replay="off"))
+    resource = backend.compile(linear)
+    runtime = TorchCudaExecutionRuntime(resource_type=type(resource))
+    producer = torch.cuda.Stream(device=0)
+    source = torch.empty((257,), device="cuda:0", dtype=torch.float32)
+    destination = torch.empty_like(source)
+    with torch.cuda.stream(producer):
+        source.copy_(torch.arange(257, device="cuda:0", dtype=torch.float32))
+        source_buffer = runtime.adapt_buffer(source, writable=False)
+    destination_buffer = runtime.adapt_buffer(destination)
+    try:
+        runtime.launch(resource, (source_buffer, destination_buffer))
+        runtime.synchronize()
+        torch.testing.assert_close(destination, source + 1)
+    finally:
+        runtime.clear()
+        resource.clear()
+
+
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+def test_real_executable_local_replay_parity_and_stable_staging() -> None:
+    import torch
+
+    expression = Tensor.input("triton_replay_e2e", (257,), dtype="float32", device="gpu") + 1
+    schedule = create_schedule(expression, use_cache=False)
+    memory_plan = plan_memory(schedule)
+    backend = TritonBackend(TritonOptions(replay="auto"))
+    compiled = compile_schedule(schedule, backend=backend)
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    runtime = TorchCudaExecutionRuntime(resource_type=type(compiled[0].resource))
+    executable = prepare(
+        plan,
+        schedule=schedule,
+        runtime=runtime,
+        memory_plan=memory_plan,
+        compiled=compiled,
+        backend=backend,
+        constants=(),
+    )
+    replay = executable._local_replay_resource
+    assert replay is not None
+    staging_pointer = replay.input_staging[0].data_ptr()
+    try:
+        for value in (2.0, 9.0):
+            source = torch.full((257,), value, device="cuda:0", dtype=torch.float32)
+            result = executable.run((runtime.adapt_buffer(source, writable=False),))
+            torch.testing.assert_close(result[0].tensor, source + 1)
+            assert replay.input_staging[0].data_ptr() == staging_pointer
+        assert executable.replay_reason is None
+    finally:
+        executable.clear()
+        runtime.clear()
+
+
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+def test_profiled_run_bypasses_local_replay() -> None:
+    import torch
+
+    expression = Tensor.input("triton_profile_replay", (257,), dtype="float32", device="gpu") + 1
+    schedule = create_schedule(expression, use_cache=False)
+    memory_plan = plan_memory(schedule)
+    backend = TritonBackend(TritonOptions(replay="auto"))
+    compiled = compile_schedule(schedule, backend=backend)
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    runtime = TorchCudaExecutionRuntime(resource_type=type(compiled[0].resource))
+    executable = prepare(
+        plan,
+        schedule=schedule,
+        runtime=runtime,
+        memory_plan=memory_plan,
+        compiled=compiled,
+        backend=backend,
+        constants=(),
+    )
+    source = torch.arange(257, device="cuda:0", dtype=torch.float32)
+    try:
+        result = executable.run_profiled((runtime.adapt_buffer(source, writable=False),))[1]
+        assert result.mode == "per_kernel"
+        assert len(result.kernel_ns) == 1
+        assert executable.replay_enabled
+    finally:
+        executable.clear()
+        runtime.clear()
+
+
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+def test_real_capture_failure_auto_falls_back_and_required_raises(monkeypatch) -> None:
+    import torch
+
+    expression = Tensor.input("triton_capture_failure", (257,), dtype="float32", device="gpu") + 1
+    schedule = create_schedule(expression, use_cache=False)
+    memory_plan = plan_memory(schedule)
+
+    def fail_capture(*args, **kwargs):
+        raise RuntimeError("deliberate capture failure")
+
+    monkeypatch.setattr(torch.cuda, "graph", fail_capture)
+
+    auto = TritonBackend(TritonOptions(replay="auto"))
+    auto_compiled = compile_schedule(schedule, backend=auto)
+    auto_plan = build_execution_plan(schedule, memory_plan, auto_compiled, backend=auto)
+    auto_runtime = TorchCudaExecutionRuntime(resource_type=type(auto_compiled[0].resource))
+    auto_executable = prepare(
+        auto_plan,
+        schedule=schedule,
+        runtime=auto_runtime,
+        memory_plan=memory_plan,
+        compiled=auto_compiled,
+        backend=auto,
+        constants=(),
+    )
+    try:
+        assert not auto_executable.replay_enabled
+        assert "deliberate capture failure" in (auto_executable.replay_reason or "")
+    finally:
+        auto_executable.clear()
+        auto_runtime.clear()
+
+    required = TritonBackend(TritonOptions(replay="required"))
+    required_compiled = compile_schedule(schedule, backend=required)
+    required_plan = build_execution_plan(
+        schedule, memory_plan, required_compiled, backend=required
+    )
+    required_runtime = TorchCudaExecutionRuntime(
+        resource_type=type(required_compiled[0].resource)
+    )
+    try:
+        with pytest.raises(ReplayUnavailable, match="deliberate capture failure"):
+            prepare(
+                required_plan,
+                schedule=schedule,
+                runtime=required_runtime,
+                memory_plan=memory_plan,
+                compiled=required_compiled,
+                backend=required,
+                constants=(),
+            )
+    finally:
+        required_runtime.clear()
+
+
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+def test_real_shared_program_set_owns_distinct_local_graphs() -> None:
+    import torch
+
+    expression = Tensor.input("triton_shared_replay", (257,), dtype="float32", device="gpu") + 1
+    schedule = create_schedule(expression, use_cache=False)
+    memory_plan = plan_memory(schedule)
+    backend = TritonBackend(TritonOptions(replay="auto"))
+    compiled = compile_schedule(schedule, backend=backend)
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    runtime = TorchCudaExecutionRuntime(resource_type=type(compiled[0].resource))
+    program_set = prepare_program_set(
+        plan,
+        schedule=schedule,
+        memory_plan=memory_plan,
+        compiled=compiled,
+        backend=backend,
+    )
+    first = prepare(
+        plan,
+        schedule=schedule,
+        runtime=runtime,
+        memory_plan=memory_plan,
+        program_set=program_set,
+        constants=(),
+    )
+    second = prepare(
+        plan,
+        schedule=schedule,
+        runtime=runtime,
+        memory_plan=memory_plan,
+        program_set=program_set,
+        constants=(),
+    )
+    assert first._local_replay_resource is not second._local_replay_resource
+    source = torch.arange(257, device="cuda:0", dtype=torch.float32)
+    try:
+        for executable in (first, second):
+            result = executable.run((runtime.adapt_buffer(source, writable=False),))
+            torch.testing.assert_close(result[0].tensor, source + 1)
+        first.clear()
+        first.clear()
+        result = second.run((runtime.adapt_buffer(source, writable=False),))
+        torch.testing.assert_close(result[0].tensor, source + 1)
+    finally:
+        first.clear()
+        second.clear()
+        program_set.close()
+        runtime.clear()
+
+
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+def test_real_replay_error_status_is_checked_once_after_graph_replay() -> None:
+    expression = LinearKernelIR(
+        (),
+        (),
+        0,
+        (
+            LinearInstr(
+                0,
+                LinearOp.CONST,
+                Result(0, ValueType(np.dtype("bool"))),
+                (),
+                ConstAttrs(False),
+            ),
+            LinearInstr(1, LinearOp.ASSERT, None, (0,), NoAttrs()),
+        ),
+    )
+    backend = TritonBackend(TritonOptions(replay="auto"))
+    resource = backend.compile(expression)
+    manifest = CompiledProgramManifest(0, (), ())
+    compiled = (CompiledProgram(manifest, resource),)
+    plan = ExecutionPlan((), (), (), (manifest,), (KernelCall(0, ()),))
+    runtime = TorchCudaExecutionRuntime(resource_type=type(resource))
+    replay = backend.build_bound_replay(
+        plan, compiled, runtime, runtime.zero_arena, {}, ()
+    )
+    assert replay is not None and replay.error_capability
+    try:
+        with pytest.raises(LaunchError, match="assertion error"):
+            runtime.launch(replay, (runtime.zero_arena,))
+    finally:
+        backend.clear_replay(replay)
+        runtime.clear()
+        resource.clear()

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any, cast
 
+import ml_dtypes
 import numpy as np
 import pytest
 from _schedule_kernel_helpers import schedule_one, single_kernel
@@ -13,6 +14,14 @@ from backends.c.schedule import CSchedulePolicy
 from backends.triton.schedule import TritonSchedulePolicy
 from core import Tensor
 from core.tensor import where
+from core.tensor.dtypes import (
+    BFLOAT16_DTYPE,
+    is_bfloat16_dtype,
+    is_float_dtype,
+    is_numeric_dtype,
+    normalize_dtype,
+    reduction_accumulator_dtype,
+)
 from schedule import create_schedule
 from schedule.fusion.ir import BoundsCheck as SourceBoundsCheck
 from schedule.fusion.ir import BoundsPolicy as SourceBoundsPolicy
@@ -46,6 +55,7 @@ from schedule.kernel.linear import (
     LinearOp,
     LoadAttrs,
     LoopBeginAttrs,
+    MemoryProofKind,
     NoAttrs,
     ProgramIdAttrs,
     ReduceAxisAttrs,
@@ -55,7 +65,6 @@ from schedule.kernel.linear import (
     StoreAttrs,
     TieBreak,
     ValueType,
-    MemoryProofKind,
     linearize,
     render_linear_kernel,
     validate_linear_kernel,
@@ -73,9 +82,9 @@ def ins(number, op, result, operands, attrs, accumulator=None):
     return LinearInstr(number, op, result, tuple(operands), attrs, accumulator)
 
 
-def kernel(instructions, *, inputs=(), outputs=(), rank=0):
+def kernel(instructions, *, inputs=(), outputs=(), rank=0, extents=(), proofs=()):
     return LinearKernelIR(
-        tuple(inputs), tuple(outputs), rank, tuple(instructions),
+        tuple(inputs), tuple(outputs), rank, tuple(instructions), tuple(extents), tuple(proofs),
     )
 
 
@@ -531,7 +540,7 @@ def test_program_and_iota_contracts_and_loop_trip_attrs() -> None:
     valid = kernel((
         ins(0, LinearOp.PROGRAM_ID, Result(0, I64), (), ProgramIdAttrs(1)),
         ins(1, LinearOp.IOTA, Result(1, I4), (), IotaAttrs(-2, 6, 2)),
-    ), rank=2)
+    ), rank=2, extents=(3, 5))
     valid.validate()
     bad_iota = replace(valid.instructions[1], result=Result(1, ValueType(np.dtype(np.int64), (5,))))
     with pytest.raises(ValueError, match="exact|shape"):
@@ -547,6 +556,78 @@ def test_program_and_iota_contracts_and_loop_trip_attrs() -> None:
     loop.validate()
     with pytest.raises(ValueError, match="nonzero"):
         replace(loop, instructions=(replace(loop.instructions[0], attrs=LoopBeginAttrs(4, 0, 3, 0)), loop.instructions[1])).validate()
+
+
+def test_linear_validator_rejects_multiple_distinct_iota_lane_shapes() -> None:
+    lane8 = ValueType(np.dtype("int64"), (8,))
+    shaped = kernel(
+        (
+            ins(0, LinearOp.IOTA, Result(0, I4), (), IotaAttrs(0, 4)),
+            ins(1, LinearOp.IOTA, Result(1, lane8), (), IotaAttrs(0, 8)),
+            ins(
+                2,
+                LinearOp.REDUCE_INIT,
+                None,
+                (),
+                ReduceInitAttrs(ReduceOp.SUM, F4, 0.0, (7,)),
+                0,
+            ),
+            ins(3, LinearOp.CONST, Result(2, F32), (), ConstAttrs(1.0)),
+            ins(4, LinearOp.BROADCAST, Result(3, F4), (2,), BroadcastAttrs((4,))),
+            ins(5, LinearOp.LOOP_BEGIN, Result(4, I64), (), LoopBeginAttrs(7, 0, 1, 1)),
+            ins(6, LinearOp.REDUCE_UPDATE, None, (3,), NoAttrs(), 0),
+            ins(7, LinearOp.LOOP_END, None, (4,), NoAttrs()),
+            ins(8, LinearOp.REDUCE_FINAL, Result(5, F4), (), NoAttrs(), 0),
+        )
+    )
+    with pytest.raises(ValueError, match="one distinct non-scalar IOTA lane shape"):
+        shaped.validate()
+
+    same_shape = replace(
+        shaped,
+        instructions=(
+            shaped.instructions[0],
+            replace(shaped.instructions[1], result=Result(1, I4), attrs=IotaAttrs(0, 4)),
+            *shaped.instructions[2:],
+        ),
+    )
+    same_shape.validate()
+
+
+def test_program_extents_are_lowered_rendered_and_validated() -> None:
+    source = Tensor.input("linear_program_extents", (5,), dtype="float32")
+    ir = linearize(schedule_one(single_kernel(source + 1), TritonSchedulePolicy(block_size=4)))
+    assert ir.program_rank == 1
+    assert ir.program_extents == (2,)
+    assert "program_extents=(2,)" in render_linear_kernel(ir)
+
+    with pytest.raises(ValueError, match="program_extents"):
+        replace(ir, program_extents=(0,)).validate()
+    with pytest.raises(ValueError, match="exactly"):
+        replace(ir, program_extents=()).validate()
+
+
+def test_bfloat16_is_a_canonical_numeric_linear_dtype() -> None:
+    dtype = np.dtype(ml_dtypes.bfloat16)
+    assert normalize_dtype(ml_dtypes.bfloat16) == BFLOAT16_DTYPE == dtype
+    assert is_bfloat16_dtype(dtype)
+    assert is_float_dtype(dtype) and is_numeric_dtype(dtype)
+    assert reduction_accumulator_dtype(dtype) == np.dtype(np.float32)
+    with pytest.raises(ValueError):
+        normalize_dtype(np.dtype("V2"))
+    value = ValueType(dtype)
+    assert value.dtype == dtype
+    assert CastAttrs(dtype).dtype == dtype
+
+    scalar = kernel((
+        ins(0, LinearOp.CONST, Result(0, value), (), ConstAttrs(1.5)),
+    ))
+    scalar.validate()
+
+    with pytest.raises((TypeError, ValueError)):
+        ValueType(np.dtype("V2"))
+    with pytest.raises((TypeError, ValueError)):
+        CastAttrs(np.dtype("V2"))
 
 def test_ssa_scope_and_loop_nesting_are_lexical() -> None:
     base = kernel((
@@ -912,7 +993,7 @@ def _parallel_flatten_kernel(
         LinearMemoryProof(store_id, buffer_id, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, int(np.prod(dimensions)))
         for store_id, buffer_id in zip(store_ids, outputs)
     )
-    return LinearKernelIR((10,), outputs, 0, tuple(instructions), tuple(proofs))
+    return LinearKernelIR((10,), outputs, 0, tuple(instructions), (), tuple(proofs))
 
 
 @pytest.mark.parametrize("dimensions", [(2, 3), (2, 3, 4)])
