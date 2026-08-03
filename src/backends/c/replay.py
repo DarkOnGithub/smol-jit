@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import ctypes
-import hashlib
 import os
-import re
 import shutil
 import stat
 import tempfile
@@ -25,6 +23,11 @@ from execution.ir import (
 from execution.replay import ReplayBuild, ReplayUnavailable, replay_eligibility
 from schedule.memory import MemoryPlan
 from schedule.ir import Schedule
+
+from backends._shared import IDENTITY as _IDENTITY
+from backends._shared import SYMBOL as _SYMBOL
+from backends._shared import TARGET as _TARGET
+from backends._shared import json_identity
 
 from .compiler import (
     CBufferMetadata,
@@ -170,7 +173,7 @@ class CReplayResource:
             raise ValueError("replay parallelized metadata is invalid")
         if type(self.fast_math) is not bool:
             raise ValueError("replay fast-math metadata is invalid")
-        if not self.target or not re.fullmatch(r"[A-Za-z0-9_.+:-]+", self.target):
+        if not self.target or not _TARGET.fullmatch(self.target):
             raise ValueError("replay compiler metadata is invalid")
         if type(self.arena_size_bytes) is not int or self.arena_size_bytes < 0:
             raise ValueError("replay arena size is invalid")
@@ -209,7 +212,7 @@ class CReplayResource:
             raise ValueError("replay manifest program IDs are not table ordered")
         if any(type(address) is not int or address <= 0 for address in self.function_table):
             raise ValueError("replay function table contains an invalid address")
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.symbol):
+        if not _SYMBOL.fullmatch(self.symbol):
             raise ValueError("replay symbol is invalid")
         if not all(
             isinstance(item, str) and item for item in self.kernel_artifact_identities
@@ -217,9 +220,9 @@ class CReplayResource:
             raise ValueError("replay borrowed artifact identities are incomplete")
         if not self.symbol or not self.plan_identity or not self.artifact_identity:
             raise ValueError("replay identity metadata is incomplete")
-        if not re.fullmatch(r"[0-9a-f]{64}", self.plan_identity) or not re.fullmatch(
-            r"[0-9a-f]{64}", self.artifact_identity
-        ) or not re.fullmatch(r"[0-9a-f]{64}", self.config_identity):
+        if not _IDENTITY.fullmatch(self.plan_identity) or not _IDENTITY.fullmatch(
+            self.artifact_identity
+        ) or not _IDENTITY.fullmatch(self.config_identity):
             raise ValueError("replay identity metadata is invalid")
         for metadata in (*self.input_buffers, *self.constant_buffers):
             if type(metadata) is not CBufferMetadata or metadata.dtype is None:
@@ -321,16 +324,14 @@ def build_c_replay(
                 "replay borrowed kernel disagrees with selected compiler configuration"
             )
     payload = _plan_payload(plan, compiled)
-    plan_identity = hashlib.sha256(
-        repr(
-            (payload, probe.identity, _config_identity(options), REPLAY_ABI_VERSION)
-        ).encode()
-    ).hexdigest()
+    plan_identity = json_identity(
+        (payload, probe.identity, _config_identity(options), REPLAY_ABI_VERSION)
+    )
     symbol = _REPLAY_SYMBOL + plan_identity[:24]
     source = _source(plan, symbol)
-    artifact_identity = hashlib.sha256(
-        repr((source, plan_identity, probe.identity, _config_identity(options))).encode()
-    ).hexdigest()
+    artifact_identity = json_identity(
+        (source, plan_identity, probe.identity, _config_identity(options))
+    )
     directory = tempfile.mkdtemp(prefix="smol-c-replay-")
     resource: CReplayResource | None = None
     try:

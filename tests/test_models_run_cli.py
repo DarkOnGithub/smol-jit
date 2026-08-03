@@ -7,7 +7,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from references.models.run import build_parser
+from run import build_parser
 
 
 def test_gpu_device_is_opt_in_and_cpu_remains_default() -> None:

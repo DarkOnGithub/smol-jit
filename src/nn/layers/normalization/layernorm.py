@@ -3,36 +3,19 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 
 from backends.backend import DeviceLike
 from core import Tensor
 
+from ..._validation import (
+    _validate_device,
+    _validate_float_dtype,
+    _validate_normalized_shape,
+)
 from ...core.module import Module
-
-
-def _float_dtype(dtype: Any) -> np.dtype:
-    result = np.dtype(dtype)
-    if result not in (np.dtype(np.float16), np.dtype(np.float32)):
-        raise ValueError("NN layer dtype must be np.float16 or np.float32")
-    return result
-
-
-def _validate_device(device: DeviceLike) -> DeviceLike:
-    if not isinstance(device, str) or device not in {"cpu", "gpu"}:
-        raise ValueError("device must be one of {'cpu', 'gpu'}")
-    return cast(DeviceLike, device)
-
-
-def _normalized_shape(value: int | Sequence[int]) -> tuple[int, ...]:
-    shape = (value,) if isinstance(value, int) else tuple(value)
-    if not shape or any(
-        isinstance(item, bool) or not isinstance(item, int) or item <= 0 for item in shape
-    ):
-        raise ValueError("normalized_shape must contain positive integers")
-    return shape
 
 
 class LayerNorm(Module):
@@ -53,10 +36,10 @@ class LayerNorm(Module):
             raise ValueError("eps must be positive")
         if not isinstance(elementwise_affine, bool):
             raise TypeError("elementwise_affine must be a bool")
-        self.normalized_shape = _normalized_shape(normalized_shape)
+        self.normalized_shape = _validate_normalized_shape(normalized_shape)
         self.eps = float(eps)
         self.device = device
-        dtype = _float_dtype(dtype)
+        dtype = _validate_float_dtype(dtype)
         if elementwise_affine:
             self.weight = Tensor.tensor(
                 np.ones(self.normalized_shape, dtype=dtype), dtype=dtype, device=device

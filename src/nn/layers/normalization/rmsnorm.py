@@ -10,23 +10,8 @@ import numpy as np
 from backends.backend import DeviceLike
 from core import Tensor
 
+from ..._validation import _validate_float_dtype, _validate_normalized_shape
 from ...core.module import Module
-
-
-def _float_dtype(dtype: Any) -> np.dtype:
-    result = np.dtype(dtype)
-    if result not in (np.dtype(np.float16), np.dtype(np.float32)):
-        raise ValueError("NN layer dtype must be np.float16 or np.float32")
-    return result
-
-
-def _normalized_shape(value: int | Sequence[int]) -> tuple[int, ...]:
-    shape = (value,) if isinstance(value, int) else tuple(value)
-    if not shape or any(
-        isinstance(item, bool) or not isinstance(item, int) or item <= 0 for item in shape
-    ):
-        raise ValueError("normalized_shape must contain positive integers")
-    return shape
 
 
 def _validate_eps(eps: float) -> float:
@@ -60,9 +45,9 @@ class RMSNorm(Module):
         super().__init__()
         if device != "cpu":
             raise ValueError("NN layers currently support device='cpu' only")
-        self.normalized_shape = _normalized_shape(normalized_shape)
+        self.normalized_shape = _validate_normalized_shape(normalized_shape)
         self.eps = _validate_eps(eps)
-        dtype = _float_dtype(dtype)
+        dtype = _validate_float_dtype(dtype)
         self.weight = Tensor.tensor(
             np.ones(self.normalized_shape, dtype=dtype), dtype=dtype, device=device
         )
@@ -88,9 +73,9 @@ class GemmaRMSNorm(Module):
         super().__init__()
         if device != "cpu":
             raise ValueError("NN layers currently support device='cpu' only")
-        self.normalized_shape = _normalized_shape(normalized_shape)
+        self.normalized_shape = _validate_normalized_shape(normalized_shape)
         self.eps = _validate_eps(eps)
-        dtype = _float_dtype(dtype)
+        dtype = _validate_float_dtype(dtype)
         self.weight = Tensor.tensor(
             np.zeros(self.normalized_shape, dtype=dtype), dtype=dtype, device=device
         )
@@ -116,9 +101,9 @@ class RMSNormGated(Module):
         super().__init__()
         if device != "cpu":
             raise ValueError("NN layers currently support device='cpu' only")
-        self.normalized_shape = _normalized_shape(normalized_shape)
+        self.normalized_shape = _validate_normalized_shape(normalized_shape)
         self.eps = _validate_eps(eps)
-        dtype = _float_dtype(dtype)
+        dtype = _validate_float_dtype(dtype)
         self.weight = Tensor.tensor(
             np.ones(self.normalized_shape, dtype=dtype), dtype=dtype, device=device
         )

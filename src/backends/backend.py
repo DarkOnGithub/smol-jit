@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from abc import ABC
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 type DeviceLike = Literal["cpu", "gpu"]
 
@@ -105,6 +105,25 @@ class Backend(ABC):
         """
         return
 
+    def _validate_manifest_buffers(
+        self, manifest: object, resource: object, device: DeviceLike, resource_type: type[object]
+    ) -> None:
+        """Validate exact resource metadata against an ordered manifest."""
+        from execution.ir import CompiledProgramManifest
+
+        if type(manifest) is not CompiledProgramManifest:
+            raise TypeError("compiled program manifest must be exact")
+        if type(resource) is not resource_type:
+            raise TypeError("compiled resource type does not match backend")
+        self.validate_resource(resource, device)
+        checked = cast(Any, resource)
+        inputs = tuple(item.buffer_id for item in checked.input_buffers)
+        outputs = tuple(item.buffer_id for item in checked.output_buffers)
+        if manifest.input_buffer_ids != inputs:
+            raise ValueError("compiled manifest input IDs do not match resource metadata")
+        if manifest.output_buffer_ids != outputs:
+            raise ValueError("compiled manifest output IDs do not match resource metadata")
+
     def build_replay(self, plan: object, compiled: object, **context: object) -> object | None:
         """Optionally construct one backend replay resource for an execution plan."""
         return None
@@ -133,6 +152,12 @@ class Backend(ABC):
         clearer = getattr(resource, "clear", None)
         if callable(clearer):
             clearer()
+
+    def _clear_exact_resource(self, resource: object, resource_type: type[object]) -> None:
+        """Clear a resource only when it is the exact backend resource type."""
+        if type(resource) is not resource_type:
+            raise TypeError("resource type does not match backend")
+        cast(Any, resource).clear()
 
     def clear(self, resource: object) -> None:
         """Release one opaque compiled resource; the base backend owns nothing."""

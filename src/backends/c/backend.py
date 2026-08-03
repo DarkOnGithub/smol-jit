@@ -5,8 +5,8 @@ from __future__ import annotations
 from typing import Literal, cast
 
 from backends.backend import Backend
-from execution.ir import CompiledProgram, CompiledProgramManifest, ExecutionPlan
-from execution.replay import ReplayBuild, ReplayUnavailable
+from execution.ir import CompiledProgram, ExecutionPlan
+from execution.replay import ReplayBuild, ReplayUnavailable, replay_unavailable
 from schedule.ir import Schedule
 from schedule.memory import MemoryPlan
 
@@ -47,21 +47,10 @@ class CBackend(Backend):
     def validate_compiled_program(
         self, manifest: object, resource: object, device: Literal["cpu", "gpu"]
     ) -> None:
-        if type(manifest) is not CompiledProgramManifest:
-            raise TypeError("CBackend requires an exact compiled program manifest")
-        self.validate_resource(resource, device)
-        checked = cast(ccompiler.CKernelResource, resource)
-        input_ids = tuple(item.buffer_id for item in checked.input_buffers)
-        output_ids = tuple(item.buffer_id for item in checked.output_buffers)
-        if manifest.input_buffer_ids != input_ids:
-            raise ValueError("C manifest input IDs do not match C resource metadata")
-        if manifest.output_buffer_ids != output_ids:
-            raise ValueError("C manifest output IDs do not match C resource metadata")
+        self._validate_manifest_buffers(manifest, resource, device, ccompiler.CKernelResource)
 
     def clear(self, resource: object) -> None:
-        if type(resource) is not ccompiler.CKernelResource:
-            raise TypeError("CBackend.clear requires an exact CKernelResource")
-        resource.clear()
+        self._clear_exact_resource(resource, ccompiler.CKernelResource)
 
     def build_replay(self, plan: object, compiled: object, **context: object) -> object | None:
         if self.options.replay == "off":
@@ -81,16 +70,16 @@ class CBackend(Backend):
             ccompiler.CCompilationError,
             ccompiler.CResourceError,
         ) as error:
-            if self.options.replay == "required":
-                if isinstance(error, ReplayUnavailable):
-                    raise
-                raise ReplayUnavailable(f"required C replay construction failed: {error}") from error
-            return ReplayBuild(None, f"C replay unavailable: {error}")
+            if isinstance(error, ReplayUnavailable):
+                raise
+            return replay_unavailable(
+                self.options.replay,
+                f"C replay unavailable: {error}",
+                required_reason=f"required C replay construction failed: {error}",
+            )
 
     def clear_replay(self, resource: object) -> None:
-        if type(resource) is not CReplayResource:
-            raise TypeError("CBackend.clear_replay requires an exact CReplayResource")
-        resource.clear()
+        self._clear_exact_resource(resource, CReplayResource)
 
 
 __all__ = ["CBackend"]

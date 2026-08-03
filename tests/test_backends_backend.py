@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from backends import Backend
+from backends._shared import json_identity
 from backends.c import CBackend, CBufferMetadata, CKernelResource, CResourceError
 import backends.c.compiler as compiler
 from execution import CompiledProgramManifest
@@ -98,3 +99,9 @@ def test_c_backend_manifest_seam_rejects_swapped_ids() -> None:
         backend.validate_compiled_program(CompiledProgramManifest(0, (1,), (0,)), resource, "cpu")
     backend.validate_compiled_program(CompiledProgramManifest(0, (0,), (1,)), resource, "cpu")
     resource.clear()
+
+
+def test_shared_identity_preserves_set_contents_and_kind() -> None:
+    assert json_identity({1}) != json_identity({2})
+    assert json_identity({1}) != json_identity(frozenset({1}))
+    assert json_identity({1, "1"}) != json_identity({"1"})

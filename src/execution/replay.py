@@ -52,4 +52,20 @@ def replay_eligibility(plan: ExecutionPlan) -> str | None:
     return None
 
 
-__all__ = ["Replay", "ReplayBuild", "ReplayResource", "ReplayUnavailable", "replay_eligibility"]
+def replay_unavailable(
+    mode: str, reason: str, *, required_reason: str | None = None
+) -> ReplayBuild:
+    """Apply the common auto/required replay fallback policy."""
+    if mode == "required":
+        raise ReplayUnavailable(required_reason or reason)
+    return ReplayBuild(None, reason)
+
+
+__all__ = [
+    "Replay",
+    "ReplayBuild",
+    "ReplayResource",
+    "ReplayUnavailable",
+    "replay_eligibility",
+    "replay_unavailable",
+]

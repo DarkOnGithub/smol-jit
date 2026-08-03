@@ -2,39 +2,25 @@
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 
 from backends.backend import DeviceLike
 from core import Tensor
 
+from ..._validation import (
+    _validate_device,
+    _validate_float_dtype,
+    _validate_positive_int,
+)
 from ...core.module import Module
 from ...functional import linear
 from ...initializers import normal
 
 
-def _float_dtype(dtype: Any) -> np.dtype:
-    result = np.dtype(dtype)
-    if result not in (np.dtype(np.float16), np.dtype(np.float32)):
-        raise ValueError("NN layer dtype must be np.float16 or np.float32")
-    return result
-
-
-def _validate_device(device: DeviceLike) -> DeviceLike:
-    if not isinstance(device, str) or device not in {"cpu", "gpu"}:
-        raise ValueError("device must be one of {'cpu', 'gpu'}")
-    return cast(DeviceLike, device)
-
-
 def _zeros(shape: tuple[int, ...], dtype: np.dtype, device: DeviceLike) -> Tensor:
     return Tensor.tensor(np.zeros(shape, dtype=dtype), dtype=dtype, device=device)
-
-
-def _positive_int(name: str, value: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"{name} must be a positive integer")
-    return value
 
 
 class Linear(Module):
@@ -51,9 +37,9 @@ class Linear(Module):
     ) -> None:
         super().__init__()
         device = _validate_device(device)
-        in_features = _positive_int("in_features", in_features)
-        out_features = _positive_int("out_features", out_features)
-        dtype = _float_dtype(dtype)
+        in_features = _validate_positive_int("in_features", in_features)
+        out_features = _validate_positive_int("out_features", out_features)
+        dtype = _validate_float_dtype(dtype)
         if not isinstance(bias, bool):
             raise TypeError("bias must be a bool")
         self.in_features = in_features
@@ -89,9 +75,9 @@ class Conv1D(Module):
     ) -> None:
         super().__init__()
         device = _validate_device(device)
-        in_features = _positive_int("in_features", in_features)
-        out_features = _positive_int("out_features", out_features)
-        dtype = _float_dtype(dtype)
+        in_features = _validate_positive_int("in_features", in_features)
+        out_features = _validate_positive_int("out_features", out_features)
+        dtype = _validate_float_dtype(dtype)
         if not isinstance(bias, bool):
             raise TypeError("bias must be a bool")
         self.in_features = in_features

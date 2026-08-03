@@ -7,12 +7,9 @@ rendered kernel and is suitable for the compiler/resource boundary.
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass, fields
-from enum import Enum
+from dataclasses import dataclass
 from math import isinf, isnan
 from typing import Any, cast
 
@@ -46,6 +43,8 @@ from schedule.kernel.linear.validate import (
     parallel_access_facts,
     validate_linear_kernel,
 )
+
+from backends._shared import json_identity
 
 ABI_VERSION = "smol-c-scalar-v1"
 F16 = np.dtype(np.float16)
@@ -225,30 +224,6 @@ def _scalar_type(value_type: ValueType, op: LinearOp | str) -> str:
         _cap(op, f"lane-shaped value {value_type.shape} has no scalar representation")
     _check_dtype(value_type.dtype, str(op))
     return _ctype(value_type.dtype)
-
-
-def _canonical(value: object) -> object:
-    if isinstance(value, np.dtype):
-        return {"dtype": value.str}
-    if isinstance(value, Enum):
-        return {"enum": f"{type(value).__name__}.{value.name}"}
-    if isinstance(value, (bool, int, str)) or value is None:
-        return value
-    if isinstance(value, float):
-        if isnan(value):
-            return "float:nan"
-        if isinf(value):
-            return "float:+inf" if value > 0 else "float:-inf"
-        return f"float:{value.hex()}"
-    if isinstance(value, tuple):
-        return [_canonical(item) for item in value]
-    if hasattr(value, "__dataclass_fields__"):
-        instance = cast(Any, value)
-        return {
-            field.name: _canonical(getattr(instance, field.name))
-            for field in fields(instance)
-        }
-    raise TypeError(f"cannot canonicalize {type(value).__name__}")
 
 
 def _literal(value: object, dtype: np.dtype) -> str:
@@ -1347,13 +1322,7 @@ def render_c_kernel(kernel: LinearKernelIR) -> RenderedCKernel:
         if buffer_id not in renderer.buffers:
             _cap(f"buffer {buffer_id}", "dtype cannot be inferred from any LOAD/STORE access")
     body = renderer.source("kernel___SYMBOL__")
-    canonical_ir = json.dumps(
-        {"kernel": _canonical(kernel)},
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    identity_payload = (ABI_VERSION + "\n" + canonical_ir + "\n" + body).encode("utf-8")
-    digest = hashlib.sha256(identity_payload).hexdigest()
+    digest = json_identity((ABI_VERSION, {"kernel": kernel}, body))
     symbol = f"kernel_{digest[:16]}"
     source = body.replace("kernel___SYMBOL__", symbol).replace("__SOURCE_ID__", digest)
     # Include a canonical IR digest in metadata without making the symbol

@@ -6,8 +6,13 @@ from dataclasses import dataclass
 from typing import Any, Literal, cast
 
 from backends.backend import Backend, BackendCapabilities
-from execution.ir import CompiledProgram, CompiledProgramManifest, ExecutionPlan
-from execution.replay import ReplayBuild, ReplayUnavailable, replay_eligibility
+from execution.ir import CompiledProgram, ExecutionPlan
+from execution.replay import (
+    ReplayBuild,
+    ReplayUnavailable,
+    replay_eligibility,
+    replay_unavailable,
+)
 
 from .compiler import (
     TritonCompiler,
@@ -96,26 +101,10 @@ class TritonBackend(Backend):
     def validate_compiled_program(
         self, manifest: object, resource: object, device: Literal["cpu", "gpu"]
     ) -> None:
-        if type(manifest) is not CompiledProgramManifest:
-            raise TypeError("TritonBackend requires an exact compiled program manifest")
-        self.validate_resource(resource, device)
-        checked = cast(TritonKernelResource, resource)
-        inputs = tuple(item.buffer_id for item in checked.input_buffers)
-        outputs = tuple(item.buffer_id for item in checked.output_buffers)
-        if manifest.input_buffer_ids != inputs:
-            raise ValueError("Triton manifest input IDs do not match resource metadata")
-        if manifest.output_buffer_ids != outputs:
-            raise ValueError("Triton manifest output IDs do not match resource metadata")
+        self._validate_manifest_buffers(manifest, resource, device, TritonKernelResource)
 
     def clear(self, resource: object) -> None:
-        if type(resource) is not TritonKernelResource:
-            raise TypeError("TritonBackend.clear requires an exact TritonKernelResource")
-        resource.clear()
-
-    def _replay_unavailable(self, reason: str) -> ReplayBuild:
-        if self.options.replay == "required":
-            raise ReplayUnavailable(reason)
-        return ReplayBuild(None, reason)
+        self._clear_exact_resource(resource, TritonKernelResource)
 
     def build_replay(self, plan: object, compiled: object, **context: object) -> ReplayBuild:
         """Perform only pre-binding eligibility; never create a CUDA graph."""
@@ -126,18 +115,23 @@ class TritonBackend(Backend):
             return ReplayBuild(None, "replay disabled by Triton options")
         reason = replay_eligibility(plan)
         if reason is not None:
-            return self._replay_unavailable(f"Triton replay unavailable: {reason}")
+            return replay_unavailable(self.options.replay, f"Triton replay unavailable: {reason}")
         if type(compiled) is not tuple:
-            return self._replay_unavailable("Triton replay requires an exact compiled tuple")
+            return replay_unavailable(
+                self.options.replay, "Triton replay requires an exact compiled tuple"
+            )
         try:
             for item in cast(tuple[CompiledProgram, ...], compiled):
                 if type(item) is not CompiledProgram:
-                    return self._replay_unavailable(
+                    return replay_unavailable(
+                        self.options.replay,
                         "Triton replay requires exact CompiledProgram entries"
                     )
                 self.validate_compiled_program(item.manifest, item.resource, "gpu")
         except (TypeError, ValueError, TritonResourceError) as error:
-            return self._replay_unavailable(f"Triton replay static preflight failed: {error}")
+            return replay_unavailable(
+                self.options.replay, f"Triton replay static preflight failed: {error}"
+            )
         # Required mode must still reach the executable-bound hook, where
         # warmup/capture failures can be reported transactionally.
         return ReplayBuild(None, "Triton replay deferred until executable-bound preparation")
@@ -171,14 +165,13 @@ class TritonBackend(Backend):
             raise
         except TritonReplayBuildError as error:
             reason = f"Triton replay unavailable: {error}"
-            if self.options.replay == "required":
-                raise ReplayUnavailable(reason) from error
-            return ReplayBuild(None, reason)
+            try:
+                return replay_unavailable(self.options.replay, reason)
+            except ReplayUnavailable as unavailable:
+                raise unavailable from error
 
     def clear_replay(self, resource: object) -> None:
-        if type(resource) is not TritonReplayResource:
-            raise TypeError("TritonBackend.clear_replay requires an exact TritonReplayResource")
-        resource.clear()
+        self._clear_exact_resource(resource, TritonReplayResource)
 
 
 __all__ = ["TritonBackend", "TritonCapabilities"]

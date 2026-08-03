@@ -66,7 +66,7 @@ def test_representative_schedule_stages_emit() -> None:
 
 
 def test_cli_flag_and_stderr_observer_format(capsys: pytest.CaptureFixture[str]) -> None:
-    path = Path(__file__).parents[1] / "references" / "models" / "run.py"
+    path = Path(__file__).parents[1] / "run.py"
     spec = importlib.util.spec_from_file_location("smol_infer_run", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)

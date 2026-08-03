@@ -32,7 +32,6 @@ _ERROR_CATEGORIES = {
     4: "bounds",
 }
 
-
 class TritonRuntimeError(RuntimeError):
     """Base error for unavailable or invalid Torch/Triton runtime state."""
 
@@ -453,10 +452,6 @@ class TorchCudaExecutionRuntime:
     def error_tensor(self) -> object:
         return self._error_tensor
 
-    @property
-    def unsafe_error_checks_disabled(self) -> bool:
-        return not self.error_checks
-
     def _check_device(self) -> None:
         cuda = getattr(self._torch, "cuda", None)
         if cuda is None or not bool(cuda.is_available()):
@@ -608,8 +603,6 @@ class TorchCudaExecutionRuntime:
         return TorchCudaBuffer(
             tensor, torch_module=self._torch, runtime=self, writable=writable
         )
-
-    as_external_buffer = adapt_buffer
 
     def _validate_resource(self, resource: object) -> tuple[tuple[object, ...], tuple[object, ...]]:
         expected_type = self._resource_type

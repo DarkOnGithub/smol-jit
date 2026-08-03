@@ -7,24 +7,30 @@ that is useful for callers which select a backend before loading a model.
 
 from __future__ import annotations
 
-import hashlib
 import importlib
 import importlib.util
 import inspect
-import json
 import re
 import shutil
 import sys
 import tempfile
 import threading
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, fields, is_dataclass
-from enum import Enum
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
 from typing import Any, cast
 
 import numpy as np
+
+from backends._shared import IDENTITY as _IDENTITY
+from backends._shared import SYMBOL as _SYMBOL
+from backends._shared import json_identity as _json_identity
+
+from .render import (
+    TritonCapabilityError as RenderTritonCapabilityError,
+    render_triton_kernel as _render_triton_kernel,
+)
 
 TRITON_ABI_VERSION = "smol-triton-v1"
 TRITON_MIN_VERSION = (3, 6)
@@ -33,7 +39,6 @@ TORCH_MIN_VERSION = (2, 11)
 TARGET_DEVICE = "cuda:0"
 TARGET_NAME = "NVIDIA GeForce RTX 3070 Laptop GPU"
 TARGET_COMPUTE_CAPABILITY = (8, 6)
-_SYMBOL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _STATUS_ABI = "smol-triton-error-v1"
 
 
@@ -215,35 +220,6 @@ class TritonBufferMetadata:
         return self.storage_extent
 
 
-def _canonical(value: object) -> object:
-    """Convert metadata to JSON without reprs or object addresses."""
-    if isinstance(value, np.dtype):
-        return {"dtype": value.str}
-    if isinstance(value, Enum):
-        return {"enum": f"{type(value).__name__}.{value.name}"}
-    if isinstance(value, (str, bool, int)) or value is None:
-        return value
-    if isinstance(value, float):
-        return {"float": value.hex()}
-    if isinstance(value, (tuple, list)):
-        return [_canonical(item) for item in value]
-    if isinstance(value, Mapping):
-        return {str(key): _canonical(value[key]) for key in sorted(value, key=str)}
-    if is_dataclass(value):
-        return {item.name: _canonical(getattr(value, item.name)) for item in fields(value)}
-    # Kernel fixtures and renderer records sometimes expose a simple named
-    # object rather than a dataclass.  Never serialize its repr.
-    attrs = getattr(value, "__dict__", None)
-    if isinstance(attrs, dict):
-        return {str(key): _canonical(item) for key, item in sorted(attrs.items())}
-    return {"type": f"{type(value).__module__}.{type(value).__qualname__}"}
-
-
-def _json_identity(value: object) -> str:
-    payload = json.dumps(_canonical(value), sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
 def _version_pair(value: object, name: str) -> tuple[int, int]:
     match = re.match(r"\s*(\d+)\.(\d+)", str(value))
     if match is None:
@@ -392,43 +368,17 @@ def _field(record: object, name: str, default: object = None) -> object:
     return getattr(record, name, default)
 
 
-def _render_kernel(kernel: object, options: TritonOptions) -> object:
+def _render(kernel: object, options: TritonOptions) -> object:
+    """Compiler seam around the in-repository renderer."""
     try:
-        renderer = importlib.import_module("backends.triton.render")
-    except (ImportError, ModuleNotFoundError) as error:
-        raise TritonCapabilityError(
-            "Triton renderer is not installed yet; complete the renderer boundary before compiling"
-        ) from error
-    function = getattr(renderer, "render_triton_kernel", None)
-    if not callable(function):
-        raise TritonAPIError("Triton renderer must expose render_triton_kernel")
-    try:
-        return function(kernel, options=options)
-    except TypeError as error:
-        # The Phase 2 renderer adapter intentionally permits the renderer to
-        # expose the smaller render(kernel) form while integration settles.
-        if "options" not in str(error):
-            raise TritonCapabilityError(f"Triton renderer rejected the kernel: {error}") from error
-        try:
-            return function(kernel)
-        except Exception as fallback_error:
-            if type(fallback_error).__name__ == "TritonCapabilityError":
-                raise TritonCapabilityError(str(fallback_error)) from fallback_error
-            raise
-    except Exception as error:
-        if type(error).__name__ == "TritonCapabilityError":
-            raise TritonCapabilityError(str(error)) from error
-        raise
+        return _render_triton_kernel(cast(Any, kernel), options=options)
+    except RenderTritonCapabilityError as error:
+        raise TritonCapabilityError(str(error)) from error
 
 
 def render_triton_kernel(kernel: object, options: TritonOptions | None = None) -> object:
-    """Small renderer adapter kept here until the renderer lane lands."""
-    return _render_kernel(kernel, TritonOptions() if options is None else options)
-
-
-def _render(kernel: object, options: TritonOptions) -> object:
-    """Patchable compiler seam, mirroring the C compiler boundary."""
-    return render_triton_kernel(kernel, options)
+    """Render through the in-repository Triton renderer."""
+    return _render(kernel, TritonOptions() if options is None else options)
 
 
 def _metadata(value: object, fallback_id: int) -> TritonBufferMetadata:
@@ -586,9 +536,9 @@ class TritonKernelResource:
             raise TritonResourceError("Triton resource callable has been released")
         if not _SYMBOL.fullmatch(self.symbol):
             raise TritonResourceError("Triton resource symbol is invalid")
-        if not self.artifact_identity or not re.fullmatch(r"[0-9a-f]{64}", self.artifact_identity):
+        if not self.artifact_identity or not _IDENTITY.fullmatch(self.artifact_identity):
             raise TritonResourceError("Triton artifact identity is invalid")
-        if not self.source_identity or not re.fullmatch(r"[0-9a-f]{64}", self.source_identity):
+        if not self.source_identity or not _IDENTITY.fullmatch(self.source_identity):
             raise TritonResourceError("Triton source identity is invalid")
         if self.program_rank != len(self.program_extents) or any(item <= 0 for item in self.program_extents):
             raise TritonResourceError("Triton program extents are invalid")
@@ -747,7 +697,7 @@ class TritonCompiler:
         config = cast(TritonConfigSpec, rendered["config"])
         identity_payload = {
             "abi": TRITON_ABI_VERSION,
-            "kernel": _canonical(cast(Any, kernel).render() if callable(getattr(kernel, "render", None)) else kernel),
+            "kernel": cast(Any, kernel).render() if callable(getattr(kernel, "render", None)) else kernel,
             "program_extents": rendered["program_extents"],
             "inputs": rendered["inputs"],
             "outputs": rendered["outputs"],

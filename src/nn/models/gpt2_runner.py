@@ -25,15 +25,10 @@ from graph.ops import GraphOp
 from observability import progress, stage
 from schedule import KernelLimits, create_schedule, plan_memory
 
+from .._validation import _validate_positive_int
 from ..layers import LayerNorm, Linear
 from .gpt2 import GPT, Block, _model_dtype
 from .gpt2_loader import load_gpt2_pretrained
-
-
-def _require_positive_int(name: str, value: Any) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"{name} must be a positive integer")
-    return value
 
 
 def _validate_sampling_options(
@@ -410,7 +405,7 @@ class GPT2Runner:
             )
         if replay not in {"auto", "off", "required"}:
             raise ValueError("replay must be 'auto', 'off', or 'required'")
-        max_complexity = _require_positive_int("max_complexity", max_complexity)
+        max_complexity = _validate_positive_int("max_complexity", max_complexity)
         self.model = model
         self.config = model.config
         self.dtype = _model_dtype(model.dtype)

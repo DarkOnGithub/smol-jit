@@ -94,7 +94,6 @@ class RenderedTritonKernel:
     dot_reason: str
     diagnostic: TritonLoweringDiagnostic
     program_extents: tuple[int, ...]
-    specialization_scalars: tuple[tuple[str, int | float | bool], ...]
     precision: str
     recognized_matmul: str | None
 
@@ -1415,10 +1414,6 @@ def render_triton_kernel(
         dot_reason=diagnostic.dot_reason,
         diagnostic=diagnostic,
         program_extents=kernel.program_extents,
-        specialization_scalars=(
-            ("program_rank", kernel.program_rank),
-            ("lane_block", lane_block),
-        ),
         precision=match.precision,
         recognized_matmul=match.signature,
     )

@@ -235,7 +235,7 @@ def test_sampling_is_deterministic_and_validates_numerics() -> None:
 def test_cli_help_is_cheap_and_exposes_current_runner_options() -> None:
     root = __file__.rsplit("/tests/", 1)[0]
     result = subprocess.run(
-        [sys.executable, f"{root}/references/models/run.py", "--help"],
+        [sys.executable, f"{root}/run.py", "--help"],
         cwd=root,
         env={"PYTHONPATH": f"{root}/src"},
         capture_output=True,

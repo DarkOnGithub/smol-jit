@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import ctypes
-import hashlib
 import math
 import os
-import re
 import shutil
 import stat
 import subprocess
@@ -19,6 +17,11 @@ from typing import Any, cast
 import numpy as np
 from schedule.kernel.linear import LinearKernelIR
 
+from backends._shared import IDENTITY as _IDENTITY
+from backends._shared import SYMBOL as _SYMBOL
+from backends._shared import TARGET as _TARGET
+from backends._shared import json_identity
+
 from .render import (
     CBufferMetadata as RenderBufferMetadata,
     CCapabilityError as RenderCapabilityError,
@@ -27,9 +30,6 @@ from .render import (
 )
 
 C_ABI_VERSION = "smol-c-scalar-v1"
-_SYMBOL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
-_TARGET = re.compile(r"[A-Za-z0-9_.+:-]+\Z")
-_IDENTITY = re.compile(r"[0-9a-f]{64}\Z")
 _OPTIMIZATIONS = frozenset({"O0", "O1", "O2", "O3", "Os", "Oz"})
 _OPT_FLAGS = frozenset({"-fvectorize", "-fno-vectorize", "-fslp-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops"})
 _DIAGNOSTIC_FLAGS = frozenset({"-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Werror", "-Rpass=loop-vectorize", "-Rpass=slp-vectorize", "-Rpass-missed=loop-vectorize"})
@@ -342,7 +342,7 @@ def _identity(rendered: CRenderedKernel, options: COptions, probe: ClangProbe) -
         options.replay,
         probe.identity,
     )
-    return hashlib.sha256(repr(payload).encode()).hexdigest()
+    return json_identity(payload)
 
 
 def _config_identity(options: COptions) -> str:
@@ -355,7 +355,7 @@ def _config_identity(options: COptions) -> str:
         options.diagnostic_flags,
         options.replay,
     )
-    return hashlib.sha256(repr(payload).encode()).hexdigest()
+    return json_identity(payload)
 
 
 def _configure_callable(library: ctypes.CDLL, symbol: str) -> Any:

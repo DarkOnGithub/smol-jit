@@ -7,8 +7,6 @@ allocated the arena, typed views, and bound constants.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import threading
 from collections.abc import Callable
 from contextlib import suppress
@@ -27,9 +25,12 @@ from execution.ir import (
     InputRef,
     KernelCall,
 )
-from execution.replay import ReplayBuild, ReplayUnavailable, replay_eligibility
+from execution.replay import ReplayBuild, ReplayUnavailable, replay_eligibility, replay_unavailable
+
+from backends._shared import json_identity as _identity
 
 from .compiler import TritonKernelResource, TritonOptions, TritonResourceError
+from .runtime import _ERROR_CATEGORIES
 
 
 class TritonReplayError(RuntimeError):
@@ -46,31 +47,6 @@ class TritonReplayUnavailable(TritonReplayError):
 
 class TritonReplayCleanupError(TritonReplayError):
     """Replay storage could not be synchronized during cleanup."""
-
-
-_ERROR_CATEGORIES = {
-    1: "assertion",
-    2: "divide/modulo by zero",
-    3: "checked cast",
-    4: "bounds",
-}
-
-
-def _identity(value: object) -> str:
-    """Hash stable plan/manifest metadata without pointer reprs."""
-    def jsonable(item: object) -> object:
-        if isinstance(item, np.dtype):
-            return item.str
-        if isinstance(item, tuple):
-            return [jsonable(child) for child in item]
-        if isinstance(item, list):
-            return [jsonable(child) for child in item]
-        if isinstance(item, dict):
-            return {str(key): jsonable(child) for key, child in item.items()}
-        return item
-
-    payload = json.dumps(jsonable(value), sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _metadata_identity(metadata: object) -> tuple[object, ...]:
@@ -290,9 +266,7 @@ class TritonReplayResource:
 
 
 def _failure(options: TritonOptions, reason: str) -> ReplayBuild:
-    if options.replay == "required":
-        raise ReplayUnavailable(reason)
-    return ReplayBuild(None, reason)
+    return replay_unavailable(options.replay, reason)
 
 
 def _preflight(

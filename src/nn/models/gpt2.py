@@ -12,7 +12,7 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 
@@ -20,6 +20,7 @@ from backends.backend import DeviceLike
 from core import Tensor
 from core.tensor import where
 
+from .._validation import _validate_device, _validate_positive_int
 from ..containers import ModuleList
 from ..core import Module
 from ..layers import Embedding, LayerNorm, Linear
@@ -29,24 +30,11 @@ type KVCache = tuple[KV, ...]
 type ForwardStepOutput = tuple[Tensor, KVCache]
 
 
-def _positive_int(name: str, value: Any) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"{name} must be a positive integer")
-    return value
-
-
 def _model_dtype(dtype: Any) -> np.dtype:
     result = np.dtype(dtype)
     if result not in (np.dtype(np.float16), np.dtype(np.float32)):
         raise ValueError("GPT-2 model dtype must be np.float16 or np.float32")
     return result
-
-
-def _validate_device(device: DeviceLike) -> DeviceLike:
-    if not isinstance(device, str) or device not in {"cpu", "gpu"}:
-        raise ValueError("device must be one of {'cpu', 'gpu'}")
-    return cast(DeviceLike, device)
-
 
 @dataclass
 class GPTConfig:
@@ -66,16 +54,18 @@ class GPTConfig:
 
     def __post_init__(self) -> None:
         if self.block_size is not None:
-            _positive_int("block_size", self.block_size)
+            _validate_positive_int("block_size", self.block_size)
             if self.context_length != 1024 and self.context_length != self.block_size:
                 raise ValueError("context_length and block_size must agree")
             self.context_length = self.block_size
-        self.context_length = _positive_int("context_length/block_size", self.context_length)
+        self.context_length = _validate_positive_int(
+            "context_length/block_size", self.context_length
+        )
         self.block_size = self.context_length
-        self.vocab_size = _positive_int("vocab_size", self.vocab_size)
-        self.num_layers = _positive_int("num_layers", self.num_layers)
-        self.embd_size = _positive_int("embd_size", self.embd_size)
-        self.num_heads = _positive_int("num_heads", self.num_heads)
+        self.vocab_size = _validate_positive_int("vocab_size", self.vocab_size)
+        self.num_layers = _validate_positive_int("num_layers", self.num_layers)
+        self.embd_size = _validate_positive_int("embd_size", self.embd_size)
+        self.num_heads = _validate_positive_int("num_heads", self.num_heads)
         if self.embd_size % self.num_heads:
             raise ValueError("embd_size must be divisible by num_heads")
 

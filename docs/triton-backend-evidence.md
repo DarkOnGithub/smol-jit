@@ -113,5 +113,5 @@ were closed twice successfully.
 This is the required fixed tiny-model comparison. No full pretrained GPT-2
 checkpoint benchmark is claimed here: its compile and execution cost was not
 part of this record. Full-checkpoint and fp16 limitations remain unchanged.
-`references/models/run.py` still accepts `--device gpu` for a real checkpoint
+`run.py` still accepts `--device gpu` for a real checkpoint
 and prints selected-device/replay diagnostics without claiming a speedup.
