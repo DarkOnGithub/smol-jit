@@ -19,13 +19,18 @@ Tensor operations
   -> reusable execution
 ```
 
-### Graph construction
+### Tensor operations
+
+The tensor API is the model-facing surface. Operations describe computation and
+return new tensors without immediately allocating buffers or launching kernels.
+
+### Computation graph
 
 Tensor operations create immutable graph nodes instead of running immediately.
 Each node carries its shape, dtype, device, inputs, and view information, so the
 complete computation is available before any buffers are allocated.
 
-### Graph optimization
+### Graph optimization and fusion
 
 Equivalent graph patterns are normalized into a consistent form. Compatible
 operations are then fused into larger kernels, reducing the number of temporary
@@ -44,13 +49,13 @@ The memory planner computes intermediate lifetimes and packs non-overlapping
 buffers into one reusable arena. Inputs and constants remain external to that
 arena.
 
-### Compilation
+### Backend compilation
 
 Each scheduled kernel is compiled by the selected backend. The compiled kernels
 and memory placements are combined into a fixed execution plan that records the
 order of launches, copies, and outputs.
 
-### Execution
+### Reusable execution
 
 Preparing a plan allocates the arena, binds constants, creates typed buffer
 views, and produces a reusable executable. Repeated runs reuse the compiled
