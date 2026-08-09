@@ -23,6 +23,12 @@ from .qwen import (
     Qwen35,
     Qwen35Config,
 )
+from .qwen_loader import (
+    QwenLoadReport,
+    QwenStateDictError,
+    load_qwen_pretrained,
+    load_qwen_state_dict,
+)
 
 __all__ = [
     "GPT",
@@ -40,8 +46,12 @@ __all__ = [
     "LoadReport",
     "Qwen35",
     "Qwen35Config",
+    "QwenLoadReport",
+    "QwenStateDictError",
     "Transformer",
     "load_gpt2_pretrained",
     "load_gpt2_state_dict",
+    "load_qwen_pretrained",
+    "load_qwen_state_dict",
     "sample_logits",
 ]
