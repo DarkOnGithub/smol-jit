@@ -146,6 +146,72 @@ def test_tiny_gpu_gpt2_block_schedules_and_linearizes_all_kernels() -> None:
     assert affected > 0
 
 
+def test_structural_preflight_falls_back_for_vector_select_in_block_update() -> None:
+    config = GPTConfig(
+        vocab_size=32,
+        context_length=8,
+        num_layers=1,
+        embd_size=768,
+        num_heads=12,
+    )
+    block = Block(config, device="gpu")
+    hidden = Tensor.input("triton_full_block_hidden", (1, 768), dtype="float32", device="gpu")
+    position = Tensor.input("triton_full_block_position", (1,), dtype="int64", device="gpu")
+    key_cache = Tensor.input(
+        "triton_full_block_key_cache", (1, 12, 8, 64), dtype="float32", device="gpu"
+    )
+    value_cache = Tensor.input(
+        "triton_full_block_value_cache", (1, 12, 8, 64), dtype="float32", device="gpu"
+    )
+    schedule = create_schedule(
+        block.forward_step(hidden, position, key_cache, value_cache)[0], use_cache=False
+    )
+
+    def contains_select(expression) -> bool:
+        seen: set[int] = set()
+        pending = [expression]
+        while pending:
+            value = pending.pop()
+            if id(value) in seen:
+                continue
+            seen.add(id(value))
+            if value.op is ExprOp.SELECT:
+                return True
+            pending.extend(value.inputs)
+        return False
+
+    failing_shape = next(
+        kernel
+        for kernel in schedule.kernels
+        if any(
+            isinstance(reduction.arg, Reduce)
+            and any(range_.extent == 3072 for range_ in reduction.arg.ranges)
+            and contains_select(reduction.arg.value)
+            for reduction in triton_schedule._reduction_values(kernel)
+        )
+    )
+    assert triton_schedule._structural_contraction(failing_shape) is None
+
+    planned = schedule_one(failing_shape, TritonSchedulePolicy())
+    reduction_expr = next(
+        reduction
+        for reduction in triton_schedule._reduction_values(failing_shape)
+        if isinstance(reduction.arg, Reduce) and any(
+            range_.extent == 3072 for range_ in reduction.arg.ranges
+        )
+    )
+    reduction_range = reduction_expr.arg.ranges[0]
+    reduction_binding = _binding_for(planned, reduction_range.id)
+    assert all(
+        axis.binding is scheduled.AxisBinding.SERIAL
+        for axis in planned.axes
+        if axis.id in reduction_binding.axis_ids
+    )
+    linear = linearize(planned)
+    assert any(instruction.op is LinearOp.REDUCE_INIT for instruction in linear.instructions)
+    assert not any(instruction.op is LinearOp.REDUCE_AXIS for instruction in linear.instructions)
+
+
 def test_triton_uses_program_and_lane_for_reduction_output_coordinates() -> None:
     source = Tensor.input("triton_reduction", (3, 10), dtype="float32")
     kernel = single_kernel(source.sum(1))

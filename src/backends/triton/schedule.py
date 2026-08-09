@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from schedule.fusion.ir import Expr, ExprOp, Range, RangeKernel, Reduce, ReduceOp
+from schedule.fusion.ir import Expr, ExprOp, Load, Range, RangeKernel, Reduce, ReduceOp
 from schedule.kernel.scheduled import (
     AxisBinding,
     AxisPlan,
@@ -72,6 +72,73 @@ def _output_range_ids(kernel: RangeKernel) -> tuple[int, ...]:
     return tuple(range_.id for range_ in kernel.loop_ranges if range_.id in referenced)
 
 
+def _structural_update_shapes_supported(expression: Expr, lane_range_id: int) -> bool:
+    """Prove the update has shapes representable by one physical lane axis.
+
+    The common linearizer can broadcast a scalar branch when the other branch
+    already has the lane shape, but it cannot broadcast two scalar SELECT
+    branches to a lane-valued condition.  The same distinction applies to a
+    lane predicate or bounds check on a scalar load offset.  Rejecting those
+    cases here keeps the backend-only structural fast path fail-closed while
+    leaving the exhaustive fallback untouched.
+    """
+    cache: dict[int, tuple[bool, bool]] = {}
+    visiting: set[int] = set()
+
+    def visit(value: Expr) -> tuple[bool, bool]:
+        identity = id(value)
+        cached = cache.get(identity)
+        if cached is not None:
+            return cached
+        if identity in visiting:
+            return False, False
+        visiting.add(identity)
+
+        if value.op is ExprOp.AXIS:
+            result = True, isinstance(value.arg, Range) and value.arg.id == lane_range_id
+        elif value.op is ExprOp.CONST:
+            result = True, False
+        elif value.op is ExprOp.LOAD and isinstance(value.arg, Load):
+            load = value.arg
+            index_results = tuple(visit(index) for index in load.indices)
+            supported = all(item[0] for item in index_results)
+            lane = any(item[1] for item in index_results)
+            if load.predicate is not None:
+                predicate_supported, predicate_lane = visit(load.predicate)
+                supported = supported and predicate_supported
+                if predicate_lane and not lane:
+                    supported = False
+            for check in load.bounds_checks:
+                check_supported, check_lane = visit(check.index)
+                supported = supported and check_supported
+                if check_lane and not lane:
+                    supported = False
+            result = supported, lane
+        elif value.op is ExprOp.SELECT and len(value.inputs) == 3:
+            condition_supported, condition_lane = visit(value.inputs[0])
+            true_supported, true_lane = visit(value.inputs[1])
+            false_supported, false_lane = visit(value.inputs[2])
+            supported = condition_supported and true_supported and false_supported
+            if condition_lane and not (true_lane or false_lane):
+                supported = False
+            result = supported, true_lane or false_lane
+        elif value.op in {ExprOp.REDUCE, ExprOp.ARG_REDUCE}:
+            # Nested reductions are independently rejected by the structural
+            # reduction count; treating one here as unsupported is defensive.
+            result = False, False
+        else:
+            child_results = tuple(visit(child) for child in value.inputs)
+            result = all(item[0] for item in child_results), any(
+                item[1] for item in child_results
+            )
+
+        visiting.remove(identity)
+        cache[identity] = result
+        return result
+
+    return visit(expression)[0]
+
+
 def _structural_contraction(
     kernel: RangeKernel,
 ) -> tuple[tuple[int, ...], int, int] | None:
@@ -113,6 +180,8 @@ def _structural_contraction(
     update_ranges: set[int] = set()
     _axis_range_ids(metadata.value, update_ranges)
     if reduction_range.id not in update_ranges:
+        return None
+    if not _structural_update_shapes_supported(metadata.value, reduction_range.id):
         return None
     loop_ranges = {range_.id: range_ for range_ in kernel.loop_ranges}
     if any(
