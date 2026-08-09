@@ -8,6 +8,7 @@ from execution import (
     BufferCopy,
     CompiledProgramManifest,
     ExecutionPlan,
+    InputBindingMode,
     InputRef,
     KernelCall,
     Synchronize,
@@ -51,6 +52,8 @@ def test_exact_frozen_records_and_deterministic_rendering() -> None:
     assert "kernel program=0 args=[input[0]=>b0, arena[b1+0]]" in str(plan)
     assert "copy source=input[0]=>b0+0" in str(plan)
     assert "synchronize" in str(plan)
+    assert plan.input_binding_modes == (InputBindingMode.STAGED,)
+    assert "mode=STAGED" in str(plan)
     with pytest.raises(FrozenInstanceError):
         plan.steps = ()  # type: ignore[misc]
 
@@ -125,3 +128,26 @@ def test_manifest_and_call_have_no_launch_metadata() -> None:
         "output_buffer_ids",
     }
     assert set(KernelCall.__slots__) == {"program_id", "args"}
+
+
+def test_input_binding_modes_are_aligned_and_typed() -> None:
+    _schedule, _memory_plan = _plan_memory()
+    manifest = CompiledProgramManifest(0, (0,), (1,))
+    with pytest.raises(ValueError, match="count"):
+        ExecutionPlan(
+            (InputRef(0, 0),),
+            (),
+            (ArenaBufferRef(1, 0),),
+            (manifest,),
+            (KernelCall(0, (InputRef(0, 0), ArenaBufferRef(1, 0))),),
+            (InputBindingMode.STAGED, InputBindingMode.STABLE),
+        )
+    with pytest.raises(TypeError, match="InputBindingMode"):
+        ExecutionPlan(
+            (InputRef(0, 0),),
+            (),
+            (ArenaBufferRef(1, 0),),
+            (manifest,),
+            (KernelCall(0, (InputRef(0, 0), ArenaBufferRef(1, 0))),),
+            ("stable",),  # type: ignore[arg-type]
+        )

@@ -22,6 +22,7 @@ from .compiler import (
     select_triton_config,
 )
 from .replay import (
+    TritonReplayBindingError,
     TritonReplayBuildError,
     TritonReplayResource,
     build_triton_replay,
@@ -144,6 +145,7 @@ class TritonBackend(Backend):
         arena: object,
         views: dict[int, object],
         constants: tuple[object, ...],
+        stable_inputs: tuple[object, ...] = (),
     ) -> object | None:
         """Build graph replay only after exact executable bindings exist."""
         if type(plan) is not ExecutionPlan:
@@ -159,9 +161,12 @@ class TritonBackend(Backend):
                 views=views,
                 constants=constants,
                 options=self.options,
+                stable_inputs=stable_inputs,
             )
             return result
         except ReplayUnavailable:
+            raise
+        except TritonReplayBindingError:
             raise
         except TritonReplayBuildError as error:
             reason = f"Triton replay unavailable: {error}"

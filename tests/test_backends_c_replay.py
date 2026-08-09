@@ -14,6 +14,7 @@ from execution import (
     CompiledProgramManifest,
     ConstantRef,
     ExecutionPlan,
+    InputBindingMode,
     InputRef,
     KernelCall,
     prepare,
@@ -77,6 +78,42 @@ def test_replay_runs_once_and_normal_resources_remain_usable() -> None:
         result = executable.run((np.arange(4, dtype=np.float32),))[0]
         assert np.asarray(result).tolist() == [1.0, 2.0, 3.0, 4.0]
         assert executable.replay_enabled
+    finally:
+        executable.clear()
+
+
+@pytest.mark.skipif(shutil.which("clang") is None, reason="requires clang")
+@pytest.mark.parametrize("replay_mode", ["auto", "required"])
+def test_stable_plan_c_replay_accepts_bound_stable_inputs(replay_mode: str) -> None:
+    source = Tensor.input(f"stable_c_replay_{replay_mode}", (4,), dtype="float32")
+    schedule = create_schedule(source + 1, use_cache=False)
+    memory_plan = plan_memory(schedule)
+    backend = CBackend(COptions(clang_path=shutil.which("clang"), replay=replay_mode))
+    from execution import build_execution_plan, compile_schedule
+
+    compiled = compile_schedule(schedule, backend=backend)
+    plan = build_execution_plan(
+        schedule,
+        memory_plan,
+        compiled,
+        backend=backend,
+        input_binding_modes=(InputBindingMode.STABLE,),
+    )
+    runtime = CExecutionRuntime()
+    stable = np.arange(4, dtype=np.float32)
+    executable = prepare(
+        plan,
+        schedule=schedule,
+        runtime=runtime,
+        memory_plan=memory_plan,
+        compiled=compiled,
+        backend=backend,
+        constants=(),
+        stable_inputs=(stable,),
+    )
+    try:
+        assert executable.replay_enabled
+        assert np.asarray(executable.run((stable,))[0]).tolist() == [1.0, 2.0, 3.0, 4.0]
     finally:
         executable.clear()
 

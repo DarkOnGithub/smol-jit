@@ -16,18 +16,24 @@ from typing import Any, cast
 
 import numpy as np
 
+from backends._shared import json_identity as _identity
 from execution.errors import LaunchError
 from execution.ir import (
     ArenaBufferRef,
     CompiledProgram,
     ConstantRef,
     ExecutionPlan,
+    InputBindingMode,
     InputRef,
     KernelCall,
 )
-from execution.replay import ReplayBuild, ReplayUnavailable, replay_eligibility, replay_unavailable
-
-from backends._shared import json_identity as _identity
+from execution.replay import (
+    ReplayBuild,
+    ReplayUnavailable,
+    replay_eligibility,
+    replay_unavailable,
+)
+from execution.runtime import _physical_binding_signature
 
 from .compiler import TritonKernelResource, TritonOptions, TritonResourceError
 from .runtime import _ERROR_CATEGORIES
@@ -39,6 +45,12 @@ class TritonReplayError(RuntimeError):
 
 class TritonReplayBuildError(TritonReplayError):
     """Warmup, binding, or graph capture failed transactionally."""
+
+
+class TritonReplayBindingError(ValueError):
+    """A caller violated an explicit stable replay binding contract."""
+
+    replay_binding_violation = True
 
 
 class TritonReplayUnavailable(TritonReplayError):
@@ -93,6 +105,14 @@ def _plan_identity(plan: ExecutionPlan, compiled: tuple[CompiledProgram, ...]) -
     return _identity({"plan": plan.render(), "compiled": manifests})
 
 
+def _physical_signature(runtime: object, buffer: object, *, name: str) -> tuple[object, ...]:
+    method = getattr(runtime, "physical_signature", None)
+    value = method(buffer) if callable(method) else _physical_binding_signature(buffer, name=name)
+    if not isinstance(value, tuple):
+        raise TritonReplayBindingError(f"{name} physical signature is invalid")
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class _FixedLaunch:
     launcher: Callable[..., object]
@@ -130,6 +150,10 @@ class TritonReplayResource:
         manifest_identity: str,
         options: TritonOptions,
         error_capability: bool,
+        input_modes: tuple[InputBindingMode, ...] = (),
+        stable_inputs: tuple[object, ...] = (),
+        stable_signatures: tuple[tuple[object, ...], ...] = (),
+        constant_signatures: tuple[tuple[object, ...], ...] = (),
     ) -> None:
         self.device = "gpu"
         self.target_device = "cuda:0"
@@ -137,6 +161,46 @@ class TritonReplayResource:
         self.manifest_identity = manifest_identity
         self.options = options
         self.input_buffer_ids = tuple(item[0] for item in input_specs)
+        modes = tuple(input_modes)
+        if not modes:
+            modes = (InputBindingMode.STAGED,) * len(input_specs)
+        if len(modes) != len(input_specs) or any(
+            type(mode) is not InputBindingMode for mode in modes
+        ):
+            raise TritonReplayBindingError("Triton replay input binding modes are invalid")
+        if len(stable_inputs) != sum(mode is InputBindingMode.STABLE for mode in modes):
+            raise TritonReplayBindingError("Triton replay stable input count is invalid")
+        if stable_inputs and not stable_signatures:
+            stable_signatures = tuple(
+                _physical_signature(runtime, binding, name=f"stable_inputs[{index}]")
+                for index, binding in enumerate(stable_inputs)
+            )
+        if len(stable_signatures) != len(stable_inputs):
+            raise TritonReplayBindingError("Triton replay stable signatures are invalid")
+        if constants and not constant_signatures:
+            constant_signatures = tuple(
+                _physical_signature(runtime, constant, name=f"constant[{index}]")
+                for index, constant in enumerate(constants)
+            )
+        if len(constant_signatures) != len(constants):
+            raise TritonReplayBindingError("Triton replay constant signatures are invalid")
+        self.input_binding_modes = modes
+        self.captured_input_modes = modes
+        self.stable_input_count = sum(mode is InputBindingMode.STABLE for mode in modes)
+        self.staged_input_count = sum(mode is InputBindingMode.STAGED for mode in modes)
+        self.stable_input_bytes = sum(
+            int(spec[2])
+            for spec, mode in zip(input_specs, modes)
+            if mode is InputBindingMode.STABLE
+        )
+        self.staged_input_bytes = sum(
+            int(spec[2])
+            for spec, mode in zip(input_specs, modes)
+            if mode is InputBindingMode.STAGED
+        )
+        self.direct_input_count = self.stable_input_count
+        self.direct_input_bytes = self.stable_input_bytes
+        self.replay_staging_bytes = self.staged_input_bytes
         self.captured_program_ids = tuple(range(len(launches)))
         self.captured_input_specs = input_specs
         self.captured_configs = tuple(
@@ -145,6 +209,9 @@ class TritonReplayResource:
         self.captured_bindings_identity = _identity(
             {
                 "inputs": input_specs,
+                "input_modes": tuple(mode.value for mode in modes),
+                "stable_signatures": stable_signatures,
+                "constant_signatures": constant_signatures,
                 "programs": self.captured_program_ids,
                 "manifests": manifest_identity,
             }
@@ -156,7 +223,11 @@ class TritonReplayResource:
         self._input_staging = input_staging
         self._replay_error = replay_error
         self._input_specs = input_specs
+        self._input_modes = modes
+        self._stable_inputs = stable_inputs
+        self._stable_signatures = stable_signatures
         self._constants = constants
+        self._constant_signatures = constant_signatures
         self._arena_views = arena_views
         self._resources = resources
         self._launches = launches
@@ -176,6 +247,34 @@ class TritonReplayResource:
     @property
     def input_staging(self) -> tuple[object, ...]:
         return self._input_staging
+
+    @property
+    def stable_inputs(self) -> tuple[object, ...]:
+        return self._stable_inputs
+
+    @property
+    def binding_diagnostics(self) -> dict[str, object]:
+        """Deterministic binding accounting with no pointer/object details."""
+        return {
+            "inputs": tuple(
+                {
+                    "index": index,
+                    "mode": mode.name,
+                    "nbytes": int(spec[2]),
+                    "staged": mode is InputBindingMode.STAGED,
+                }
+                for index, (spec, mode) in enumerate(zip(self._input_specs, self._input_modes))
+            ),
+            "staged_input_count": self.staged_input_count,
+            "staged_input_bytes": self.staged_input_bytes,
+            "stable_input_count": self.stable_input_count,
+            "stable_input_bytes": self.stable_input_bytes,
+            "direct_input_count": self.direct_input_count,
+            "direct_input_bytes": self.direct_input_bytes,
+            "replay_staging_bytes": self.replay_staging_bytes,
+        }
+
+    diagnostics = binding_diagnostics
 
     @property
     def error_tensor(self) -> object:
@@ -221,19 +320,56 @@ class TritonReplayResource:
                 raise ValueError("Triton replay binding count does not match the captured plan")
             inputs = args[: len(self._input_specs)]
             constants_start = len(self._input_specs)
+            # Validate every binding before entering the owned stream or
+            # touching any staging storage.  Stable inputs are checked by
+            # adapter identity and by their captured physical signature.
+            for index, (source, spec, mode) in enumerate(
+                zip(inputs, self._input_specs, self._input_modes)
+            ):
+                runtime = self._runtime
+                runtime.validate_external_buffer(source, dtype=spec[1], nbytes=spec[2])
+                if mode is InputBindingMode.STABLE:
+                    stable_index = sum(
+                        prior is InputBindingMode.STABLE
+                        for prior in self._input_modes[:index]
+                    )
+                    expected = self._stable_inputs[stable_index]
+                    if source is not expected:
+                        raise TritonReplayBindingError(
+                            f"Triton replay input[{index}] STABLE binding is not the prepare-time adapter"
+                        )
+                    current = _physical_signature(
+                        runtime, source, name=f"input[{index}]"
+                    )
+                    if current != self._stable_signatures[stable_index]:
+                        raise TritonReplayBindingError(
+                            f"Triton replay input[{index}] STABLE physical binding changed"
+                        )
             for expected, actual in zip(
                 self._constants,
                 args[constants_start : constants_start + len(self._constants)],
             ):
                 if actual is not expected:
                     raise ValueError("Triton replay constant binding is not the captured object")
+            for index, constant in enumerate(self._constants):
+                current = _physical_signature(
+                    self._runtime, constant, name=f"constant[{index}]"
+                )
+                if current != self._constant_signatures[index]:
+                    raise TritonReplayBindingError(
+                        f"Triton replay constant[{index}] physical binding changed"
+                    )
             runtime = self._runtime
             with runtime._owned_stream_with_handoff(inputs):
-                for source, staging, (_, dtype, nbytes) in zip(
-                    inputs, self._input_staging, self._input_specs
+                staged_index = 0
+                for source, mode, (_, dtype, nbytes) in zip(
+                    inputs, self._input_modes, self._input_specs
                 ):
-                    runtime.validate_external_buffer(source, dtype=dtype, nbytes=nbytes)
+                    if mode is not InputBindingMode.STAGED:
+                        continue
+                    staging = self._input_staging[staged_index]
                     runtime.copy_bytes_on_owned(source, staging, nbytes=nbytes)
+                    staged_index += 1
                 cast(Any, self._replay_error).zero_()
                 cast(Any, self.graph).replay()
                 if self.error_capability and self.error_checks:
@@ -256,6 +392,9 @@ class TritonReplayResource:
                 self._replay_error = None
                 self._launches = ()
                 self._constants = ()
+                self._stable_inputs = ()
+                self._stable_signatures = ()
+                self._constant_signatures = ()
                 self._arena_views = {}
                 self._resources = ()
                 self._runtime = None
@@ -310,6 +449,7 @@ def build_triton_replay(
     views: dict[int, object],
     constants: tuple[object, ...],
     options: TritonOptions,
+    stable_inputs: tuple[object, ...] = (),
 ) -> TritonReplayResource | ReplayBuild:
     """Build one bound replay transaction, including warmup and capture."""
     reason = _preflight(plan, compiled, options=options)
@@ -385,9 +525,45 @@ def build_triton_replay(
             return _failure(options, f"input buffer {ref.logical_buffer_id} is not in a manifest")
         input_specs.append((ref.logical_buffer_id, metadata[0], metadata[1]))
 
+    input_modes = checked_plan.input_binding_modes
+    stable_refs = tuple(
+        ref for ref, mode in zip(checked_plan.inputs, input_modes)
+        if mode is InputBindingMode.STABLE
+    )
+    if type(stable_inputs) is not tuple:
+        raise TritonReplayBindingError("Triton replay stable_inputs must be an exact tuple")
+    if len(stable_inputs) != len(stable_refs):
+        raise TritonReplayBindingError(
+            "Triton replay stable_inputs count must match the STABLE input subset"
+        )
+    stable_signatures: list[tuple[object, ...]] = []
+    for stable_index, (binding, ref) in enumerate(zip(stable_inputs, stable_refs)):
+        spec = input_specs[ref.input_index]
+        validator = getattr(runtime, "validate_external_buffer", None)
+        if not callable(validator):
+            raise TritonReplayBindingError(
+                "Triton replay runtime cannot validate stable input bindings"
+            )
+        validator(binding, dtype=spec[1], nbytes=spec[2])
+        stable_signatures.append(
+            _physical_signature(runtime, binding, name=f"stable_inputs[{stable_index}]")
+        )
+    constant_signatures = tuple(
+        _physical_signature(runtime, constant, name=f"constant[{index}]")
+        for index, constant in enumerate(constants)
+    )
+
+    staging_by_input_index: dict[int, object] = {}
+
     def resolve(ref: object) -> object:
         if type(ref) is InputRef:
-            return staging[ref.input_index]
+            if input_modes[ref.input_index] is InputBindingMode.STABLE:
+                stable_index = sum(
+                    mode is InputBindingMode.STABLE
+                    for mode in input_modes[: ref.input_index]
+                )
+                return stable_inputs[stable_index]
+            return staging_by_input_index[ref.input_index]
         if type(ref) is ConstantRef:
             return constants[ref.constant_index]
         if type(ref) is ArenaBufferRef:
@@ -404,8 +580,12 @@ def build_triton_replay(
     graph: object | None = None
     partial: TritonReplayResource | None = None
     try:
-        for _, dtype, nbytes in input_specs:
-            staging_parts.append(runtime.allocate_replay_staging(dtype, nbytes))
+        for input_index, (_, dtype, nbytes) in enumerate(input_specs):
+            if input_modes[input_index] is not InputBindingMode.STAGED:
+                continue
+            staging = runtime.allocate_replay_staging(dtype, nbytes)
+            staging_parts.append(staging)
+            staging_by_input_index[input_index] = staging
         staging = tuple(staging_parts)
         replay_error = runtime.allocate_replay_error()
         launches: list[_FixedLaunch] = []
@@ -453,6 +633,10 @@ def build_triton_replay(
             ),
             options=options,
             error_capability=any(resource.error_capability for resource in resources),
+            input_modes=input_modes,
+            stable_inputs=stable_inputs,
+            stable_signatures=tuple(stable_signatures),
+            constant_signatures=constant_signatures,
         )
         with runtime._owned_stream():
             cast(Any, replay_error).zero_()
@@ -472,7 +656,7 @@ def build_triton_replay(
             runtime.stream.synchronize()
         partial._graph = graph
         return partial
-    except ReplayUnavailable:
+    except (ReplayUnavailable, TritonReplayBindingError):
         raise
     except Exception as error:
         if partial is not None:
@@ -486,6 +670,7 @@ def build_triton_replay(
 
 
 __all__ = [
+    "TritonReplayBindingError",
     "TritonReplayBuildError",
     "TritonReplayCleanupError",
     "TritonReplayError",

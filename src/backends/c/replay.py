@@ -12,35 +12,34 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
+from backends._shared import IDENTITY as _IDENTITY
+from backends._shared import SYMBOL as _SYMBOL
+from backends._shared import TARGET as _TARGET
+from backends._shared import json_identity
 from execution.ir import (
     ArenaBufferRef,
     CompiledProgram,
     ConstantRef,
     ExecutionPlan,
+    InputBindingMode,
     InputRef,
     KernelCall,
 )
 from execution.replay import ReplayBuild, ReplayUnavailable, replay_eligibility
-from schedule.memory import MemoryPlan
 from schedule.ir import Schedule
-
-from backends._shared import IDENTITY as _IDENTITY
-from backends._shared import SYMBOL as _SYMBOL
-from backends._shared import TARGET as _TARGET
-from backends._shared import json_identity
+from schedule.memory import MemoryPlan
 
 from .compiler import (
     CBufferMetadata,
     CCompilationError,
     CKernelResource,
+    ClangProbe,
     COptions,
     CResourceError,
-    ClangProbe,
     _config_identity,
     _run,
     build_clang_argv,
 )
-
 
 REPLAY_ABI_VERSION = "smol-c-replay-v1"
 _REPLAY_SYMBOL = "replay_"
@@ -71,6 +70,7 @@ def _plan_payload(plan: ExecutionPlan, compiled: tuple[CompiledProgram, ...]) ->
     )
     return (
         tuple((ref.logical_buffer_id, ref.input_index) for ref in plan.inputs),
+        tuple(mode.value for mode in plan.input_binding_modes),
         tuple((ref.logical_buffer_id, ref.constant_index) for ref in plan.constants),
         tuple((ref.logical_buffer_id, ref.offset) for ref in plan.outputs),
         manifests,
@@ -159,6 +159,7 @@ class CReplayResource:
     _closed: bool = field(default=False, repr=False, compare=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
     parallelized: bool = False
+    input_binding_modes: tuple[InputBindingMode, ...] = ()
 
     @property
     def closed(self) -> bool:
@@ -199,6 +200,13 @@ class CReplayResource:
             or self.constant_count != len(self.constant_buffers)
         ):
             raise ValueError("replay binding metadata counts disagree")
+        modes = self.input_binding_modes or (
+            InputBindingMode.STAGED,
+        ) * self.input_count
+        if len(modes) != self.input_count or any(
+            type(mode) is not InputBindingMode for mode in modes
+        ):
+            raise ValueError("replay input binding modes are invalid")
         if (
             self.function_table_length != len(self.function_table)
             or self.function_table_length != len(self.kernel_artifact_identities)
@@ -267,6 +275,12 @@ class CReplayResource:
             for item in plan.compiled_programs
         ):
             raise ValueError("replay manifest identity does not match the execution plan")
+        if plan is not None:
+            captured_modes = self.input_binding_modes or (
+                InputBindingMode.STAGED,
+            ) * self.input_count
+            if captured_modes != plan.input_binding_modes:
+                raise ValueError("replay input binding modes do not match the execution plan")
 
 
 def build_c_replay(
@@ -378,6 +392,7 @@ def build_c_replay(
             function_table_length=len(table),
             input_buffers=tuple(_metadata(schedule, ref.logical_buffer_id) for ref in plan.inputs),
             constant_buffers=tuple(_metadata(schedule, ref.logical_buffer_id) for ref in plan.constants),
+            input_binding_modes=plan.input_binding_modes,
             kernel_artifact_identities=tuple(
                 cast(CKernelResource, bundle.resource).artifact_identity for bundle in compiled
             ),
@@ -413,4 +428,4 @@ def build_c_replay(
         raise
 
 
-__all__ = ["CReplayResource", "REPLAY_ABI_VERSION", "build_c_replay"]
+__all__ = ["REPLAY_ABI_VERSION", "CReplayResource", "build_c_replay"]

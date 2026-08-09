@@ -32,10 +32,28 @@ def test_evidence_schema_rejects_missing_required_run() -> None:
 
 
 def test_evidence_schema_accepts_corrected_warmup_and_driver_metadata() -> None:
-    graph = {"replay_staging_bytes": 0, "replay_enabled": True}
+    graph = {
+        "replay_staging_bytes": 0,
+        "replay_enabled": True,
+        "staged_input_bytes": 0,
+        "stable_input_bytes": 1,
+        "stable_input_count": 1,
+    }
     block_entries = [
-        {"replay_staging_bytes": 0, "executions_per_step": 1},
-        {"replay_staging_bytes": 0, "executions_per_step": 1},
+        {
+            "replay_staging_bytes": 0,
+            "executions_per_step": 1,
+            "staged_input_bytes": 0,
+            "stable_input_bytes": 1,
+            "stable_input_count": 1,
+        },
+        {
+            "replay_staging_bytes": 0,
+            "executions_per_step": 1,
+            "staged_input_bytes": 0,
+            "stable_input_bytes": 1,
+            "stable_input_count": 1,
+        },
     ]
     diagnostics = {
         "graphs": {"embed": graph, "block": graph, "head": graph},
@@ -83,24 +101,38 @@ def test_tiny_gpu_evidence_matches_all_paths_on_target() -> None:
     expanded = (
         graphs["embed"]["replay_staging_bytes"]
         + sum(
-            block_bytes[layer % len(block_bytes)]["replay_staging_bytes"]
+            block_bytes[layer]["replay_staging_bytes"]
             for layer in range(record["config"]["num_layers"])
         )
         + graphs["head"]["replay_staging_bytes"]
     )
     assert diagnostics["replay_staging_bytes_per_step"] == expanded
-    assert diagnostics["replay_staging_bytes_per_step"] == 10496
+    assert diagnostics["replay_staging_bytes_per_step"] == 1152
     assert diagnostics["block_executions_per_step"] == (1, 1)
+    assert diagnostics["block_executable_count"] == record["config"]["num_layers"]
+    assert diagnostics["block_program_set_shared"] is True
     assert graphs["block"]["executions_per_step"] == record["config"]["num_layers"]
-    assert graphs["block"]["replay_staging_bytes_per_step"] == 8080
-    assert [entry["replay_staging_bytes"] for entry in block_bytes] == [4040, 4040]
+    assert graphs["block"]["replay_staging_bytes_per_step"] == 1104
+    assert [entry["replay_staging_bytes"] for entry in block_bytes] == [552, 552]
+    assert graphs["embed"]["staged_input_count"] == 2
+    assert graphs["embed"]["staged_input_bytes"] == 16
+    assert graphs["embed"]["stable_input_count"] == 2
+    assert graphs["embed"]["stable_input_bytes"] == 1280
+    assert all(entry["staged_input_count"] == 4 for entry in block_bytes)
+    assert all(entry["staged_input_bytes"] == 552 for entry in block_bytes)
+    assert all(entry["stable_input_count"] == 12 for entry in block_bytes)
+    assert all(entry["stable_input_bytes"] == 3488 for entry in block_bytes)
+    assert graphs["head"]["staged_input_count"] == 1
+    assert graphs["head"]["staged_input_bytes"] == 32
+    assert graphs["head"]["stable_input_count"] == 3
+    assert graphs["head"]["stable_input_bytes"] == 1088
     assert diagnostics["replay_staging_bytes_per_step"] > (
         graphs["embed"]["replay_staging_bytes"]
         + block_bytes[0]["replay_staging_bytes"]
         + graphs["head"]["replay_staging_bytes"]
     )
     assert runs["triton_auto"]["staging_bytes"] == diagnostics["replay_staging_bytes_per_step"]
-    assert runs["triton_auto"]["replay_staging_bytes_per_step"] == 10496
+    assert runs["triton_auto"]["replay_staging_bytes_per_step"] == 1152
     assert runs["triton_off"]["ordinary_compile_seconds"] >= 0
     assert isinstance(runs["triton_off"]["ordinary_first_step_jit_warmup_ms"], (int, float))
     assert isinstance(record["ordinary_first_step_jit_warmup_ms"], (int, float))
@@ -130,4 +162,25 @@ def test_profiled_replay_runner_preserves_replay_and_matches_ordinary() -> None:
         assert after["graphs"]["embed"]["replay_enabled"] is True
     finally:
         runner.close()
+        runner.close()
+
+
+def test_required_replay_captures_one_stable_parameter_set_per_gpu_layer() -> None:
+    _require_target()
+    state = _state(np.dtype(np.float32), seed=23)
+    runner = GPT2Runner(_model(np.dtype(np.float32), "gpu", state), device="gpu", replay="required")
+    try:
+        assert runner.block_executables is not None
+        assert len(runner.block_executables) == 2
+        assert len({id(executable.program_set) for executable in runner.block_executables}) == 1
+        assert all(executable.executable.replay_enabled for executable in runner.block_executables)
+        first_stable = runner.block_executables[0].executable._stable_inputs
+        second_stable = runner.block_executables[1].executable._stable_inputs
+        assert len(first_stable) == len(second_stable) == 12
+        assert any(left is not right for left, right in zip(first_stable, second_stable, strict=True))
+        assert runner.embed_executable is not None and runner.embed_executable.executable.replay_enabled
+        assert runner.head_executable is not None and runner.head_executable.executable.replay_enabled
+        logits = runner.step(1)
+        assert logits.shape == (1, 32)
+    finally:
         runner.close()

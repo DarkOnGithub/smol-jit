@@ -12,9 +12,12 @@ from execution import (
     CompiledProgramManifest,
     ConstantRef,
     Executable,
+    InputBindingMode,
     InputRef,
     LaunchError,
     NativeTiming,
+    ReplayBuild,
+    ReplayUnavailable,
     Synchronize,
     build_execution_plan,
     prepare,
@@ -40,6 +43,25 @@ class FakeBuffer:
                 "nbytes",
                 int(np.prod(self.shape, dtype=np.int64)) * np.dtype(self.dtype).itemsize,
             )
+
+
+class PhysicalFakeBuffer(FakeBuffer):
+    @property
+    def strides(self) -> tuple[int, ...]:
+        itemsize = np.dtype(self.dtype).itemsize
+        stride = itemsize
+        values = []
+        for extent in reversed(self.shape):
+            values.append(stride)
+            stride *= extent
+        return tuple(reversed(values))
+
+    @property
+    def is_contiguous(self) -> bool:
+        return True
+
+    def data_ptr(self) -> int:
+        return 1
 
 
 @dataclass(frozen=True)
@@ -394,6 +416,115 @@ def test_run_rejects_binding_metadata_and_device_mismatches() -> None:
         executable.run((FakeBuffer((4,), np.dtype("float32"), device="gpu"),))
 
 
+def test_stable_inputs_use_the_stable_subset_and_require_prepare_identity() -> None:
+    schedule, memory_plan = _chain()
+    compiled = _compiled()
+    backend = FakeBackend(2)
+    base = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    plan = replace(base, input_binding_modes=(InputBindingMode.STABLE,))
+    stable = PhysicalFakeBuffer((4,), np.dtype("float32"))
+    executable = prepare(
+        plan,
+        schedule=schedule,
+        runtime=FakeRuntime(),
+        memory_plan=memory_plan,
+        compiled=compiled,
+        backend=backend,
+        constants=(),
+        stable_inputs=(stable,),
+    )
+    executable.run((stable,))
+    with pytest.raises(ValueError, match="prepare-time adapter"):
+        executable.run((FakeBuffer((4,), np.dtype("float32")),))
+    executable.clear()
+
+    with pytest.raises(ValueError, match="STABLE input subset"):
+        prepare(
+            plan,
+            schedule=schedule,
+            runtime=FakeRuntime(),
+            memory_plan=memory_plan,
+            compiled=compiled,
+            backend=backend,
+            constants=(),
+        )
+
+
+def test_stable_preparation_fails_closed_without_physical_storage_evidence() -> None:
+    schedule, memory_plan = _chain()
+    compiled = _compiled()
+    backend = FakeBackend(2)
+    base = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    plan = replace(base, input_binding_modes=(InputBindingMode.STABLE,))
+
+    class NoPointer:
+        shape = (4,)
+        dtype = np.dtype("float32")
+        device = "cpu"
+        nbytes = 16
+        memory_space = "cpu"
+        strides = (4,)
+        is_contiguous = True
+
+    with pytest.raises(TypeError, match="data pointer"):
+        prepare(
+            plan,
+            schedule=schedule,
+            runtime=FakeRuntime(),
+            memory_plan=memory_plan,
+            compiled=compiled,
+            backend=backend,
+            constants=(),
+            stable_inputs=(NoPointer(),),
+        )
+
+
+def test_stable_storage_rebinding_is_rejected_before_launch() -> None:
+    schedule, memory_plan = _chain()
+    compiled = _compiled()
+    backend = FakeBackend(2)
+    plan = replace(
+        build_execution_plan(schedule, memory_plan, compiled, backend=backend),
+        input_binding_modes=(InputBindingMode.STABLE,),
+    )
+
+    class MutablePhysical:
+        shape = (4,)
+        dtype = np.dtype("float32")
+        device = "cpu"
+        nbytes = 16
+        memory_space = "cpu"
+        strides = (4,)
+        is_contiguous = True
+
+        def __init__(self):
+            self.pointer = 101
+
+        def data_ptr(self):
+            return self.pointer
+
+    stable = MutablePhysical()
+    runtime = FakeRuntime()
+    executable = prepare(
+        plan,
+        schedule=schedule,
+        runtime=runtime,
+        memory_plan=memory_plan,
+        compiled=compiled,
+        backend=backend,
+        constants=(),
+        stable_inputs=(stable,),
+    )
+    try:
+        executable.run((stable,))
+        stable.pointer = 202
+        with pytest.raises(ValueError, match="physical binding changed"):
+            executable.run((stable,))
+        assert len(runtime.launches) == 2
+    finally:
+        executable.clear()
+
+
 def test_run_rejects_external_copy_source_overflow_before_dispatch() -> None:
     schedule, memory_plan = _chain()
     compiled = _compiled()
@@ -529,6 +660,36 @@ def test_bound_replay_failure_rolls_back_bound_storage_and_programs() -> None:
         )
     assert backend.bound is not None
     assert len(runtime.freed) == 1
+    assert backend.cleared == ["program-0", "program-1"]
+
+
+@pytest.mark.parametrize("bound_result", [None, ReplayBuild(None, "capture unavailable")])
+def test_required_replay_rejects_missing_bound_resource(bound_result) -> None:
+    schedule, memory_plan = _chain()
+    compiled = _compiled()
+
+    class RequiredBackend(FakeBackend):
+        options = type("Options", (), {"replay": "required"})()
+
+        def __init__(self, result):
+            super().__init__(2)
+            self.result = result
+
+        def build_bound_replay(self, *args, **kwargs):
+            return self.result
+
+    backend = RequiredBackend(bound_result)
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    with pytest.raises(ReplayUnavailable, match="capture unavailable|required replay"):
+        prepare(
+            plan,
+            schedule=schedule,
+            runtime=FakeRuntime(),
+            memory_plan=memory_plan,
+            compiled=compiled,
+            backend=backend,
+            constants=(),
+        )
     assert backend.cleared == ["program-0", "program-1"]
 
 

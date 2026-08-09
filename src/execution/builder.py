@@ -21,6 +21,7 @@ from .ir import (
     CompiledProgramManifest,
     ConstantRef,
     ExecutionPlan,
+    InputBindingMode,
     InputRef,
     KernelCall,
     validate_execution_plan,
@@ -124,6 +125,7 @@ def _build_execution_plan_impl(
     *,
     backend: object,
     release_compiled_on_failure: bool,
+    input_binding_modes: tuple[InputBindingMode, ...] = (),
 ) -> ExecutionPlan:
     """Build the default serial kernel-call plan for one selected device."""
     if type(schedule) is not Schedule:
@@ -217,7 +219,14 @@ def _build_execution_plan_impl(
         )
         for manifest in manifests
     )
-    plan = ExecutionPlan(input_refs, constant_refs, outputs, manifests, steps)
+    plan = ExecutionPlan(
+        input_refs,
+        constant_refs,
+        outputs,
+        manifests,
+        steps,
+        input_binding_modes,
+    )
     validate_execution_plan(plan, memory_plan)
     return plan
 
@@ -229,6 +238,7 @@ def _build_execution_plan(
     *,
     backend: object,
     release_compiled_on_failure: bool,
+    input_binding_modes: tuple[InputBindingMode, ...] = (),
 ) -> ExecutionPlan:
     with stage("execution.plan_build"):
         plan = _build_execution_plan_impl(
@@ -237,6 +247,7 @@ def _build_execution_plan(
             compiled,
             backend=backend,
             release_compiled_on_failure=release_compiled_on_failure,
+            input_binding_modes=input_binding_modes,
         )
         progress("execution.plan_build", 1, 1)
     return plan
@@ -248,6 +259,7 @@ def build_execution_plan(
     compiled: tuple[CompiledProgram, ...],
     *,
     backend: object,
+    input_binding_modes: tuple[InputBindingMode, ...] = (),
 ) -> ExecutionPlan:
     """Build a plan and retain the builder's historical destructive rollback."""
     return _build_execution_plan(
@@ -256,6 +268,7 @@ def build_execution_plan(
         compiled,
         backend=backend,
         release_compiled_on_failure=True,
+        input_binding_modes=input_binding_modes,
     )
 
 

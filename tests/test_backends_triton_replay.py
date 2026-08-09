@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import types
+from contextlib import contextmanager
 
+import numpy as np
 import pytest
 
 from backends.triton import TritonBackend, TritonOptions
@@ -9,7 +11,7 @@ from backends.triton.replay import (
     TritonReplayBuildError,
     TritonReplayResource,
 )
-from execution.ir import ExecutionPlan, Synchronize
+from execution.ir import ExecutionPlan, InputBindingMode, Synchronize
 from execution.replay import ReplayUnavailable
 
 
@@ -97,3 +99,108 @@ def test_bound_capture_failure_has_auto_and_required_semantics(monkeypatch) -> N
     )
     with pytest.raises(ReplayUnavailable, match="capture failed"):
         required.build_bound_replay(plan, (), object(), object(), {}, ())
+
+
+def test_mixed_replay_binds_stable_directly_and_stages_only_staged_inputs() -> None:
+    class Error:
+        def zero_(self):
+            return self
+
+    class Graph:
+        def __init__(self):
+            self.replays = 0
+
+        def replay(self):
+            self.replays += 1
+
+    class Runtime:
+        def __init__(self):
+            self.graph = Graph()
+            self.error = Error()
+            self.copies = []
+
+        @contextmanager
+        def _owned_stream_with_handoff(self, buffers=()):
+            yield
+
+        def validate_external_buffer(self, buffer, *, dtype, nbytes):
+            assert buffer.dtype == dtype
+            assert buffer.nbytes == nbytes
+
+        def physical_signature(self, buffer):
+            return buffer.signature
+
+        def copy_bytes_on_owned(self, source, destination, *, nbytes):
+            self.copies.append((source, destination, nbytes))
+
+    stable = types.SimpleNamespace(dtype=np.dtype("float32"), nbytes=4, signature=("stable",))
+    staged = types.SimpleNamespace(dtype=np.dtype("float32"), nbytes=4, signature=("staged",))
+    staging = object()
+    runtime = Runtime()
+    replay = TritonReplayResource(
+        runtime=runtime,
+        graph=runtime.graph,
+        input_staging=(staging,),
+        replay_error=runtime.error,
+        input_specs=((0, np.dtype("float32"), 4), (1, np.dtype("float32"), 4)),
+        constants=(),
+        arena_views={},
+        resources=(),
+        launches=(),
+        plan_identity="plan",
+        manifest_identity="manifest",
+        options=TritonOptions(replay="auto"),
+        error_capability=False,
+        input_modes=(InputBindingMode.STABLE, InputBindingMode.STAGED),
+        stable_inputs=(stable,),
+        stable_signatures=(("stable",),),
+    )
+
+    replay.replay((stable, staged, object()))
+    assert runtime.copies == [(staged, staging, 4)]
+    assert runtime.graph.replays == 1
+    assert replay.binding_diagnostics["staged_input_count"] == 1
+    assert replay.binding_diagnostics["stable_input_count"] == 1
+    with pytest.raises(ValueError, match="prepare-time adapter"):
+        replay.replay((types.SimpleNamespace(dtype=stable.dtype, nbytes=4, signature=("stable",)), staged, object()))
+    assert runtime.copies == [(staged, staging, 4)]
+    stable.signature = ("rebound",)
+    with pytest.raises(ValueError, match="physical binding changed"):
+        replay.replay((stable, staged, object()))
+    assert runtime.copies == [(staged, staging, 4)]
+
+
+def test_captured_binding_identity_includes_stable_and_constant_signatures() -> None:
+    class Runtime:
+        def physical_signature(self, buffer):
+            return buffer.signature
+
+    stable = types.SimpleNamespace(signature=("stable",))
+    constant = types.SimpleNamespace(signature=("constant",))
+
+    def make(stable_signature, constant_signature):
+        return TritonReplayResource(
+            runtime=Runtime(),
+            graph=object(),
+            input_staging=(),
+            replay_error=object(),
+            input_specs=((0, np.dtype("float32"), 4),),
+            constants=(constant,),
+            arena_views={},
+            resources=(),
+            launches=(),
+            plan_identity="plan",
+            manifest_identity="manifest",
+            options=TritonOptions(replay="auto"),
+            error_capability=False,
+            input_modes=(InputBindingMode.STABLE,),
+            stable_inputs=(stable,),
+            stable_signatures=(stable_signature,),
+            constant_signatures=(constant_signature,),
+        )
+
+    first = make(("stable",), ("constant",))
+    stable_changed = make(("stable-rebound",), ("constant",))
+    constant_changed = make(("stable",), ("constant-rebound",))
+    assert first.captured_bindings_identity != stable_changed.captured_bindings_identity
+    assert first.captured_bindings_identity != constant_changed.captured_bindings_identity

@@ -286,9 +286,35 @@ def validate_record(record: dict[str, object]) -> None:
         actual_counts = tuple(int(entry["executions_per_step"]) for entry in block_executables)
         expected_staging = embed_bytes + block_bytes + head_bytes
         actual_staging = int(diagnostics["replay_staging_bytes_per_step"])
+        staged_formula = (
+            int(graphs["embed"]["staged_input_bytes"])
+            + sum(
+                int(entry["staged_input_bytes"]) * int(entry["executions_per_step"])
+                for entry in block_executables
+            )
+            + int(graphs["head"]["staged_input_bytes"])
+        )
+        stable_bytes = (
+            int(graphs["embed"]["stable_input_bytes"])
+            + sum(
+                int(entry["stable_input_bytes"]) * int(entry["executions_per_step"])
+                for entry in block_executables
+            )
+            + int(graphs["head"]["stable_input_bytes"])
+        )
+        stable_counts = (
+            int(graphs["embed"]["stable_input_count"])
+            + sum(
+                int(entry["stable_input_count"]) * int(entry["executions_per_step"])
+                for entry in block_executables
+            )
+            + int(graphs["head"]["stable_input_count"])
+        )
     except (KeyError, TypeError, ValueError) as error:
-        raise ValueError("invalid replay staging accounting") from error
-    if not block_executables or actual_counts != expected_counts:
+        raise ValueError("invalid stable/staged replay accounting") from error
+    if not block_executables or len(block_executables) != int(cast(Any, config["num_layers"])):
+        raise ValueError("GPU block executable count must equal the layer count")
+    if actual_counts != expected_counts:
         raise ValueError(
             f"block execution formula mismatch: {actual_counts} != {expected_counts}"
         )
@@ -296,6 +322,12 @@ def validate_record(record: dict[str, object]) -> None:
         raise ValueError(
             f"replay staging formula mismatch: {actual_staging} != {expected_staging}"
         )
+    if actual_staging != staged_formula:
+        raise ValueError(
+            f"residual staging formula mismatch: {actual_staging} != {staged_formula}"
+        )
+    if stable_bytes <= 0 or stable_counts <= 0:
+        raise ValueError("stable replay diagnostics are empty")
     if int(auto.get("staging_bytes", -1)) != actual_staging:
         raise ValueError("run staging_bytes must use replay_staging_bytes_per_step")
     if diagnostics.get("replay_enabled_for_step") is not True:

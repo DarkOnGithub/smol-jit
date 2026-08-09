@@ -736,6 +736,20 @@ class TorchCudaExecutionRuntime:
             raise ValueError("replay input byte size does not match the captured ABI")
         return tensor
 
+    def physical_signature(self, buffer: object) -> tuple[object, ...]:
+        """Return the CUDA storage signature used by stable replay bindings."""
+        tensor = _buffer_tensor(buffer, name="replay physical binding", torch_module=self._torch)
+        device = getattr(tensor, "device", None)
+        return (
+            int(cast(Any, tensor).data_ptr()),
+            tuple(int(value) for value in tensor.shape),
+            tuple(int(value) for value in tensor.stride()),
+            bool(tensor.is_contiguous()),
+            torch_dtype_to_engine(tensor.dtype, torch_module=self._torch).str,
+            (getattr(device, "type", None), getattr(device, "index", None)),
+            int(tensor.nbytes),
+        )
+
     def copy_bytes_on_owned(
         self, source: object, destination: object, *, nbytes: int
     ) -> None:

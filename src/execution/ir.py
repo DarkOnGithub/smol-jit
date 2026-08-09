@@ -8,6 +8,7 @@ which require those objects live in :mod:`execution.builder`.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 from typing import TYPE_CHECKING, cast
 
 from core.validation import require_integer
@@ -37,6 +38,19 @@ class InputRef(BufferRef):
             self, "logical_buffer_id", _integer(self.logical_buffer_id, "logical_buffer_id")
         )
         object.__setattr__(self, "input_index", _integer(self.input_index, "input_index"))
+
+
+class InputBindingMode(str, Enum):
+    """Replay binding policy for one execution-plan input.
+
+    ``STAGED`` is intentionally the zero-configuration behavior.  ``STABLE``
+    is an explicit promise that preparation and every subsequent run will use
+    the same adapter and physical storage for that input; it does not promise
+    that the bytes themselves are immutable.
+    """
+
+    STAGED = "staged"
+    STABLE = "stable"
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +160,7 @@ class ExecutionPlan:
     outputs: tuple[ArenaBufferRef, ...]
     compiled_programs: tuple[CompiledProgramManifest, ...]
     steps: tuple[ExecutionStep, ...]
+    input_binding_modes: tuple[InputBindingMode, ...] = ()
 
     def __post_init__(self) -> None:
         for name in (
@@ -156,6 +171,14 @@ class ExecutionPlan:
             "steps",
         ):
             object.__setattr__(self, name, tuple(getattr(self, name)))
+        modes = tuple(self.input_binding_modes)
+        if not modes:
+            modes = (InputBindingMode.STAGED,) * len(self.inputs)
+        elif len(modes) != len(self.inputs):
+            raise ValueError("input_binding_modes count must match plan inputs")
+        if any(type(mode) is not InputBindingMode for mode in modes):
+            raise TypeError("input_binding_modes must contain exact InputBindingMode values")
+        object.__setattr__(self, "input_binding_modes", modes)
 
     def render(self) -> str:
         return render_execution_plan(self)
@@ -178,7 +201,10 @@ def render_execution_plan(plan: ExecutionPlan) -> str:
     """Render stable diagnostic text without resources or object addresses."""
     if type(plan) is not ExecutionPlan:
         raise TypeError("plan must be an ExecutionPlan")
-    inputs = ", ".join(_ref_text(ref) for ref in plan.inputs)
+    inputs = ", ".join(
+        f"{_ref_text(ref)}(mode={mode.name})"
+        for ref, mode in zip(plan.inputs, plan.input_binding_modes)
+    )
     constants = ", ".join(_ref_text(ref) for ref in plan.constants)
     outputs = ", ".join(_ref_text(ref) for ref in plan.outputs)
     programs = ", ".join(f"p{manifest.program_id}" for manifest in plan.compiled_programs)
@@ -252,6 +278,12 @@ def validate_execution_plan(plan: ExecutionPlan, memory_plan: MemoryPlan) -> Non
         raise TypeError("plan record collections must be tuples")
     if type(plan.steps) is not tuple:
         raise TypeError("plan steps must be a tuple")
+    if type(plan.input_binding_modes) is not tuple:
+        raise TypeError("plan input_binding_modes must be a tuple")
+    if len(plan.input_binding_modes) != len(plan.inputs):
+        raise ValueError("plan input_binding_modes count must match plan inputs")
+    if any(type(mode) is not InputBindingMode for mode in plan.input_binding_modes):
+        raise TypeError("plan input_binding_modes must contain exact InputBindingMode values")
 
     if any(type(ref) is not InputRef for ref in plan.inputs):
         raise TypeError("plan inputs must contain exact InputRef records")
@@ -375,6 +407,7 @@ __all__ = [
     "ConstantRef",
     "ExecutionPlan",
     "ExecutionStep",
+    "InputBindingMode",
     "InputRef",
     "KernelCall",
     "Synchronize",

@@ -6,7 +6,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager, suppress
-from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import numpy as np
 
@@ -24,13 +24,14 @@ from .ir import (
     CompiledProgram,
     ConstantRef,
     ExecutionPlan,
+    InputBindingMode,
     InputRef,
     KernelCall,
     Synchronize,
     validate_execution_plan,
 )
 from .profiling import KernelTiming, NativeTiming, ProfileResult
-from .replay import ReplayBuild
+from .replay import ReplayBuild, ReplayUnavailable
 
 if TYPE_CHECKING:
     from core.tensor.tensor import TensorSpec
@@ -185,6 +186,193 @@ def _buffer_metadata(buffer: object, name: str) -> tuple[tuple[int, ...], np.dty
     if not isinstance(size_value, int) or isinstance(size_value, bool) or size_value < 0:
         raise TypeError(f"{name} must expose a non-negative integer nbytes")
     return shape, dtype, device, size_value
+
+
+def _physical_binding_signature(buffer: object, *, name: str = "buffer") -> tuple[object, ...]:
+    """Describe physical storage without using object identity in diagnostics.
+
+    Backends with richer device adapters may provide ``physical_signature`` on
+    their runtime.  This conservative fallback covers NumPy buffers and the
+    adapter shape used by the CPU runtime, while retaining pointer/storage
+    changes for mutable wrappers.
+    """
+    value = getattr(buffer, "tensor", getattr(buffer, "array", buffer))
+    shape_value = getattr(value, "shape", getattr(buffer, "shape", None))
+    if shape_value is None:
+        raise TypeError(f"{name} must expose physical shape metadata")
+    shape = tuple(int(item) for item in shape_value)
+
+    stride_value = getattr(value, "stride", None)
+    if callable(stride_value):
+        strides = tuple(int(item) for item in cast(Any, stride_value)())
+    else:
+        raw_strides = getattr(value, "strides", getattr(buffer, "strides", None))
+        strides = None if raw_strides is None else tuple(int(item) for item in raw_strides)
+    if strides is None:
+        raise TypeError(f"{name} must expose physical strides")
+
+    contiguous_value = getattr(value, "is_contiguous", None)
+    if callable(contiguous_value):
+        contiguous = bool(contiguous_value())
+    elif contiguous_value is not None:
+        contiguous = bool(contiguous_value)
+    else:
+        flags = getattr(value, "flags", getattr(buffer, "flags", None))
+        contiguous_value = None if flags is None else getattr(flags, "c_contiguous", None)
+        if contiguous_value is None:
+            raise TypeError(f"{name} must expose physical contiguity")
+        contiguous = bool(contiguous_value)
+    if type(contiguous) is not bool:
+        raise TypeError(f"{name} must expose physical contiguity")
+
+    dtype_value = getattr(value, "dtype", getattr(buffer, "dtype", None))
+    try:
+        dtype = np.dtype(dtype_value).str
+    except (TypeError, ValueError) as error:
+        raise TypeError(f"{name} has invalid physical dtype metadata") from error
+
+    device_value = getattr(value, "device", getattr(buffer, "device", None))
+    if device_value is None and isinstance(value, np.ndarray):
+        device_value = "cpu"
+    if isinstance(device_value, str):
+        device_text = str(device_value)
+        device_type = None
+        device_index = None
+        if ":" in device_text:
+            device_type, index_text = device_text.split(":", 1)
+            try:
+                device_index = int(index_text)
+            except ValueError:
+                device_index = None
+        else:
+            device_type = device_text
+    else:
+        device_type = getattr(device_value, "type", None)
+        device_index = getattr(device_value, "index", None)
+    if not isinstance(device_type, str) or not device_type:
+        raise TypeError(f"{name} must expose physical device metadata")
+    if device_type in {"cuda", "gpu"} and (
+        not isinstance(device_index, int) or isinstance(device_index, bool)
+    ):
+        raise TypeError(f"{name} must expose a CUDA device index")
+    device = (device_type, None if device_index is None else int(device_index))
+
+    nbytes_value = getattr(value, "nbytes", getattr(buffer, "nbytes", None))
+    if (
+        not isinstance(nbytes_value, int)
+        or isinstance(nbytes_value, bool)
+        or nbytes_value < 0
+    ):
+        raise TypeError(f"{name} must expose a nonnegative physical integer nbytes")
+
+    pointer_value = getattr(value, "data_ptr", None)
+    if callable(pointer_value):
+        pointer = int(cast(Any, pointer_value)())
+    else:
+        ctypes_value = getattr(value, "ctypes", getattr(buffer, "ctypes", None))
+        pointer = getattr(ctypes_value, "data", None)
+        if pointer is not None:
+            pointer = int(pointer)
+    if nbytes_value and (not isinstance(pointer, int) or pointer <= 0):
+        raise TypeError(f"{name} must expose a physical data pointer for non-empty storage")
+    return (pointer, shape, strides, contiguous, dtype, device, int(nbytes_value))
+
+
+def _canonical_physical_signature(
+    signature: object, *, name: str = "buffer"
+) -> tuple[object, ...]:
+    """Validate the fixed physical-signature evidence supplied by a runtime."""
+    if type(signature) is not tuple or len(signature) != 7:
+        raise TypeError(f"{name} physical signature lacks required evidence")
+    pointer, shape, strides, contiguous, dtype, device, nbytes = signature
+    if type(shape) is not tuple or any(
+        type(item) is not int or isinstance(item, bool) or item < 0 for item in shape
+    ):
+        raise TypeError(f"{name} physical shape evidence is invalid")
+    if type(strides) is not tuple or any(
+        type(item) is not int or isinstance(item, bool) for item in strides
+    ):
+        raise TypeError(f"{name} physical stride evidence is invalid")
+    if type(contiguous) is not bool:
+        raise TypeError(f"{name} physical contiguity evidence is invalid")
+    try:
+        dtype_text = np.dtype(dtype).str
+    except (TypeError, ValueError) as error:
+        raise TypeError(f"{name} physical dtype evidence is invalid") from error
+    if type(device) is not tuple or len(device) != 2:
+        raise TypeError(f"{name} physical device evidence is invalid")
+    device_type, device_index = device
+    if not isinstance(device_type, str) or not device_type:
+        raise TypeError(f"{name} physical device evidence is invalid")
+    if device_type in {"cuda", "gpu"} and (
+        type(device_index) is not int or isinstance(device_index, bool)
+    ):
+        raise TypeError(f"{name} physical device index evidence is invalid")
+    if device_index is not None and (
+        type(device_index) is not int or isinstance(device_index, bool)
+    ):
+        raise TypeError(f"{name} physical device index evidence is invalid")
+    if type(nbytes) is not int or nbytes < 0:
+        raise TypeError(f"{name} physical byte-size evidence is invalid")
+    if nbytes and (type(pointer) is not int or pointer <= 0):
+        raise TypeError(f"{name} physical pointer evidence is invalid")
+    return (
+        pointer,
+        shape,
+        strides,
+        contiguous,
+        dtype_text,
+        (device_type, device_index),
+        nbytes,
+    )
+
+
+def _runtime_physical_binding_signature(
+    runtime: object, buffer: object, *, name: str = "buffer"
+) -> tuple[object, ...]:
+    method = getattr(runtime, "physical_signature", None)
+    if callable(method):
+        return _canonical_physical_signature(method(buffer), name=name)
+    return _physical_binding_signature(buffer, name=name)
+
+
+def _stable_input_refs(plan: ExecutionPlan) -> tuple[InputRef, ...]:
+    return tuple(
+        ref
+        for ref, mode in zip(plan.inputs, plan.input_binding_modes)
+        if mode is InputBindingMode.STABLE
+    )
+
+
+def _validate_stable_inputs(
+    stable_inputs: tuple[object, ...],
+    plan: ExecutionPlan,
+    schedule: Schedule,
+    selected_device: DeviceLike,
+    runtime: object,
+    *,
+    name: str = "stable_inputs",
+) -> tuple[tuple[object, ...], tuple[tuple[object, ...], ...]]:
+    if type(stable_inputs) is not tuple:
+        raise TypeError(f"{name} must be an exact tuple of external buffers")
+    refs = _stable_input_refs(plan)
+    if len(stable_inputs) != len(refs):
+        raise ValueError(f"{name} count must match the STABLE input subset")
+    sizes: list[object] = []
+    signatures: list[tuple[object, ...]] = []
+    for index, (binding, ref) in enumerate(zip(stable_inputs, refs)):
+        sizes.append(
+            _validate_external_buffer(
+                binding,
+                _schedule_spec(schedule, ref.logical_buffer_id),
+                selected_device,
+                f"{name}[{index}]",
+            )
+        )
+        signatures.append(
+            _runtime_physical_binding_signature(runtime, binding, name=f"{name}[{index}]")
+        )
+    return tuple(sizes), tuple(signatures)
 
 
 def _validate_external_buffer(
@@ -348,6 +536,7 @@ def _memory_signature(memory_plan: MemoryPlan) -> object:
 def _plan_signature(plan: ExecutionPlan) -> object:
     return (
         tuple((ref.logical_buffer_id, ref.input_index) for ref in plan.inputs),
+        tuple(mode.value for mode in plan.input_binding_modes),
         tuple((ref.logical_buffer_id, ref.constant_index) for ref in plan.constants),
         tuple((ref.logical_buffer_id, ref.offset) for ref in plan.outputs),
         tuple(
@@ -560,6 +749,8 @@ class Executable:
         views: dict[int, object],
         constants: tuple[object, ...],
         constant_sizes: tuple[int, ...],
+        stable_inputs: tuple[object, ...] = (),
+        stable_signatures: tuple[tuple[object, ...], ...] = (),
         replay_arena_base: object | None = None,
         local_replay_resource: object | None = None,
         local_replay_reason: str | None = None,
@@ -578,6 +769,8 @@ class Executable:
         self._views = views
         self._constants = constants
         self._constant_sizes = constant_sizes
+        self._stable_inputs = stable_inputs
+        self._stable_signatures = stable_signatures
         self._replay_arena_base = replay_arena_base
         self._local_replay_resource = local_replay_resource
         self._local_replay_reason = local_replay_reason
@@ -631,6 +824,26 @@ class Executable:
         with self._run_lease():
             return self._run_impl(inputs)
 
+    def _validate_stable_run_bindings(self, inputs: tuple[object, ...]) -> None:
+        refs = _stable_input_refs(self._plan)
+        if len(self._stable_inputs) != len(refs) or len(self._stable_signatures) != len(refs):
+            raise RuntimeError("prepared STABLE input bindings are inconsistent")
+        for index, (ref, expected, signature) in enumerate(
+            zip(refs, self._stable_inputs, self._stable_signatures)
+        ):
+            actual = inputs[ref.input_index]
+            if actual is not expected:
+                raise ValueError(
+                    f"inputs[{ref.input_index}] STABLE binding is not the prepare-time adapter"
+                )
+            current = _runtime_physical_binding_signature(
+                self._runtime, actual, name=f"inputs[{ref.input_index}]"
+            )
+            if current != signature:
+                raise ValueError(
+                    f"inputs[{ref.input_index}] STABLE physical binding changed"
+                )
+
     def _run_impl(self, inputs: tuple[ExternalBuffer, ...]) -> tuple[PhysicalBuffer, ...]:
         if type(inputs) is not tuple:
             raise TypeError("inputs must be an exact tuple of external buffers")
@@ -641,6 +854,7 @@ class Executable:
             self._memory_plan.device,
             "inputs",
         )
+        self._validate_stable_run_bindings(inputs)
 
         if self._local_replay_resource is not None:
             with self._replay_lock:
@@ -839,6 +1053,7 @@ class Executable:
         input_size_values = _validate_bindings(
             inputs, self._plan.inputs, self._schedule, self._memory_plan.device, "inputs"
         )
+        self._validate_stable_run_bindings(inputs)
         # Profiling deliberately bypasses replay: timings describe each normal
         # kernel launch, rather than one opaque replay dispatch.
         mode = "per_kernel"
@@ -928,6 +1143,8 @@ class Executable:
         self._views.clear()
         self._constants = ()
         self._constant_sizes = ()
+        self._stable_inputs = ()
+        self._stable_signatures = ()
         try:
             self._program_set._release_reference()
         except Exception as error:  # noqa: BLE001 - backend cleanup errors are opaque
@@ -1040,11 +1257,14 @@ def _prepare(
     compiled: tuple[CompiledProgram, ...] | None = None,
     backend: object | None = None,
     constants: tuple[ExternalBuffer, ...],
+    stable_inputs: tuple[ExternalBuffer, ...],
     program_set: PreparedProgramSet | None = None,
 ) -> Executable:
     """Prepare one independent arena, borrowing a shared program set if given."""
     if type(constants) is not tuple:
         raise TypeError("constants must be an exact tuple")
+    if type(stable_inputs) is not tuple:
+        raise TypeError("stable_inputs must be an exact tuple")
     if program_set is not None:
         if type(program_set) is not PreparedProgramSet:
             raise TypeError("program_set must be an exact PreparedProgramSet")
@@ -1079,6 +1299,13 @@ def _prepare(
     local_replay_reason: str | None = None
     try:
         selected_device = memory_plan.device
+        _, stable_signatures = _validate_stable_inputs(
+            stable_inputs,
+            plan,
+            schedule,
+            selected_device,
+            runtime,
+        )
         constant_sizes = _validate_bindings(
             constants, plan.constants, schedule, selected_device, "constants"
         )
@@ -1112,7 +1339,7 @@ def _prepare(
         bound_replay_enabled = callable(bound_builder) and replay_mode != "off"
         if bound_replay_enabled:
             try:
-                bound_result = cast(Callable[..., object], bound_builder)(
+                bound_args = (
                     plan,
                     program_set.compiled,
                     runtime,
@@ -1120,16 +1347,33 @@ def _prepare(
                     views,
                     prepared_constants,
                 )
+                if _stable_input_refs(plan):
+                    bound_result = cast(Callable[..., object], bound_builder)(
+                        *bound_args, stable_inputs=stable_inputs
+                    )
+                else:
+                    bound_result = cast(Callable[..., object], bound_builder)(*bound_args)
                 if isinstance(bound_result, ReplayBuild):
                     local_replay_resource = bound_result.resource
                     local_replay_reason = bound_result.reason
                 else:
                     local_replay_resource = bound_result
             except Exception as error:
+                if getattr(error, "replay_binding_violation", False):
+                    raise
                 if replay_mode == "auto":
                     local_replay_reason = f"bound replay unavailable: {error}"
                 else:
                     raise
+        if (
+            replay_mode == "required"
+            and program_set.replay_resource is None
+            and local_replay_resource is None
+        ):
+            reason = local_replay_reason or (
+                "required replay unavailable after executable-bound preparation"
+            )
+            raise ReplayUnavailable(reason)
         replay_arena_base = None
         if program_set.replay_resource is not None or local_replay_resource is not None:
             replay_arena_base = _typed_view(
@@ -1141,7 +1385,7 @@ def _prepare(
         executable = Executable(
             plan, schedule, memory_plan, runtime, program_set,
             physical_arena, arena_allocated, views, prepared_constants,
-            constant_sizes, replay_arena_base,
+            constant_sizes, stable_inputs, stable_signatures, replay_arena_base,
             local_replay_resource, local_replay_reason,
         )
     except Exception:
@@ -1192,6 +1436,7 @@ def prepare(
     compiled: tuple[CompiledProgram, ...] | None = None,
     backend: object | None = None,
     constants: tuple[ExternalBuffer, ...],
+    stable_inputs: tuple[ExternalBuffer, ...] = (),
     program_set: PreparedProgramSet | None = None,
 ) -> Executable:
     with stage("runtime.prepare"):
@@ -1203,6 +1448,7 @@ def prepare(
             compiled=compiled,
             backend=backend,
             constants=constants,
+            stable_inputs=stable_inputs,
             program_set=program_set,
         )
         progress("runtime.prepare", 1, 1)

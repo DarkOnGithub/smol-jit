@@ -14,6 +14,7 @@ from backends.backend import DeviceLike
 from core import Tensor
 from execution import (
     Executable,
+    InputBindingMode,
     PreparedProgramSet,
     ProfileResult,
     build_execution_plan,
@@ -170,6 +171,7 @@ class GraphExecutable:
         runtime: Any,
         program_set: PreparedProgramSet,
         constants: tuple[object, ...],
+        stable_inputs: tuple[object, ...] = (),
         compiled: tuple[Any, ...] = (),
     ) -> GraphExecutable:
         executable = prepare(
@@ -179,6 +181,7 @@ class GraphExecutable:
             memory_plan=memory_plan,
             program_set=program_set,
             constants=cast(Any, constants),
+            stable_inputs=cast(Any, stable_inputs),
         )
         try:
             return cls(
@@ -290,12 +293,44 @@ def _build_graph_spec(
     backend: Any,
     limits: KernelLimits | None = None,
     name: str,
+    stable_input_nodes: tuple[object, ...] = (),
 ) -> _GraphSpec:
     with stage(f"gpt2.graph.{name}"):
         schedule = create_schedule(outputs, limits=limits, use_cache=False)
         memory_plan = plan_memory(schedule)
+        stable_ids: set[int] = set()
+        for stable_node in stable_input_nodes:
+            matches = [
+                logical_id
+                for logical_id, buffer in enumerate(schedule.buffers)
+                if buffer.node is stable_node
+            ]
+            if len(matches) != 1:
+                raise ValueError(
+                    f"GPT-2 stable input node for {name!r} must occur exactly once"
+                )
+            logical_id = matches[0]
+            if logical_id not in memory_plan.external_input_buffer_ids:
+                raise ValueError(
+                    f"GPT-2 stable input node for {name!r} is not a plan input"
+                )
+            stable_ids.add(logical_id)
+        if len(stable_ids) != len(stable_input_nodes):
+            raise ValueError(f"GPT-2 stable input nodes for {name!r} must be unique")
+        input_binding_modes = tuple(
+            InputBindingMode.STABLE
+            if logical_id in stable_ids
+            else InputBindingMode.STAGED
+            for logical_id in memory_plan.external_input_buffer_ids
+        )
         compiled = compile_schedule(schedule, backend=backend)
-        plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+        plan = build_execution_plan(
+            schedule,
+            memory_plan,
+            compiled,
+            backend=backend,
+            input_binding_modes=input_binding_modes,
+        )
     return _GraphSpec(outputs, schedule, plan, memory_plan, compiled)
 
 
@@ -306,6 +341,28 @@ def _clear_unprepared(backend: Any, compiled: tuple[Any, ...]) -> None:
     for bundle in compiled:
         with suppress(Exception):
             clearer(bundle.resource)
+
+
+def _ordered_stable_bindings(
+    spec: _GraphSpec,
+    node_bindings: tuple[tuple[object, object], ...],
+) -> tuple[object, ...]:
+    """Order explicit model adapters by the plan's STABLE input subset."""
+    bindings = {id(node): value for node, value in node_bindings}
+    if len(bindings) != len(node_bindings):
+        raise ValueError("GPT-2 stable input nodes must be unique")
+    result: list[object] = []
+    for ref, mode in zip(spec.plan.inputs, spec.plan.input_binding_modes, strict=True):
+        if mode is not InputBindingMode.STABLE:
+            continue
+        node = spec.schedule.buffers[ref.logical_buffer_id].node
+        try:
+            result.append(bindings[id(node)])
+        except KeyError as error:
+            raise ValueError("GPT-2 stable input adapter is missing") from error
+    if len(result) != len(node_bindings):
+        raise ValueError("GPT-2 stable input adapter count does not match the plan")
+    return tuple(result)
 
 
 def _torch_dtype_for_engine(dtype: np.dtype, torch: Any) -> object:
@@ -417,9 +474,10 @@ class GPT2Runner:
         self._owns_runtime = False
         self._torch = None
         self.embed_executable: GraphExecutable | None = None
-        self.block_executables: tuple[GraphExecutable, GraphExecutable] | None = None
+        self.block_executables: tuple[GraphExecutable, ...] | None = None
         self.head_executable: GraphExecutable | None = None
         self._block_parameter_names: tuple[str, ...] = ()
+        self._block_parameter_nodes: tuple[Tensor, ...] = ()
         self._layer_parameters: tuple[dict[str, np.ndarray], ...] = ()
         self._layer_parameter_bindings: tuple[dict[str, object], ...] = ()
         self._parameter_buffers: dict[str, object] = {}
@@ -615,6 +673,13 @@ class GPT2Runner:
     def block_parameter_names(self) -> tuple[str, ...]:
         return self._block_parameter_names
 
+    def _block_executable_for_layer(self, layer: int) -> GraphExecutable:
+        executables = self.block_executables
+        if not executables:
+            raise RuntimeError("GPT-2 block executables are not prepared")
+        index = layer if getattr(self, "device", "cpu") == "gpu" else layer % len(executables)
+        return executables[index]
+
     @property
     def compiled_kernel_count(self) -> int:
         executables = [self.embed_executable, self.head_executable]
@@ -636,6 +701,43 @@ class GPT2Runner:
             replay = executable.executable
             resource = getattr(replay, "_replay_resource", None)
             staging = getattr(resource, "input_staging", ()) if resource is not None else ()
+            input_bytes = tuple(
+                int(
+                    np.prod(
+                        tuple(schedule_buffer.node.spec.shape),
+                        dtype=np.int64,
+                    )
+                    * np.dtype(schedule_buffer.node.spec.dtype).itemsize
+                )
+                for ref in executable.plan.inputs
+                for schedule_buffer in (
+                    executable.schedule.buffers[ref.logical_buffer_id],
+                )
+            )
+            modes = executable.plan.input_binding_modes
+            staged_count = sum(mode is InputBindingMode.STAGED for mode in modes)
+            stable_count = sum(mode is InputBindingMode.STABLE for mode in modes)
+            staged_bytes = sum(
+                nbytes for nbytes, mode in zip(input_bytes, modes, strict=True)
+                if mode is InputBindingMode.STAGED
+            )
+            stable_bytes = sum(
+                nbytes for nbytes, mode in zip(input_bytes, modes, strict=True)
+                if mode is InputBindingMode.STABLE
+            )
+            binding = getattr(resource, "binding_diagnostics", None)
+            if isinstance(binding, dict):
+                staged_count = int(binding.get("staged_input_count", staged_count))
+                staged_bytes = int(binding.get("staged_input_bytes", staged_bytes))
+                stable_count = int(binding.get("stable_input_count", stable_count))
+                stable_bytes = int(binding.get("stable_input_bytes", stable_bytes))
+            replay_staging_bytes = (
+                int(getattr(resource, "replay_staging_bytes"))
+                if resource is not None and hasattr(resource, "replay_staging_bytes")
+                else sum(int(getattr(item, "nbytes", 0)) for item in staging)
+                if resource is not None
+                else 0
+            )
             resources = tuple(
                 getattr(bundle, "resource", None) for bundle in executable.compiled
             )
@@ -656,9 +758,14 @@ class GPT2Runner:
             return {
                 "replay_enabled": replay.replay_enabled,
                 "replay_reason": replay.replay_reason,
-                "replay_staging_bytes": sum(
-                    int(getattr(item, "nbytes", 0)) for item in staging
-                ),
+                "input_binding_modes": tuple(mode.name for mode in modes),
+                "staged_input_count": staged_count,
+                "staged_input_bytes": staged_bytes,
+                "stable_input_count": stable_count,
+                "stable_input_bytes": stable_bytes,
+                "direct_input_count": stable_count,
+                "direct_input_bytes": stable_bytes,
+                "replay_staging_bytes": replay_staging_bytes,
                 "generated_kernel_count": len(resources),
                 "reduction_kernel_count": reduction_count,
                 "vector_reduction_kernel_count": vector_reduction_count,
@@ -680,13 +787,25 @@ class GPT2Runner:
         embed = snapshot(self.embed_executable) if self.embed_executable is not None else None
         head = snapshot(self.head_executable) if self.head_executable is not None else None
         block_entries = tuple(snapshot(executable) for executable in (self.block_executables or ()))
-        block_counts = tuple(
-            sum(layer % len(block_entries) == index for layer in range(self.config.num_layers))
-            for index in range(len(block_entries))
-        )
+        if block_entries and getattr(self, "device", "cpu") == "gpu":
+            block_counts = tuple(1 for _ in block_entries)
+            invoked_blocks = block_entries[: self.config.num_layers]
+        else:
+            block_counts = tuple(
+                sum(layer % len(block_entries) == index for layer in range(self.config.num_layers))
+                for index in range(len(block_entries))
+            ) if block_entries else ()
+            invoked_blocks = (
+                tuple(
+                    block_entries[layer % len(block_entries)]
+                    for layer in range(self.config.num_layers)
+                )
+                if block_entries
+                else ()
+            )
         block_staging_per_step = sum(
-            int(block_entries[layer % len(block_entries)]["replay_staging_bytes"])
-            for layer in range(self.config.num_layers)
+            int(entry["replay_staging_bytes"])
+            for entry in invoked_blocks
         ) if block_entries else 0
         if embed is not None:
             embed["executions_per_step"] = 1
@@ -722,11 +841,6 @@ class GPT2Runner:
             + block_staging_per_step
             + (int(head["replay_staging_bytes"]) if head is not None else 0)
         )
-        invoked_blocks = (
-            tuple(block_entries[layer % len(block_entries)] for layer in range(self.config.num_layers))
-            if block_entries
-            else ()
-        )
         replay_enabled_for_step = bool(
             embed is not None
             and head is not None
@@ -734,13 +848,19 @@ class GPT2Runner:
             and all(bool(entry["replay_enabled"]) for entry in (embed, *invoked_blocks, head))
         )
         return {
-            "device": self.device,
+            "device": getattr(self, "device", "cpu"),
             "backend": getattr(self.backend, "backend_name", type(self.backend).__name__),
             "runtime": type(self.runtime).__name__,
             "graphs": graphs,
             "replay_staging_bytes_per_step": replay_staging_bytes_per_step,
             "block_executables": block_details,
             "block_executions_per_step": block_counts,
+            "block_executable_count": len(block_entries),
+            "block_program_set_shared": bool(
+                block_entries
+                and len({id(executable.program_set) for executable in (self.block_executables or ())})
+                == 1
+            ),
             "replay_enabled_for_step": replay_enabled_for_step,
         }
 
@@ -768,12 +888,16 @@ class GPT2Runner:
             (wte.embedding(token_ids) + wpe.embedding(position),),
             backend=self.backend,
             name="embed",
+            stable_input_nodes=(wte.node, wpe.node) if self.device == "gpu" else (),
         )
 
         template = Block(config, dtype=dtype, device=self.device)
         template_parameters = tuple(template.named_parameters())
         template_shapes = {name: parameter.shape for name, parameter in template_parameters}
         self._block_parameter_names = _replace_parameter_inputs(template, dtype, self.device)
+        self._block_parameter_nodes = tuple(
+            parameter for _, parameter in template.named_parameters()
+        )
         hidden = Tensor.input("hidden", (1, config.embd_size), dtype=dtype, device=self.device)
         key_cache = Tensor.input(
             "key_cache",
@@ -817,6 +941,11 @@ class GPT2Runner:
                 backend=self.backend,
                 limits=KernelLimits(max_complexity=self.max_complexity),
                 name="block",
+                stable_input_nodes=(
+                    tuple(parameter.node for parameter in self._block_parameter_nodes)
+                    if self.device == "gpu"
+                    else ()
+                ),
             )
         except Exception:
             _clear_unprepared(self.backend, embed_spec.compiled)
@@ -838,7 +967,14 @@ class GPT2Runner:
         projection.weight = lm_head_weight
         try:
             head_spec = _build_graph_spec(
-                (projection(norm(head_hidden)),), backend=self.backend, name="head"
+                (projection(norm(head_hidden)),),
+                backend=self.backend,
+                name="head",
+                stable_input_nodes=(
+                    (ln_weight.node, ln_bias.node, lm_head_weight.node)
+                    if self.device == "gpu"
+                    else ()
+                ),
             )
         except Exception:
             _clear_unprepared(self.backend, embed_spec.compiled)
@@ -878,13 +1014,29 @@ class GPT2Runner:
 
         prepared_specs: set[int] = set()
         try:
+            embed_stable_inputs = (
+                _ordered_stable_bindings(
+                    embed_spec,
+                    (
+                        (wte.node, self._parameter_buffers["wte"]),
+                        (wpe.node, self._parameter_buffers["wpe"]),
+                    ),
+                )
+                if self.device == "gpu"
+                else ()
+            )
+            # ``prepare`` takes ownership of compiled resources before it
+            # attempts bound replay; its rollback handles failures from this
+            # point onward.
+            prepared_specs.add(id(embed_spec))
             self.embed_executable = _prepare_graph_with_backend(
                 embed_spec, runtime=self.runtime, backend=self.backend,
                 constants=graph_constants["embed"],
+                stable_inputs=embed_stable_inputs,
             )
-            prepared_specs.add(id(embed_spec))
             built.append(self.embed_executable)
 
+            prepared_specs.add(id(block_spec))
             program_set = prepare_program_set(
                 block_spec.plan,
                 schedule=block_spec.schedule,
@@ -892,10 +1044,32 @@ class GPT2Runner:
                 compiled=block_spec.compiled,
                 backend=self.backend,
             )
-            block_pair: list[GraphExecutable] = []
+            # The shared set now owns the block compiled resources, including
+            # any shared replay resource.  Do not let outer rollback clear
+            # them a second time if a layer-local preparation fails.
+            block_executables: list[GraphExecutable] = []
             try:
-                for _ in range(2):
-                    block_pair.append(
+                executable_count = (
+                    self.config.num_layers if self.device == "gpu" else 2
+                )
+                for layer in range(executable_count):
+                    layer_bindings = self._layer_parameter_bindings[layer]
+                    block_stable_inputs = (
+                        _ordered_stable_bindings(
+                            block_spec,
+                            tuple(
+                                (parameter.node, layer_bindings[name])
+                                for name, parameter in zip(
+                                    self._block_parameter_names,
+                                    self._block_parameter_nodes,
+                                    strict=True,
+                                )
+                            ),
+                        )
+                        if self.device == "gpu"
+                        else ()
+                    )
+                    block_executables.append(
                         GraphExecutable.from_prepared(
                             schedule=block_spec.schedule,
                             plan=block_spec.plan,
@@ -903,26 +1077,39 @@ class GPT2Runner:
                             runtime=self.runtime,
                             program_set=program_set,
                             constants=graph_constants["block"],
+                            stable_inputs=block_stable_inputs,
                             compiled=block_spec.compiled,
                         )
                     )
                 program_set.close()
             except Exception:
-                for executable in reversed(block_pair):
+                for executable in reversed(block_executables):
                     with suppress(Exception):
                         executable.close()
                 with suppress(Exception):
                     program_set.close()
                 raise
-            self.block_executables = (block_pair[0], block_pair[1])
-            built.extend(block_pair)
-            prepared_specs.add(id(block_spec))
+            self.block_executables = tuple(block_executables)
+            built.extend(block_executables)
 
+            head_stable_inputs = (
+                _ordered_stable_bindings(
+                    head_spec,
+                    (
+                        (ln_weight.node, self._parameter_buffers["ln_f.weight"]),
+                        (ln_bias.node, self._parameter_buffers["ln_f.bias"]),
+                        (lm_head_weight.node, self._parameter_buffers["lm_head"]),
+                    ),
+                )
+                if self.device == "gpu"
+                else ()
+            )
+            prepared_specs.add(id(head_spec))
             self.head_executable = _prepare_graph_with_backend(
                 head_spec, runtime=self.runtime, backend=self.backend,
                 constants=graph_constants["head"],
+                stable_inputs=head_stable_inputs,
             )
-            prepared_specs.add(id(head_spec))
             built.append(self.head_executable)
         except Exception:
             for spec in (embed_spec, block_spec, head_spec):
@@ -1018,7 +1205,7 @@ class GPT2Runner:
         )
         new_rows: list[tuple[np.ndarray, np.ndarray]] = []
         for layer, parameters in enumerate(self._layer_parameters):
-            outputs, profile = self.block_executables[layer % 2].run_profiled(
+            outputs, profile = self._block_executable_for_layer(layer).run_profiled(
                 {
                     "hidden": hidden,
                     "position": position,
@@ -1085,7 +1272,7 @@ class GPT2Runner:
             1, self.config.num_heads, 1, self.config.embd_size // self.config.num_heads
         )
         for layer, parameters in enumerate(self._layer_parameter_bindings):
-            outputs, profile = self.block_executables[layer % 2].run_profiled(
+            outputs, profile = self._block_executable_for_layer(layer).run_profiled(
                 {
                     "hidden": hidden,
                     "position": self._position_buffer,
@@ -1180,7 +1367,7 @@ class GPT2Runner:
                 "value_cache": self.value_cache[layer],
             }
             bindings.update(parameters)
-            outputs = self.block_executables[layer % 2].run(bindings)
+            outputs = self._block_executable_for_layer(layer).run(bindings)
             hidden = outputs[0]
             key_row, value_row = outputs[1], outputs[2]
             if not hasattr(key_row, "shape") or not hasattr(value_row, "shape"):
@@ -1274,7 +1461,7 @@ class GPT2Runner:
                 "value_cache": self.value_cache[layer],
             }
             bindings.update(parameters)
-            outputs = self.block_executables[layer % 2].run(bindings)
+            outputs = self._block_executable_for_layer(layer).run(bindings)
             hidden = outputs[0]
             key_row = np.asarray(outputs[1])
             value_row = np.asarray(outputs[2])
@@ -1438,6 +1625,7 @@ def _prepare_graph_with_backend(
     runtime: Any,
     backend: Any,
     constants: tuple[object, ...] | None = None,
+    stable_inputs: tuple[object, ...] = (),
 ) -> GraphExecutable:
     if constants is None:
         try:
@@ -1453,6 +1641,7 @@ def _prepare_graph_with_backend(
         compiled=spec.compiled,
         backend=backend,
         constants=cast(Any, constants),
+        stable_inputs=cast(Any, stable_inputs),
     )
     try:
         return GraphExecutable(

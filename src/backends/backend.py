@@ -136,6 +136,7 @@ class Backend(ABC):
         arena: object,
         views: dict[int, object],
         constants: tuple[object, ...],
+        stable_inputs: tuple[object, ...] = (),
     ) -> object | None:
         """Optionally construct replay using one executable's bound storage.
 
@@ -145,6 +146,7 @@ class Backend(ABC):
         ``clear_replay``; compiled resources and the prepare-time replay remain
         owned by :class:`PreparedProgramSet`.
         """
+        del plan, compiled, runtime, arena, views, constants, stable_inputs
         return None
 
     def clear_replay(self, resource: object) -> None:
