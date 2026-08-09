@@ -180,7 +180,7 @@ def test_shared_replay_program_set_keeps_second_c_executable_usable() -> None:
 
 @pytest.mark.skipif(shutil.which("clang") is None, reason="requires clang")
 def test_required_replay_preserves_parallel_private_reduction_results() -> None:
-    source = Tensor.input("replay_private_reduction", (2, 4, 5), dtype="float32")
+    source = Tensor.input("replay_private_reduction", (1_000, 1_000, 2), dtype="float32")
     result = source.sum(2)
     schedule = create_schedule(result, use_cache=False)
     memory_plan = plan_memory(schedule)
@@ -199,7 +199,7 @@ def test_required_replay_preserves_parallel_private_reduction_results() -> None:
         backend=backend,
         constants=(),
     )
-    values = np.arange(40, dtype=np.float32).reshape(2, 4, 5)
+    values = np.arange(2_000_000, dtype=np.float32).reshape(1_000, 1_000, 2)
     try:
         assert executable.replay_enabled
         assert np.array_equal(np.asarray(executable.run((values,))[0]), values.sum(2))

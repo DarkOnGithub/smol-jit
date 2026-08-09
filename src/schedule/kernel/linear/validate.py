@@ -1085,7 +1085,30 @@ def validate_linear_kernel(kernel: LinearKernelIR) -> None:
     parallel_access_facts(kernel)
 
 
-LINEAR_OPENMP_MIN_WORK = 4
+LINEAR_OPENMP_MIN_WORK = 1_000_000
+
+
+def linear_openmp_work_estimate(
+    output_extents: tuple[int, ...],
+    reduction_extents: tuple[int, ...] = (),
+) -> int:
+    """Return a bounded static OpenMP work estimate.
+
+    The estimate is deliberately just the number of independent output
+    iterations times the wholly nested serial reduction iterations.  It is
+    saturated at the compiler-owned threshold so huge model dimensions cannot
+    overflow or make this policy a general cost model.
+    """
+    estimate = 1
+    for extent in (*output_extents, *reduction_extents):
+        if type(extent) is not int or extent <= 0:
+            return 0
+        if estimate >= LINEAR_OPENMP_MIN_WORK:
+            return LINEAR_OPENMP_MIN_WORK
+        if estimate > LINEAR_OPENMP_MIN_WORK // extent:
+            return LINEAR_OPENMP_MIN_WORK
+        estimate *= extent
+    return estimate
 
 
 def parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
@@ -1215,7 +1238,10 @@ def parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
         loop_extents[index] for index, value_id in enumerate(loop_result_ids) if value_id in output_loop_ids
     )
     total_output_extent = _product(output_extents)
-    if total_output_extent < LINEAR_OPENMP_MIN_WORK:
+    reduction_extents = tuple(
+        loop_extents[index] for index, value_id in enumerate(loop_result_ids) if value_id in reduction_loop_ids
+    )
+    if linear_openmp_work_estimate(output_extents, reduction_extents) < LINEAR_OPENMP_MIN_WORK:
         _fail("parallel candidate is below the compiler-owned work threshold")
 
     forbidden = {

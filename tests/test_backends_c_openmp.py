@@ -31,7 +31,7 @@ _RUNNER = textwrap.dedent(
     from execution import build_execution_plan, compile_schedule, prepare
     from schedule import create_schedule, plan_memory
 
-    source = Tensor.input("subprocess_openmp_source", (128,), dtype="float32")
+    source = Tensor.input("subprocess_openmp_source", (1_000_000,), dtype="float32")
     schedule = create_schedule(source + 1, use_cache=False)
     backend = CBackend(COptions(clang_path=shutil.which("clang"), replay="off"))
     compiled = compile_schedule(schedule, backend=backend)
@@ -42,9 +42,9 @@ _RUNNER = textwrap.dedent(
     runtime = CExecutionRuntime()
     executable = prepare(plan, schedule=schedule, runtime=runtime, memory_plan=memory_plan,
                          compiled=compiled, backend=backend, constants=())
-    values = np.arange(128, dtype=np.float32)
+    values = np.arange(1_000_000, dtype=np.float32)
     try:
-        output = np.asarray(executable.run((values,))[0]).tolist()
+        output = np.asarray(executable.run((values,))[0])
         try:
             runtime.launch(resource, (values, values))
         except ValueError as error:
@@ -53,7 +53,7 @@ _RUNNER = textwrap.dedent(
             raise AssertionError("parallel normal alias was not rejected")
     finally:
         executable.clear()
-    print(json.dumps(output))
+    print(json.dumps([float(output[0]), float(output[-1]), int(np.count_nonzero(output != values + 1))]))
     """
 )
 
@@ -77,7 +77,7 @@ _RANKED_RUNNER = textwrap.dedent(
 
     backend = CBackend(COptions(clang_path=shutil.which("clang"), replay="off"))
     observed = {}
-    for shape in ((4, 8), (2, 3, 4)):
+    for shape in ((1_000, 1_000), (100, 100, 100)):
         source = Tensor.input("canonical_openmp_" + "_".join(map(str, shape)), shape, dtype="float32")
         schedule = create_schedule(source + 1, use_cache=False)
         compiled = compile_schedule(schedule, backend=backend)
@@ -102,7 +102,14 @@ _RANKED_RUNNER = textwrap.dedent(
         try:
             repeated = []
             for _ in range(3):
-                repeated.append(np.asarray(executable.run((values,))[0]).tolist())
+                output = np.asarray(executable.run((values,))[0])
+                repeated.append(
+                    [
+                        float(output.flat[0]),
+                        float(output.flat[-1]),
+                        int(np.count_nonzero(output != values + 1)),
+                    ]
+                )
             observed["x".join(map(str, shape))] = repeated
         finally:
             executable.clear()
@@ -136,9 +143,9 @@ _REDUCTION_RUNNER = textwrap.dedent(
     from schedule import create_schedule, plan_memory
 
     backend = CBackend(COptions(clang_path=shutil.which("clang"), replay="off"))
-    source = Tensor.input("openmp_reduction_source", (2, 4, 5), dtype="float32")
+    source = Tensor.input("openmp_reduction_source", (1_000, 1_000, 2), dtype="float32")
     observed = {}
-    values = np.arange(40, dtype=np.float32).reshape(2, 4, 5)
+    values = np.arange(2_000_000, dtype=np.float32).reshape(1_000, 1_000, 2)
     for name, result in (("sum", source.sum(2)), ("max", source.max(2))):
         schedule = create_schedule(result, use_cache=False)
         compiled = compile_schedule(schedule, backend=backend)
@@ -150,7 +157,13 @@ _REDUCTION_RUNNER = textwrap.dedent(
         executable = prepare(plan, schedule=schedule, runtime=CExecutionRuntime(), memory_plan=memory_plan,
                              compiled=compiled, backend=backend, constants=())
         try:
-            observed[name] = np.asarray(executable.run((values,))[0]).tolist()
+            output = np.asarray(executable.run((values,))[0])
+            expected = values.sum(2) if name == "sum" else values.max(2)
+            observed[name] = [
+                float(output.flat[0]),
+                float(output.flat[-1]),
+                int(np.count_nonzero(output != expected)),
+            ]
         finally:
             executable.clear()
     print(json.dumps(observed))
@@ -174,7 +187,7 @@ def _run_reduction_subprocess(threads: int) -> dict[str, list[list[float]]]:
 
 @pytest.mark.skipif(CLANG is None, reason="requires clang")
 def test_automatic_openmp_matches_expected_output_under_one_two_and_four_threads() -> None:
-    expected = [float(index + 1) for index in range(128)]
+    expected = [1.0, 1_000_000.0, 0]
     for threads in (1, 2, 4, 8):
         assert _run_subprocess(threads) == pytest.approx(expected)
 
@@ -182,8 +195,8 @@ def test_automatic_openmp_matches_expected_output_under_one_two_and_four_threads
 @pytest.mark.skipif(CLANG is None, reason="requires clang")
 def test_canonical_two_and_three_dimensional_openmp_matches_numpy_repeatedly() -> None:
     expected = {
-        "4x8": (np.arange(32, dtype=np.float32).reshape(4, 8) + 1).tolist(),
-        "2x3x4": (np.arange(24, dtype=np.float32).reshape(2, 3, 4) + 1).tolist(),
+        "1000x1000": [1.0, 1_000_000.0, 0],
+        "100x100x100": [1.0, 1_000_000.0, 0],
     }
     for threads in (1, 2, 4, 8):
         observed = _run_ranked_subprocess(threads)
@@ -192,8 +205,7 @@ def test_canonical_two_and_three_dimensional_openmp_matches_numpy_repeatedly() -
 
 @pytest.mark.skipif(CLANG is None, reason="requires clang")
 def test_private_sum_and_max_reductions_match_numpy_under_bounded_thread_counts() -> None:
-    expected_values = np.arange(40, dtype=np.float32).reshape(2, 4, 5)
-    expected = {"sum": expected_values.sum(2).tolist(), "max": expected_values.max(2).tolist()}
+    expected = {"sum": [1.0, 3_999_997.0, 0], "max": [1.0, 1_999_999.0, 0]}
     for threads in (1, 2, 4, 8):
         assert _run_reduction_subprocess(threads) == expected
 
@@ -209,7 +221,7 @@ def test_parallel_resource_uses_openmp_compiler_flag() -> None:
 
 @pytest.mark.skipif(CLANG is None, reason="requires clang")
 def test_canonical_two_dimensional_candidate_compiles_with_one_outer_pragma() -> None:
-    source = Tensor.input("canonical_openmp_2d", (4, 8), dtype="float32")
+    source = Tensor.input("canonical_openmp_2d", (1_000, 1_000), dtype="float32")
     schedule = create_schedule(source + 1, use_cache=False)
     backend = CBackend(COptions(clang_path=CLANG, replay="off"))
     compiled = compile_schedule(schedule, backend=backend)
@@ -224,15 +236,15 @@ def test_canonical_two_dimensional_candidate_compiles_with_one_outer_pragma() ->
     executable = prepare(plan, schedule=schedule, runtime=CExecutionRuntime(), memory_plan=memory_plan,
                          compiled=compiled, backend=backend, constants=())
     try:
-        output = np.asarray(executable.run((np.ones((4, 8), dtype=np.float32),))[0])
-        assert np.array_equal(output, np.full((4, 8), 2.0, dtype=np.float32))
+        output = np.asarray(executable.run((np.ones((1_000, 1_000), dtype=np.float32),))[0])
+        assert np.array_equal(output, np.full((1_000, 1_000), 2.0, dtype=np.float32))
     finally:
         executable.clear()
 
 
 @pytest.mark.skipif(CLANG is None, reason="requires clang")
 def test_outer_output_loop_parallelizes_around_private_reduction() -> None:
-    source = Tensor.input("serial_reduction", (2, 3, 4), dtype="float32")
+    source = Tensor.input("serial_reduction", (1_000, 1_000, 2), dtype="float32")
     schedule = create_schedule(source.sum(1), use_cache=False)
     backend = CBackend(COptions(clang_path=CLANG, replay="off"))
     compiled = compile_schedule(schedule, backend=backend)

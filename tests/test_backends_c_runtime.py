@@ -50,12 +50,15 @@ def _resource(
     return resource
 
 
-def _run_real_schedule(expression, inputs: tuple[np.ndarray, ...]) -> tuple[np.ndarray, ...]:
+def _run_real_schedule(
+    expression, inputs: tuple[np.ndarray, ...], *, require_parallel: bool = False
+) -> tuple[np.ndarray, ...]:
     backend = CBackend(COptions(clang_path=shutil.which("clang"), replay="off"))
     schedule = create_schedule(expression, use_cache=False)
     memory_plan = plan_memory(schedule)
     compiled = compile_schedule(schedule, backend=backend)
-    assert all(cast(CKernelResource, item.resource).parallelized for item in compiled)
+    if require_parallel:
+        assert all(cast(CKernelResource, item.resource).parallelized for item in compiled)
     plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
     executable = prepare(
         plan,

@@ -19,6 +19,7 @@ from core.tensor import where
 from schedule.fusion.ir import ExprFactory, ExprOp, Store
 from schedule.fusion.lower import lower_rangeified
 from schedule.fusion.rangeify import rangeify
+from schedule.kernel.linear.validate import linear_openmp_work_estimate
 
 c_schedule = pytest.importorskip("backends.c.schedule")
 CSchedulePolicy = c_schedule.CSchedulePolicy
@@ -43,7 +44,7 @@ def test_c_policy_is_serial_and_feeds_the_common_body_scheduler() -> None:
 
 
 def test_c_policy_marks_only_a_direct_positive_one_dimensional_output_loop() -> None:
-    source = Tensor.input("c_policy_candidate", (16,), dtype="float32")
+    source = Tensor.input("c_policy_candidate", (1_000_000,), dtype="float32")
     plan = CSchedulePolicy().plan_axes(single_kernel(source + 1))
     assert tuple(axis.parallel_candidate for axis in plan.axes) == (True,)
     assert plan.axes[0].binding is scheduled.AxisBinding.SERIAL
@@ -55,7 +56,13 @@ def test_c_policy_keeps_work_below_the_compiler_threshold_serial() -> None:
     assert all(not axis.parallel_candidate for axis in plan.axes)
 
 
-@pytest.mark.parametrize("shape", [(2, 8), (2, 3, 4)])
+def test_c_policy_work_estimate_multiplies_output_and_private_reduction_extents() -> None:
+    assert linear_openmp_work_estimate((999,), (1_000,)) == 999_000
+    assert linear_openmp_work_estimate((1_000,), (1_000,)) == c_schedule.C_OPENMP_MIN_WORK
+    assert linear_openmp_work_estimate((1_000_000_000,), (1_000_000_000,)) == c_schedule.C_OPENMP_MIN_WORK
+
+
+@pytest.mark.parametrize("shape", [(1_000, 1_000), (100, 100, 100)])
 def test_c_policy_marks_only_the_outermost_axis_for_positive_2d_and_3d_domains(shape) -> None:
     value = Tensor.input(f"c_policy_{len(shape)}d", shape, dtype="float32") + 1
     plan = CSchedulePolicy().plan_axes(single_kernel(value))
@@ -91,7 +98,7 @@ def test_c_policy_rejects_predicated_and_gathered_accesses_as_candidates() -> No
 
 
 def test_c_policy_accepts_canonical_multi_output_elementwise_fanout() -> None:
-    source = Tensor.input("c_policy_fanout", (2, 3), dtype="float32")
+    source = Tensor.input("c_policy_fanout", (1_000, 1_000), dtype="float32")
     left, right = source + 1, source * 2
     kernel = lower_rangeified(rangeify((left.node, right.node))).kernels[0]
     plan = CSchedulePolicy().plan_axes(kernel)
@@ -101,8 +108,8 @@ def test_c_policy_accepts_canonical_multi_output_elementwise_fanout() -> None:
 @pytest.mark.parametrize(
     "value",
     [
-        Tensor.input("c_policy_broadcast", (1, 3), dtype="float32").expand((2, 3)) + 1,
-        Tensor.input("c_policy_permutation", (3, 2), dtype="float32").permute(1, 0) + 1,
+        Tensor.input("c_policy_broadcast", (1, 500_000), dtype="float32").expand((2, 500_000)) + 1,
+        Tensor.input("c_policy_permutation", (1_000, 1_000), dtype="float32").permute(1, 0) + 1,
     ],
 )
 def test_c_policy_accepts_simple_broadcast_and_permutation_loads(value) -> None:
@@ -113,7 +120,7 @@ def test_c_policy_accepts_simple_broadcast_and_permutation_loads(value) -> None:
 
 @pytest.mark.parametrize("method", ["sum", "max", "argmax"])
 def test_c_policy_rejects_reductions_and_arg_reductions(method) -> None:
-    source = Tensor.input(f"c_policy_{method}_reject", (2, 3), dtype="float32")
+    source = Tensor.input(f"c_policy_{method}_reject", (999, 999), dtype="float32")
     value = getattr(source, method)(1)
     assert all(not axis.parallel_candidate for axis in CSchedulePolicy().plan_axes(single_kernel(value)).axes)
 

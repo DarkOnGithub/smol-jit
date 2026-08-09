@@ -23,7 +23,7 @@ from backends.c.render import (
     RenderedCKernel,
     render_c_kernel,
 )
-from backends.c.schedule import CSchedulePolicy
+from backends.c.schedule import C_OPENMP_MIN_WORK, CSchedulePolicy
 from core import Tensor
 from schedule import create_schedule
 from schedule.kernel import schedule_global
@@ -190,7 +190,7 @@ def test_common_integer_and_loop_output_omits_identity_casts() -> None:
 
 
 def test_openmp_renderer_parallelizes_only_independently_proven_candidate() -> None:
-    source = Tensor.input("render_openmp_candidate", (8,), dtype="float32")
+    source = Tensor.input("render_openmp_candidate", (1_000_000,), dtype="float32")
     scheduled = schedule_global(
         create_schedule(source + 1, use_cache=False),
         policy=CSchedulePolicy(),
@@ -236,7 +236,7 @@ def test_openmp_renderer_parallelizes_only_independently_proven_candidate() -> N
 
 
 def test_openmp_candidate_rejects_forged_offsets_proofs_and_scope() -> None:
-    source = Tensor.input("render_openmp_adversarial", (8,), dtype="float32")
+    source = Tensor.input("render_openmp_adversarial", (1_000_000,), dtype="float32")
     scheduled = schedule_global(
         create_schedule(source + 1, use_cache=False), policy=CSchedulePolicy()
     )[0]
@@ -863,7 +863,7 @@ def test_positive_projection_offset_normalization_is_proof_backed_and_divide_fre
 
 def test_parallel_proof_separates_outer_output_work_from_private_sum_and_max() -> None:
     for operation in ("sum", "max"):
-        source = Tensor.input(f"private_{operation}", (2, 4, 5), dtype="float32")
+        source = Tensor.input(f"private_{operation}", (1_000, 1_000, 2), dtype="float32")
         linear = linearize(schedule_one(single_kernel(getattr(source, operation)(2)), CSchedulePolicy()))
         facts = parallel_access_facts(linear)
         assert facts is not None
@@ -872,6 +872,32 @@ def test_parallel_proof_separates_outer_output_work_from_private_sum_and_max() -
         assert rendered.source.count("#pragma omp parallel for") == 1
         assert "omp reduction" not in rendered.source
         assert "float acc_" in rendered.source
+
+
+def test_compiler_work_threshold_controls_generated_pragma_boundary() -> None:
+    small = Tensor.input("threshold_small_render", (C_OPENMP_MIN_WORK - 1,), dtype="float32")
+    small_ir = linearize(schedule_one(single_kernel(small + 1), CSchedulePolicy()))
+    small_source = render_c_kernel(small_ir)
+    assert not small_source.parallelized
+    assert "#pragma omp parallel for" not in small_source.source
+
+    large = Tensor.input("threshold_large_render", (1_000, 1_000), dtype="float32")
+    large_ir = linearize(schedule_one(single_kernel(large + 1), CSchedulePolicy()))
+    large_source = render_c_kernel(large_ir)
+    assert large_source.parallelized
+    assert large_source.source.count("#pragma omp parallel for") == 1
+
+    small_reduction = Tensor.input("threshold_small_reduction", (999, 1_000), dtype="float32").sum(1)
+    small_reduction_ir = linearize(
+        schedule_one(single_kernel(small_reduction), CSchedulePolicy())
+    )
+    assert not render_c_kernel(small_reduction_ir).parallelized
+
+    large_reduction = Tensor.input("threshold_large_reduction", (1_000, 1_000), dtype="float32").sum(1)
+    large_reduction_ir = linearize(
+        schedule_one(single_kernel(large_reduction), CSchedulePolicy())
+    )
+    assert render_c_kernel(large_reduction_ir).parallelized
 
 
 @pytest.mark.skipif(CLANG is None, reason="requires clang")

@@ -12,7 +12,10 @@ from dataclasses import replace
 import numpy as np
 
 from schedule.fusion.ir import Expr, ExprOp, Load, Range, RangeKernel, Store
-from schedule.kernel.linear.validate import LINEAR_OPENMP_MIN_WORK
+from schedule.kernel.linear.validate import (
+    LINEAR_OPENMP_MIN_WORK,
+    linear_openmp_work_estimate,
+)
 from schedule.kernel.scheduled import (
     AxisPlan,
     KernelSchedulePolicy,
@@ -203,8 +206,6 @@ def _is_parallel_candidate(kernel: RangeKernel) -> bool:
     if not kernel.outputs or len(kernel.stores) != len(kernel.outputs):
         return False
     domain = tuple(range_.extent for range_ in ranges)
-    if int(np.prod(domain, dtype=np.int64)) < C_OPENMP_MIN_WORK:
-        return False
     outputs = tuple(kernel.outputs)
     if len({id(output) for output in outputs}) != len(outputs):
         return False
@@ -254,6 +255,11 @@ def _is_parallel_candidate(kernel: RangeKernel) -> bool:
                 ):
                     return False
     all_ranges = (*ranges, *reduction_ranges)
+    if linear_openmp_work_estimate(
+        domain,
+        tuple(range_.extent for range_ in reduction_ranges),
+    ) < C_OPENMP_MIN_WORK:
+        return False
     roots = [*kernel.values]
     roots.extend(store.value for store in kernel.stores)
     for root in roots:

@@ -23,8 +23,6 @@ from core.tensor.dtypes import (
     reduction_accumulator_dtype,
 )
 from schedule import MaterializationReason, create_schedule
-from schedule.fusion.lower import lower_rangeified
-from schedule.fusion.rangeify import rangeify
 from schedule.fusion.ir import BoundsCheck as SourceBoundsCheck
 from schedule.fusion.ir import BoundsPolicy as SourceBoundsPolicy
 from schedule.fusion.ir import (
@@ -36,6 +34,8 @@ from schedule.fusion.ir import (
     RangeKind,
     Store,
 )
+from schedule.fusion.lower import lower_rangeified
+from schedule.fusion.rangeify import rangeify
 from schedule.kernel import schedule_global
 from schedule.kernel.linear import (
     ALU_RULES,
@@ -953,7 +953,7 @@ def test_deterministic_rendering_includes_closed_attrs_and_has_no_addresses() ->
 
 
 def _parallel_flatten_kernel(
-    dimensions: tuple[int, ...] = (2, 3),
+    dimensions: tuple[int, ...] = (1_000, 1_000),
     *,
     store_stride: int | None = None,
     load_bias: int = 0,
@@ -1031,7 +1031,7 @@ def _parallel_flatten_kernel(
     return LinearKernelIR((10,), outputs, 0, tuple(instructions), (), tuple(proofs))
 
 
-@pytest.mark.parametrize("dimensions", [(2, 3), (2, 3, 4)])
+@pytest.mark.parametrize("dimensions", [(1_000, 1_000), (100, 100, 100)])
 def test_parallel_proof_accepts_canonical_nested_flattening(dimensions: tuple[int, ...]) -> None:
     _parallel_flatten_kernel(dimensions).validate()
 
