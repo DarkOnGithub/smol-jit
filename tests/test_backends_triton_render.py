@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import replace
+from typing import Any
 
 import ml_dtypes
 import numpy as np
@@ -22,6 +23,7 @@ from backends.triton.render import (
     COMPARE_RENDERERS,
     LINEAR_OP_RENDERERS,
     RenderedTritonKernel,
+    _Renderer,
     TritonCapabilityError,
     render_triton_kernel,
 )
@@ -265,6 +267,13 @@ def test_direct_dot_selection_is_structural_and_precision_stable() -> None:
     assert "input_precision='ieee'" in strict.source
     assert fast.source != strict.source
     assert fast.precision == "fast"
+
+
+def test_direct_dot_rejects_non_power_of_two_k() -> None:
+    rendered = render_triton_kernel(_direct_dot_kernel("float32", k=768))
+    assert rendered.dot_selected is False
+    assert rendered.dot_reason == "non-power-of-two-k"
+    assert "tl.dot" not in rendered.source
 
 
 def test_dot_options_and_structural_fallback_reasons() -> None:
@@ -554,6 +563,45 @@ def test_masks_and_exact_memory_proofs_are_consumed() -> None:
     assert "mask=" in rendered.source
     assert "tl.store(out_100 +" in rendered.source
     assert "other=" in rendered.source
+
+
+def test_inherited_masks_parenthesize_each_boolean_term() -> None:
+    renderer = _Renderer(LinearKernelIR((), (), 0, ()), (), ())
+    renderer.value_masks[1] = "(v_left | v_branch)"
+    renderer.value_masks[2] = "v_tail"
+    instruction = LinearInstr(
+        0,
+        LinearOp.CONST,
+        Result(3, ValueType(np.dtype("float32"))),
+        (1, 2),
+        ConstAttrs(0.0),
+    )
+
+    renderer._inherit_mask(instruction)
+
+    assert renderer.value_masks[3] == "(((v_left | v_branch)) & (v_tail))"
+
+
+@pytest.mark.parametrize("operation", ["sum", "max"])
+def test_structural_contraction_render_uses_power_of_two_lane_and_tail_identity(
+    operation: str,
+) -> None:
+    source = Tensor.input(f"triton_structural_render_{operation}", (2, 768), dtype="float32")
+    value = getattr(source, operation)(1)
+    rendered = _render(value, block_size=4)
+
+    assert rendered.dot_selected is False
+    assert rendered.program_extents == (2,)
+    assert rendered.grid == (2,)
+    assert rendered.lane_block == 1024
+    assert "tl.arange(0, 1024)" in rendered.source
+    assert "v_1 < v_" in rendered.source or "v_1) <" in rendered.source
+    if operation == "sum":
+        assert "tl.sum(" in rendered.source
+        assert "dtype=tl.float32)" in rendered.source
+    else:
+        assert "combine_fn=_smol_reduce_max_nan" in rendered.source
+        assert "_smol_maximum(" in rendered.source
 
 
 def test_serial_output_reductions_render_open_vector_accumulators() -> None:
@@ -1133,6 +1181,76 @@ def test_sm86_vector_accumulator_output_reductions_differential() -> None:
     np.testing.assert_array_equal(arg_output.numpy(), np.argmax(values.cpu().numpy(), axis=1))
     assert int(arg_error[0]) == 0
     assert "_smol_argmax_first" in arg_rendered.source
+
+
+def test_sm86_structural_contraction_sum_max_and_fallback_differential() -> None:
+    torch = pytest.importorskip("torch", reason="torch is unavailable off-machine")
+    if not torch.cuda.is_available():
+        pytest.skip("cuda:0 RTX3070 SM86 target unavailable off-machine")
+    if (
+        torch.cuda.device_count() < 1
+        or torch.cuda.get_device_name(0) != "NVIDIA GeForce RTX 3070 Laptop GPU"
+        or torch.cuda.get_device_capability(0) != (8, 6)
+    ):
+        pytest.skip("requires cuda:0 NVIDIA GeForce RTX 3070 Laptop GPU SM86")
+
+    device = "cuda:0"
+
+    def execute(
+        rendered: RenderedTritonKernel, inputs: tuple[Any, ...], output: Any
+    ) -> tuple[Any, Any]:
+        with tempfile.NamedTemporaryFile("w", suffix=".py") as file:
+            file.write(rendered.source)
+            file.flush()
+            spec = importlib.util.spec_from_file_location("smol_triton_structural", file.name)
+            assert spec is not None and spec.loader is not None
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            error = torch.zeros(1, dtype=torch.int32, device=device)
+            module.kernel[rendered.grid](*inputs, output, error)
+            torch.cuda.synchronize()
+        return output.cpu(), error.cpu()
+
+    left = torch.linspace(-1.0, 1.0, 2 * 768, dtype=torch.float32, device=device).reshape(2, 768)
+    right = torch.linspace(0.25, 1.25, 768 * 3, dtype=torch.float32, device=device).reshape(768, 3)
+    sum_value = Tensor.input("gpu_structural_sum_left", (2, 768), dtype="float32").matmul(
+        Tensor.input("gpu_structural_sum_right", (768, 3), dtype="float32")
+    )
+    sum_rendered = _render(sum_value, block_size=4)
+    assert sum_rendered.lane_block == 1024
+    sum_output, sum_error = execute(
+        sum_rendered,
+        (left, right),
+        torch.empty((2, 3), dtype=torch.float32, device=device),
+    )
+    torch.testing.assert_close(sum_output, left.cpu() @ right.cpu(), rtol=2e-3, atol=2e-3)
+    assert int(sum_error[0]) == 0
+
+    max_input = torch.linspace(-2.0, 2.0, 2 * 768, dtype=torch.float32, device=device).reshape(2, 768)
+    max_value = Tensor.input("gpu_structural_max", (2, 768), dtype="float32").max(1)
+    max_rendered = _render(max_value, block_size=4)
+    assert max_rendered.lane_block == 1024
+    max_output, max_error = execute(
+        max_rendered,
+        (max_input,),
+        torch.empty(2, dtype=torch.float32, device=device),
+    )
+    torch.testing.assert_close(max_output, max_input.cpu().amax(dim=1))
+    assert int(max_error[0]) == 0
+
+    fallback_input = torch.arange(2 * 64, dtype=torch.float32, device=device).reshape(2, 64)
+    fallback_value = Tensor.input("gpu_structural_k64", (2, 64), dtype="float32").sum(1)
+    fallback_rendered = _render(fallback_value, block_size=128)
+    assert fallback_rendered.lane_block == 128
+    fallback_output, fallback_error = execute(
+        fallback_rendered,
+        (fallback_input,),
+        torch.empty(2, dtype=torch.float32, device=device),
+    )
+    torch.testing.assert_close(fallback_output, fallback_input.cpu().sum(dim=1))
+    assert int(fallback_error[0]) == 0
+
+
 def test_checked_cast_and_reduction_emit_error_and_accumulator_paths() -> None:
     float_type = ValueType(np.dtype("float64"))
     integer_type = ValueType(np.dtype("int8"))

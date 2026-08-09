@@ -1,10 +1,10 @@
-"""Fixed-block, backend-neutral axis planning for Triton."""
+"""Backend-owned axis planning for Triton."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from schedule.fusion.ir import Expr, ExprOp, Range, RangeKernel
+from schedule.fusion.ir import Expr, ExprOp, Range, RangeKernel, Reduce, ReduceOp
 from schedule.kernel.scheduled import (
     AxisBinding,
     AxisPlan,
@@ -63,6 +63,78 @@ def _reduction_values(kernel: RangeKernel) -> tuple[Expr, ...]:
     return tuple(reductions)
 
 
+def _output_range_ids(kernel: RangeKernel) -> tuple[int, ...]:
+    """Return loop ranges used by one of the kernel's output coordinates."""
+    referenced: set[int] = set()
+    for store in kernel.stores:
+        for index in store.indices:
+            _axis_range_ids(index, referenced)
+    return tuple(range_.id for range_ in kernel.loop_ranges if range_.id in referenced)
+
+
+def _structural_contraction(
+    kernel: RangeKernel,
+) -> tuple[tuple[int, ...], int, int] | None:
+    """Return ``(output ranges, K range, physical K)`` for the bounded lane.
+
+    This is deliberately a source-IR-only proof.  The common linearizer already
+    knows how to lower a single all-LANE SUM/MAX reduction, including its
+    reduction identity and tail mask; the Triton policy only decides when that
+    existing representation is truthful.
+    """
+    reductions = _reduction_values(kernel)
+    if len(reductions) != 1:
+        return None
+    reduction = reductions[0]
+    if reduction.op is not ExprOp.REDUCE:
+        return None
+    metadata = reduction.arg
+    if not isinstance(metadata, Reduce) or metadata.op not in {ReduceOp.SUM, ReduceOp.MAX}:
+        return None
+    ranges = metadata.ranges
+    if len(ranges) != 1:
+        return None
+    reduction_range = ranges[0]
+    if reduction_range.extent < 128 or reduction_range.extent > 4096:
+        return None
+    if len(kernel.stores) != 1:
+        return None
+
+    output_ids = set(_output_range_ids(kernel))
+    output_ranges = tuple(range_ for range_ in kernel.loop_ranges if range_.id in output_ids)
+    if any(range_.extent <= 0 for range_ in output_ranges):
+        return None
+    output_range_ids = tuple(range_.id for range_ in output_ranges if range_.extent > 1)
+    if not output_range_ids or len(output_range_ids) > 3:
+        return None
+
+    # A contraction update must vary with every non-singleton output
+    # coordinate.  Singleton coordinates are harmless broadcast dimensions.
+    update_ranges: set[int] = set()
+    _axis_range_ids(metadata.value, update_ranges)
+    if reduction_range.id not in update_ranges:
+        return None
+    loop_ranges = {range_.id: range_ for range_ in kernel.loop_ranges}
+    if any(
+        loop_ranges[range_id].extent > 1 and range_id not in update_ranges
+        for range_id in output_range_ids
+    ):
+        return None
+
+    # Do not turn an unrelated loop into an implicit contraction coordinate.
+    # Such kernels remain on the exhaustive serial/output-blocking path.
+    if any(
+        range_.extent > 1
+        and range_.id in update_ranges
+        and range_.id not in output_range_ids
+        for range_ in kernel.loop_ranges
+    ):
+        return None
+
+    physical_k = 1 << (reduction_range.extent - 1).bit_length()
+    return output_range_ids, reduction_range.id, physical_k
+
+
 def _target_has_unrepresentable_reduction_shape(
     kernel: RangeKernel, target_range_id: int
 ) -> bool:
@@ -84,9 +156,11 @@ def _target_has_unrepresentable_reduction_shape(
 
 @dataclass(frozen=True, slots=True)
 class TritonSchedulePolicy:
-    """Minimal fixed-block Triton policy.
+    """Bounded structural-contraction policy with exhaustive fallback.
 
-    Only the innermost output loop is blocked.  Program and lane axes are
+    Eligible contractions map output coordinates to PROGRAM axes and their
+    single reduction range to one padded LANE axis.  Other kernels retain the
+    historical innermost-output blocking policy.  Program and lane axes are
     descriptive Scheduled IR bindings; they are not Triton launch or source
     constructs.
     """
@@ -106,6 +180,87 @@ class TritonSchedulePolicy:
         """Plan serial axes, blocking one eligible output range."""
         baseline_policy: KernelSchedulePolicy = SerialSchedulePolicy()
         baseline = baseline_policy.plan_axes(kernel)
+
+        # Prefer the bounded contraction shape before the historical output
+        # blocker.  The physical K extent is independently padded to a power
+        # of two; the common linearizer consumes the resulting lane binding and
+        # applies the source reduction identity to inactive lanes.
+        structural = _structural_contraction(kernel)
+        if structural is not None:
+            output_range_ids, reduction_range_id, lane_extent = structural
+            output_ids = set(output_range_ids)
+            old_axis_ids = {
+                binding.range_id: binding.axis_ids
+                for binding in baseline.bindings
+            }
+            if (
+                reduction_range_id not in old_axis_ids
+                or len(old_axis_ids[reduction_range_id]) != 1
+                or any(
+                    range_id not in old_axis_ids or len(old_axis_ids[range_id]) != 1
+                    for range_id in output_range_ids
+                )
+            ):
+                structural = None
+            else:
+                axis_id_map: dict[int, int] = {}
+                axes: list[ScheduledAxis] = []
+                for axis in baseline.axes:
+                    if axis.id in {
+                        old_axis_ids[range_id][0] for range_id in output_range_ids
+                    }:
+                        binding = AxisBinding.PROGRAM
+                        extent = axis.extent
+                    elif axis.id == old_axis_ids[reduction_range_id][0]:
+                        binding = AxisBinding.LANE
+                        extent = lane_extent
+                    else:
+                        binding = axis.binding
+                        extent = axis.extent
+                    new_id = len(axes)
+                    axis_id_map[axis.id] = new_id
+                    axes.append(ScheduledAxis(new_id, extent, binding))
+
+                bindings: list[RangeBinding] = []
+                for binding in baseline.bindings:
+                    if binding.range_id in output_ids:
+                        bindings.append(
+                            RangeBinding(
+                                range_id=binding.range_id,
+                                axis_ids=(axis_id_map[binding.axis_ids[0]],),
+                                strides=(1,),
+                                offset=binding.offset,
+                                extent=binding.extent,
+                                needs_mask=False,
+                            )
+                        )
+                    elif binding.range_id == reduction_range_id:
+                        bindings.append(
+                            RangeBinding(
+                                range_id=binding.range_id,
+                                axis_ids=(axis_id_map[binding.axis_ids[0]],),
+                                strides=(1,),
+                                offset=binding.offset,
+                                extent=binding.extent,
+                                needs_mask=binding.extent != lane_extent,
+                            )
+                        )
+                    else:
+                        bindings.append(
+                            RangeBinding(
+                                range_id=binding.range_id,
+                                axis_ids=tuple(
+                                    axis_id_map[axis_id]
+                                    for axis_id in binding.axis_ids
+                                ),
+                                strides=binding.strides,
+                                offset=binding.offset,
+                                extent=binding.extent,
+                                needs_mask=binding.needs_mask,
+                            )
+                        )
+                return AxisPlan(tuple(axes), tuple(bindings))
+
         target_range_id = _eligible_output_range(kernel)
 
         # Scalar and zero-rank kernels have no output loop to map to a launch

@@ -189,6 +189,62 @@ def test_real_executable_local_replay_parity_and_stable_staging() -> None:
 
 
 @pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+def test_real_structural_contraction_ordinary_replay_profile_parity() -> None:
+    import torch
+
+    expression = Tensor.input(
+        "triton_structural_parity", (2, 768), dtype="float32", device="gpu"
+    ).sum(1)
+    schedule = create_schedule(expression, use_cache=False)
+    memory_plan = plan_memory(schedule)
+    prepared_by_mode = {}
+
+    def build(mode: str):
+        backend = TritonBackend(TritonOptions(replay=mode))
+        compiled = compile_schedule(schedule, backend=backend)
+        plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+        runtime = TorchCudaExecutionRuntime(resource_type=type(compiled[0].resource))
+        executable = prepare(
+            plan,
+            schedule=schedule,
+            runtime=runtime,
+            memory_plan=memory_plan,
+            compiled=compiled,
+            backend=backend,
+            constants=(),
+        )
+        prepared_by_mode[mode] = (runtime, executable)
+
+    build("off")
+    build("auto")
+    off_runtime, off_executable = prepared_by_mode["off"]
+    auto_runtime, auto_executable = prepared_by_mode["auto"]
+    values = torch.arange(2 * 768, device="cuda:0", dtype=torch.float32).reshape(2, 768)
+    try:
+        ordinary = off_executable.run(
+            (off_runtime.adapt_buffer(values, writable=False),)
+        )[0].tensor
+        replay = auto_executable.run(
+            (auto_runtime.adapt_buffer(values, writable=False),)
+        )[0].tensor
+        profiled_outputs, profile = auto_executable.run_profiled(
+            (auto_runtime.adapt_buffer(values, writable=False),)
+        )
+        profiled = profiled_outputs[0].tensor
+        expected = values.sum(dim=1)
+        torch.testing.assert_close(ordinary, expected)
+        torch.testing.assert_close(replay, ordinary)
+        torch.testing.assert_close(profiled, ordinary)
+        assert auto_executable.replay_enabled
+        assert profile.mode == "per_kernel"
+    finally:
+        off_executable.clear()
+        auto_executable.clear()
+        off_runtime.clear()
+        auto_runtime.clear()
+
+
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
 def test_profiled_run_bypasses_local_replay() -> None:
     import torch
 

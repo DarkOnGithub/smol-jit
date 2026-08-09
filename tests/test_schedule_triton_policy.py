@@ -12,7 +12,7 @@ from core import Tensor
 from nn.models.gpt2 import Block, GPTConfig
 from schedule import create_schedule
 from schedule.fusion.ir import Expr, ExprOp, Range, RangeKernel, RangeKind, Reduce
-from schedule.kernel.linear import LinearOp, ReduceInitAttrs, linearize
+from schedule.kernel.linear import LinearOp, ReduceAxisAttrs, ReduceInitAttrs, linearize
 
 triton_schedule = pytest.importorskip("backends.triton.schedule")
 TritonSchedulePolicy = triton_schedule.TritonSchedulePolicy
@@ -164,6 +164,122 @@ def test_triton_uses_program_and_lane_for_reduction_output_coordinates() -> None
     assert ir.axes[0].extent == 1
     assert ir.axes[1].binding is scheduled.AxisBinding.LANE
     assert ir.axes[2].binding is scheduled.AxisBinding.SERIAL
+
+
+@pytest.mark.parametrize(
+    ("logical_k", "physical_k"),
+    [(128, 128), (768, 1024), (4096, 4096)],
+)
+def test_triton_structural_contraction_maps_outputs_to_program_and_k_to_lane(
+    logical_k: int, physical_k: int
+) -> None:
+    left = Tensor.input(f"triton_structural_left_{logical_k}", (2, logical_k), dtype="float32")
+    right = Tensor.input(f"triton_structural_right_{logical_k}", (logical_k, 3), dtype="float32")
+    kernel = single_kernel(left.matmul(right))
+    ir = schedule_one(kernel, TritonSchedulePolicy(block_size=4))
+    scheduled.validate_scheduled_kernel(ir)
+
+    assert [axis.binding for axis in ir.axes] == [
+        scheduled.AxisBinding.PROGRAM,
+        scheduled.AxisBinding.PROGRAM,
+        scheduled.AxisBinding.LANE,
+    ]
+    assert [axis.extent for axis in ir.axes] == [2, 3, physical_k]
+    output_bindings = [
+        binding
+        for binding in ir.bindings
+        if binding.range_id in {range_.id for range_ in kernel.loop_ranges}
+    ]
+    assert all(len(binding.axis_ids) == 1 and not binding.needs_mask for binding in output_bindings)
+    reduction = kernel.stores[0].value.arg
+    assert isinstance(reduction, Reduce)
+    reduction_range = reduction.ranges[0]
+    reduction_binding = _binding_for(ir, reduction_range.id)
+    assert reduction_binding.axis_ids == (ir.axes[-1].id,)
+    assert reduction_binding.extent == logical_k
+    assert reduction_binding.needs_mask is (logical_k != physical_k)
+
+    linear = linearize(ir)
+    reduce_axis = next(
+        instruction
+        for instruction in linear.instructions
+        if instruction.op is LinearOp.REDUCE_AXIS
+    )
+    assert isinstance(reduce_axis.attrs, ReduceAxisAttrs)
+    assert reduce_axis.attrs.op.name == "SUM"
+    assert not any(
+        instruction.op is LinearOp.REDUCE_INIT for instruction in linear.instructions
+    )
+
+
+def test_triton_structural_contraction_supports_max_with_the_source_identity() -> None:
+    source = Tensor.input("triton_structural_max", (2, 768), dtype="float32")
+    kernel = single_kernel(source.max(1))
+    ir = schedule_one(kernel, TritonSchedulePolicy())
+    scheduled.validate_scheduled_kernel(ir)
+
+    reduction = next(
+        instruction
+        for instruction in linearize(ir).instructions
+        if instruction.op is LinearOp.REDUCE_AXIS
+    )
+    assert isinstance(reduction.attrs, ReduceAxisAttrs)
+    assert reduction.attrs.op.name == "MAX"
+    source_reduction = kernel.stores[0].value.arg
+    assert isinstance(source_reduction, Reduce)
+    assert reduction.attrs.identity == source_reduction.identity.arg
+
+
+def test_triton_k64_and_unsupported_structures_keep_exhaustive_fallback() -> None:
+    k64 = single_kernel(
+        Tensor.input("triton_k64_fallback", (2, 64), dtype="float32").sum(1)
+    )
+    k64_ir = schedule_one(k64, TritonSchedulePolicy())
+    k64_output = _binding_for(k64_ir, k64.loop_ranges[0].id)
+    assert len(k64_output.axis_ids) == 2
+    assert sum(axis.binding is scheduled.AxisBinding.PROGRAM for axis in k64_ir.axes) == 1
+    assert sum(axis.binding is scheduled.AxisBinding.LANE for axis in k64_ir.axes) == 1
+    k64_reduction_expr = k64.stores[0].value.arg
+    assert isinstance(k64_reduction_expr, Reduce)
+    k64_reduction = k64_reduction_expr.ranges[0]
+    assert all(
+        axis.binding is scheduled.AxisBinding.SERIAL
+        for axis in k64_ir.axes
+        if axis.id in _binding_for(k64_ir, k64_reduction.id).axis_ids
+    )
+    assert not any(
+        instruction.op is LinearOp.REDUCE_AXIS
+        for instruction in linearize(k64_ir).instructions
+    )
+
+    left = Tensor.input("triton_multiple_structural_left", (2, 128), dtype="float32")
+    right = Tensor.input("triton_multiple_structural_right", (2, 128), dtype="float32")
+    multiple = single_kernel(left.sum(1) + right.sum(1))
+    multiple_ir = schedule_one(multiple, TritonSchedulePolicy())
+    assert sum(axis.binding is scheduled.AxisBinding.PROGRAM for axis in multiple_ir.axes) == 1
+    assert sum(axis.binding is scheduled.AxisBinding.LANE for axis in multiple_ir.axes) == 1
+    assert not any(
+        instruction.op is LinearOp.REDUCE_AXIS
+        for instruction in linearize(multiple_ir).instructions
+    )
+
+    argmax = single_kernel(
+        Tensor.input("triton_argmax_structural_fallback", (2, 128), dtype="float32").argmax(1)
+    )
+    argmax_ir = schedule_one(argmax, TritonSchedulePolicy())
+    assert sum(axis.binding is scheduled.AxisBinding.PROGRAM for axis in argmax_ir.axes) == 1
+    assert sum(axis.binding is scheduled.AxisBinding.LANE for axis in argmax_ir.axes) == 1
+    assert not any(
+        instruction.op is LinearOp.ARG_REDUCE_AXIS
+        for instruction in linearize(argmax_ir).instructions
+    )
+
+    four_dimensional = single_kernel(
+        Tensor.input("triton_four_output_ranges", (2, 2, 2, 2, 128), dtype="float32").sum(4)
+    )
+    four_ir = schedule_one(four_dimensional, TritonSchedulePolicy())
+    assert sum(axis.binding is scheduled.AxisBinding.PROGRAM for axis in four_ir.axes) == 1
+    assert sum(axis.binding is scheduled.AxisBinding.LANE for axis in four_ir.axes) == 1
 
 
 def test_unrepresentable_target_shape_is_marked_for_serial_baseline_fallback() -> None:

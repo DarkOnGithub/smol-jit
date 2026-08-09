@@ -426,6 +426,8 @@ def _dot_match(
         return _DotMatch(False, "k<16", k=k, precision=precision)
     if k % 16:
         return _DotMatch(False, "non-tensorcore-tile", k=k, precision=precision)
+    if k & (k - 1):
+        return _DotMatch(False, "non-power-of-two-k", k=k, precision=precision)
 
     load_results = [instr.result for instr in loads]
     if any(result is None for result in load_results):
@@ -746,7 +748,12 @@ class _Renderer:
         operands = instr.operands if operand_ids is None else operand_ids
         masks = [self.value_masks[item] for item in operands if item in self.value_masks]
         if masks:
-            self.value_masks[instr.result.id] = "(" + " & ".join(masks) + ")"
+            # Keep each inherited predicate grouped.  A branch-derived
+            # ``a | b`` term must not become ``a | (b & c)`` when another
+            # operand contributes a mask.
+            self.value_masks[instr.result.id] = "(" + " & ".join(
+                f"({mask})" for mask in masks
+            ) + ")"
 
     def value(self, value_id: int) -> str:
         try:
