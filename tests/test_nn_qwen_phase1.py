@@ -211,9 +211,10 @@ def test_phase1_attention_block_and_logits_match_reference_at_positions_0_and_1(
     position = Tensor.input("position", (), dtype=np.int64)
     key_cache = Tensor.input("k", (1, 1, 5, 8))
     value_cache = Tensor.input("v", (1, 1, 5, 8))
-    logits, new_keys, new_values = model.forward_step(
+    logits, new_keys, new_values, new_states, new_histories = model.forward_step(
         token, position, (key_cache,), (value_cache,)
     )
+    assert not new_states and not new_histories
     assert logits.shape == (1, 24)
     assert new_keys[0].shape == (1, 1, 1, 8)
     assert new_values[0].shape == (1, 1, 1, 8)
@@ -349,16 +350,11 @@ def test_phase1_gpu_graph_construction_and_schedule() -> None:
     position = Tensor.input("gpu_position", (), dtype=np.int64, device="gpu")
     key = Tensor.input("gpu_k", (1, 1, 5, 8), device="gpu")
     value = Tensor.input("gpu_v", (1, 1, 5, 8), device="gpu")
-    logits, keys, values = model.forward_step(token, position, (key,), (value,))
+    logits, keys, values, states, histories = model.forward_step(
+        token, position, (key,), (value,)
+    )
+    assert not states and not histories
     assert logits.device == "gpu"
     assert keys[0].device == values[0].device == "gpu"
     schedule = create_schedule((logits, keys[0], values[0]), use_cache=False)
     schedule.validate()
-
-
-def test_phase1_rejects_live_mixed_layer_schedule_explicitly() -> None:
-    live = Qwen35Config.from_config_file(
-        ROOT / "tests" / "fixtures" / "qwen35_0.8b_config.json"
-    )
-    with pytest.raises(ValueError, match="Phase 1|linear_attention"):
-        Qwen35(live, cache_capacity=8)

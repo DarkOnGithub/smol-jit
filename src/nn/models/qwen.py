@@ -28,7 +28,7 @@ from .._validation import (
 )
 from ..containers import ModuleList
 from ..core import Module
-from ..layers import Embedding, GemmaRMSNorm, Linear
+from ..layers import Embedding, GemmaRMSNorm, Linear, RMSNormGated
 
 LayerType = Literal["full_attention", "linear_attention"]
 
@@ -925,14 +925,9 @@ def _qwen_model_dtype(dtype: Any) -> np.dtype:
     return result
 
 
-def _require_phase1_config(config: Qwen35Config) -> None:
+def _require_qwen_config(config: Qwen35Config) -> None:
     if not isinstance(config, Qwen35Config):
         raise TypeError("config must be a Qwen35Config")
-    if any(layer != "full_attention" for layer in config.layer_types):
-        raise ValueError(
-            "Qwen Phase 1 supports only all-full-attention layer_types; "
-            "linear_attention is deferred to Phase 2"
-        )
     if not config.tie_word_embeddings:
         raise ValueError("untied Qwen logits are deferred; tied embeddings are required")
 
@@ -990,7 +985,7 @@ class _Qwen35SelfAttention(Module):
         device: DeviceLike = "cpu",
     ) -> None:
         super().__init__()
-        _require_phase1_config(config)
+        _require_qwen_config(config)
         device = _validate_device(device)
         self.config = config
         self.cache_capacity = _positive_int("cache_capacity", cache_capacity)
@@ -1189,6 +1184,254 @@ class _Qwen35MLP(Module):
         return self.down_proj(self.gate_proj(x).silu() * self.up_proj(x))
 
 
+def _stable_softplus(input: Tensor) -> Tensor:
+    """Stable ``max(x, 0) + log1p(exp(-abs(x)))`` Tensor composite."""
+    source = input if input.dtype == np.dtype(np.float32) else input.cast(np.float32)
+    magnitude = source.maximum(-source)
+    return source.maximum(0) + (-magnitude).exp().log1p()
+
+
+def _l2_normalize(input: Tensor, eps: float = 1e-6) -> Tensor:
+    source = input if input.dtype == np.dtype(np.float32) else input.cast(np.float32)
+    return source * ((source * source).sum(axis=-1, keepdims=True) + eps).rsqrt()
+
+
+class _Qwen35DepthwiseConv1D(Module):
+    """One-token depthwise causal correlation over explicit history."""
+
+    weight: Tensor
+
+    def __init__(
+        self,
+        channels: int,
+        kernel_size: int,
+        *,
+        dtype: np.dtype,
+        device: DeviceLike,
+    ) -> None:
+        super().__init__()
+        self.channels = _positive_int("channels", channels)
+        self.kernel_size = _positive_int("kernel_size", kernel_size)
+        self.dtype = dtype
+        self.device = device
+        self.register_parameter(
+            "weight",
+            Tensor.tensor(
+                np.zeros((channels, 1, kernel_size), dtype=dtype),
+                dtype=dtype,
+                device=device,
+            ),
+        )
+
+    def forward_step(
+        self, qkv: Tensor, history: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        if qkv.ndim != 2 or qkv.shape[1] != self.channels:
+            raise ValueError(
+                f"qkv must have shape (B, {self.channels}), got {qkv.shape}"
+            )
+        expected_history = (qkv.shape[0], self.channels, self.kernel_size - 1)
+        if history.shape != expected_history:
+            raise ValueError(
+                f"conv history must have shape {expected_history}, got {history.shape}"
+            )
+        if qkv.dtype != self.dtype or history.dtype != self.dtype:
+            raise ValueError("qkv and convolution history must use model dtype")
+        if qkv.device != self.device or history.device != self.device:
+            raise ValueError(f"qkv and convolution history must be on device {self.device!r}")
+
+        combined = Tensor.concat((history, qkv.unsqueeze(-1)), axis=-1)
+        output = combined[:, :, 0] * self.weight[:, 0, 0]
+        for tap in range(1, self.kernel_size):
+            output = output + combined[:, :, tap] * self.weight[:, 0, tap]
+        proposed_history = (
+            combined[:, :, -(self.kernel_size - 1) :]
+            if self.kernel_size > 1
+            else combined[:, :, :0]
+        )
+        return output.silu(), proposed_history
+
+
+class _Qwen35GatedDeltaNet(Module):
+    """One-token GatedDeltaNet with pure recurrent/history proposals."""
+
+    device: DeviceLike
+
+    def __init__(
+        self,
+        config: Qwen35Config,
+        *,
+        dtype: Any = np.float32,
+        device: DeviceLike = "cpu",
+    ) -> None:
+        super().__init__()
+        _require_qwen_config(config)
+        if "linear_attention" not in config.layer_types:
+            raise ValueError("linear-attention dimensions are required for GatedDeltaNet")
+        model_dtype = _qwen_model_dtype(dtype)
+        device = _validate_device(device)
+        key_heads, value_heads, key_dim, value_dim, kernel = config._require_linear_contract()
+        self.config = config
+        self.dtype = model_dtype
+        self.device = device
+        self.key_heads = key_heads
+        self.value_heads = value_heads
+        self.key_head_dim = key_dim
+        self.value_head_dim = value_dim
+        self.key_width = key_heads * key_dim
+        self.value_width = value_heads * value_dim
+        self.conv_channels = self.key_width * 2 + self.value_width
+        self.state_shape = (value_heads, key_dim, value_dim)
+        self.in_proj_qkv = Linear(
+            config.hidden_size,
+            self.conv_channels,
+            bias=False,
+            dtype=model_dtype,
+            device=device,
+        )
+        self.in_proj_z = Linear(
+            config.hidden_size,
+            self.value_width,
+            bias=False,
+            dtype=model_dtype,
+            device=device,
+        )
+        self.in_proj_b = Linear(
+            config.hidden_size,
+            value_heads,
+            bias=False,
+            dtype=model_dtype,
+            device=device,
+        )
+        self.in_proj_a = Linear(
+            config.hidden_size,
+            value_heads,
+            bias=False,
+            dtype=model_dtype,
+            device=device,
+        )
+        self.out_proj = Linear(
+            self.value_width,
+            config.hidden_size,
+            bias=False,
+            dtype=model_dtype,
+            device=device,
+        )
+        self.conv1d = _Qwen35DepthwiseConv1D(
+            self.conv_channels, kernel, dtype=model_dtype, device=device
+        )
+        self.A_log = Tensor.tensor(
+            np.zeros((value_heads,), dtype=model_dtype), dtype=model_dtype, device=device
+        )
+        self.dt_bias = Tensor.tensor(
+            np.ones((value_heads,), dtype=model_dtype), dtype=model_dtype, device=device
+        )
+        self.norm = RMSNormGated(
+            value_dim, eps=config.rms_norm_eps, dtype=model_dtype, device=device
+        )
+
+    def _validate_inputs(
+        self, x: Tensor, state: Tensor, history: Tensor
+    ) -> None:
+        if x.ndim != 2 or x.shape[1] != self.config.hidden_size:
+            raise ValueError("linear-attention input has the wrong hidden shape")
+        if x.dtype != self.dtype or x.device != self.device:
+            raise ValueError("linear-attention input must use model dtype and device")
+        expected_state = (x.shape[0], *self.state_shape)
+        if state.shape != expected_state or state.dtype != np.dtype(np.float32):
+            raise ValueError(
+                f"recurrent state must have shape {expected_state} and dtype float32"
+            )
+        expected_history = (x.shape[0], self.conv_channels, self.conv1d.kernel_size - 1)
+        if history.shape != expected_history or history.dtype != self.dtype:
+            raise ValueError(
+                f"convolution history must have shape {expected_history} and model dtype"
+            )
+        if state.device != self.device or history.device != self.device:
+            raise ValueError(f"linear-attention state/history must be on device {self.device!r}")
+
+    def _repeat_key_heads(self, input: Tensor, batch: int) -> Tensor:
+        if self.key_heads == self.value_heads:
+            return input
+        groups = self.value_heads // self.key_heads
+        return input.reshape((batch, self.key_heads, 1, input.shape[-1])).expand(
+            (batch, self.key_heads, groups, input.shape[-1])
+        ).reshape((batch, self.value_heads, input.shape[-1]))
+
+    def forward_step(
+        self, x: Tensor, state: Tensor, history: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Return mixer output and proposed recurrent/history state."""
+        self._validate_inputs(x, state, history)
+        batch = x.shape[0]
+        qkv, proposed_history = self.conv1d.forward_step(
+            self.in_proj_qkv(x), history
+        )
+        q, k, v = qkv.split((self.key_width, self.key_width, self.value_width), axis=-1)
+        q = self._repeat_key_heads(q.reshape((batch, self.key_heads, self.key_head_dim)), batch)
+        k = self._repeat_key_heads(k.reshape((batch, self.key_heads, self.key_head_dim)), batch)
+        v = v.reshape((batch, self.value_heads, self.value_head_dim))
+        z = self.in_proj_z(x).reshape((batch, self.value_heads, self.value_head_dim))
+        beta = self.in_proj_b(x).sigmoid().cast(np.float32)
+        a = self.in_proj_a(x).cast(np.float32) + self.dt_bias.cast(np.float32)
+        decay_log = -self.A_log.cast(np.float32).exp() * _stable_softplus(a)
+
+        q = _l2_normalize(q) / np.sqrt(self.key_head_dim)
+        k = _l2_normalize(k)
+        q = q.cast(np.float32)
+        k = k.cast(np.float32)
+        v = v.cast(np.float32)
+        decayed_state = state * decay_log.exp().reshape(
+            (batch, self.value_heads, 1, 1)
+        )
+        contraction = (decayed_state * k.unsqueeze(-1)).sum(axis=-2)
+        delta = (v - contraction) * beta.unsqueeze(-1)
+        proposed_state = decayed_state + k.unsqueeze(-1) * delta.unsqueeze(-2)
+        output = (proposed_state * q.unsqueeze(-1)).sum(axis=-2)
+        output = output.reshape((batch * self.value_heads, self.value_head_dim))
+        gate = z.reshape((batch * self.value_heads, self.value_head_dim))
+        output = self.norm(output.cast(self.dtype), gate).reshape(
+            (batch, self.value_width)
+        )
+        return self.out_proj(output), proposed_state, proposed_history
+
+
+class _Qwen35LinearBlock(Module):
+    """Pre-norm GatedDeltaNet residual block with pure state proposals."""
+
+    def __init__(
+        self,
+        config: Qwen35Config,
+        *,
+        dtype: Any = np.float32,
+        device: DeviceLike = "cpu",
+    ) -> None:
+        super().__init__()
+        _require_qwen_config(config)
+        model_dtype = _qwen_model_dtype(dtype)
+        device = _validate_device(device)
+        self.input_layernorm = GemmaRMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps, dtype=model_dtype, device=device
+        )
+        self.linear_attn = _Qwen35GatedDeltaNet(
+            config, dtype=model_dtype, device=device
+        )
+        self.post_attention_layernorm = GemmaRMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps, dtype=model_dtype, device=device
+        )
+        self.mlp = _Qwen35MLP(config, dtype=model_dtype, device=device)
+
+    def forward_step(
+        self, x: Tensor, state: Tensor, history: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        output, proposed_state, proposed_history = self.linear_attn.forward_step(
+            self.input_layernorm(x), state, history
+        )
+        x = x + output
+        x = x + self.mlp(self.post_attention_layernorm(x))
+        return x, proposed_state, proposed_history
+
+
 class _Qwen35Block(Module):
     """Pre-norm full-attention residual block with transactional KV proposals."""
 
@@ -1201,7 +1444,7 @@ class _Qwen35Block(Module):
         device: DeviceLike = "cpu",
     ) -> None:
         super().__init__()
-        _require_phase1_config(config)
+        _require_qwen_config(config)
         model_dtype = _qwen_model_dtype(dtype)
         device = _validate_device(device)
         self.input_layernorm = GemmaRMSNorm(
@@ -1238,7 +1481,7 @@ class _Qwen35Block(Module):
 
 
 class Qwen35(Module):
-    """Phase 1 all-full-attention Qwen graph with tied embedding logits."""
+    """One-token mixed Qwen graph with tied embedding logits and pure state proposals."""
 
     device: DeviceLike
 
@@ -1251,7 +1494,7 @@ class Qwen35(Module):
         device: DeviceLike = "cpu",
     ) -> None:
         super().__init__()
-        _require_phase1_config(config)
+        _require_qwen_config(config)
         device = _validate_device(device)
         model_dtype = _qwen_model_dtype(dtype)
         cache_capacity = _positive_int("cache_capacity", cache_capacity)
@@ -1266,8 +1509,12 @@ class Qwen35(Module):
         )
         self.rotary_emb = _Qwen35Rotary(config, device=device)
         self.layers = ModuleList(
-            _Qwen35Block(config, cache_capacity, dtype=model_dtype, device=device)
-            for _ in range(config.num_hidden_layers)
+            (
+                _Qwen35Block(config, cache_capacity, dtype=model_dtype, device=device)
+                if layer_type == "full_attention"
+                else _Qwen35LinearBlock(config, dtype=model_dtype, device=device)
+            )
+            for layer_type in config.layer_types
         )
         self.norm = GemmaRMSNorm(
             config.hidden_size, eps=config.rms_norm_eps, dtype=model_dtype, device=device
@@ -1278,9 +1525,11 @@ class Qwen35(Module):
         self,
         token_ids: Tensor,
         position: Tensor,
-        key_cache: Sequence[Tensor],
-        value_cache: Sequence[Tensor],
-    ) -> tuple[tuple[Tensor, ...], tuple[Tensor, ...]]:
+        full_key_cache: Sequence[Tensor],
+        full_value_cache: Sequence[Tensor],
+        linear_state_cache: Sequence[Tensor],
+        linear_history_cache: Sequence[Tensor],
+    ) -> tuple[tuple[Tensor, ...], tuple[Tensor, ...], tuple[Tensor, ...], tuple[Tensor, ...]]:
         if not isinstance(token_ids, Tensor):
             raise TypeError("token_ids must be a Tensor")
         if token_ids.ndim != 1 or token_ids.dtype != np.dtype(np.int64):
@@ -1289,13 +1538,23 @@ class Qwen35(Module):
             raise ValueError(f"token_ids must be on device {self.device!r}")
         _position_vector(position, self.device)
         try:
-            keys = tuple(key_cache)
-            values = tuple(value_cache)
+            keys = tuple(full_key_cache)
+            values = tuple(full_value_cache)
+            states = tuple(linear_state_cache)
+            histories = tuple(linear_history_cache)
         except TypeError as error:
-            raise TypeError("key_cache and value_cache must be per-layer Tensor sequences") from error
-        if len(keys) != self.config.num_hidden_layers or len(values) != self.config.num_hidden_layers:
+            raise TypeError(
+                "Qwen state inputs must be per-layer Tensor sequences"
+            ) from error
+        full_layers = self.config.layer_types.count("full_attention")
+        linear_layers = self.config.layer_types.count("linear_attention")
+        if len(keys) != full_layers or len(values) != full_layers:
             raise ValueError(
-                f"key_cache and value_cache must each contain {self.config.num_hidden_layers} layers"
+                f"full K/V inputs must each contain {full_layers} physical layers"
+            )
+        if len(states) != linear_layers or len(histories) != linear_layers:
+            raise ValueError(
+                f"linear state/history inputs must each contain {linear_layers} physical layers"
             )
         expected = self.config.full_attention_kv_shape_for(
             self.cache_capacity, batch_size=token_ids.shape[0]
@@ -1309,7 +1568,27 @@ class Qwen35(Module):
                 raise ValueError(f"cache layer {index} must use model dtype {self.dtype.name}")
             if key.device != self.device or value.device != self.device:
                 raise ValueError(f"cache layer {index} must be on device {self.device!r}")
-        return keys, values
+        if linear_layers:
+            expected_state = self.config.delta_state_shape_for(batch_size=token_ids.shape[0])
+            expected_history = self.config.conv_history_shape_for(batch_size=token_ids.shape[0])
+            for index, (state, history) in enumerate(zip(states, histories, strict=True)):
+                if not isinstance(state, Tensor) or not isinstance(history, Tensor):
+                    raise TypeError(
+                        f"linear layer {index} must contain Tensor state/history inputs"
+                    )
+                if state.shape != expected_state or state.dtype != np.dtype(np.float32):
+                    raise ValueError(
+                        f"linear state {index} must have shape {expected_state} and float32 dtype"
+                    )
+                if history.shape != expected_history or history.dtype != self.dtype:
+                    raise ValueError(
+                        f"linear history {index} must have shape {expected_history} and model dtype"
+                    )
+                if state.device != self.device or history.device != self.device:
+                    raise ValueError(
+                        f"linear state/history {index} must be on device {self.device!r}"
+                    )
+        return keys, values, states, histories
 
     def embed_rope(
         self, token_ids: Tensor, position: Tensor
@@ -1323,26 +1602,81 @@ class Qwen35(Module):
         self,
         token_ids: Tensor,
         position: Tensor,
-        key_cache: Sequence[Tensor],
-        value_cache: Sequence[Tensor],
-    ) -> tuple[Tensor, tuple[Tensor, ...], tuple[Tensor, ...]]:
-        """Build one pure token step and return logits plus proposed KV rows."""
-        keys, values = self._validate_inputs(token_ids, position, key_cache, value_cache)
+        full_key_cache: Sequence[Tensor],
+        full_value_cache: Sequence[Tensor],
+        linear_state_cache: Sequence[Tensor] = (),
+        linear_history_cache: Sequence[Tensor] = (),
+    ) -> tuple[
+        Tensor,
+        tuple[Tensor, ...],
+        tuple[Tensor, ...],
+        tuple[Tensor, ...],
+        tuple[Tensor, ...],
+    ]:
+        """Build one pure token step with deterministic per-type state sequences.
+
+        ``full_key_cache``/``full_value_cache`` contain only full-attention layers
+        in physical layer order.  ``linear_state_cache``/``linear_history_cache``
+        contain only linear-attention layers in physical layer order.  The return
+        value is ``(logits, full_keys, full_values, linear_states,
+        linear_histories)``; none of the input state tensors is mutated.
+        """
+        keys, values, states, histories = self._validate_inputs(
+            token_ids,
+            position,
+            full_key_cache,
+            full_value_cache,
+            linear_state_cache,
+            linear_history_cache,
+        )
         hidden, cos, sin = self.embed_rope(token_ids, position)
         new_keys: list[Tensor] = []
         new_values: list[Tensor] = []
+        new_states: list[Tensor] = []
+        new_histories: list[Tensor] = []
+        full_index = 0
+        linear_index = 0
         for index, layer in enumerate(self.layers):
-            layer = cast(_Qwen35Block, layer)
-            hidden, new_key, new_value = layer.forward_step(
-                hidden, cos, sin, keys[index], values[index], cache_position=position
-            )
-            new_keys.append(new_key)
-            new_values.append(new_value)
+            if self.config.layer_types[index] == "full_attention":
+                full_layer = cast(_Qwen35Block, layer)
+                hidden, new_key, new_value = full_layer.forward_step(
+                    hidden,
+                    cos,
+                    sin,
+                    keys[full_index],
+                    values[full_index],
+                    cache_position=position,
+                )
+                new_keys.append(new_key)
+                new_values.append(new_value)
+                full_index += 1
+            else:
+                linear_layer = cast(_Qwen35LinearBlock, layer)
+                hidden, new_state, new_history = linear_layer.forward_step(
+                    hidden, states[linear_index], histories[linear_index]
+                )
+                new_states.append(new_state)
+                new_histories.append(new_history)
+                linear_index += 1
         hidden = self.norm(hidden)
         logits = hidden.matmul(self.embed_tokens.weight.T)
-        return logits, tuple(new_keys), tuple(new_values)
+        return (
+            logits,
+            tuple(new_keys),
+            tuple(new_values),
+            tuple(new_states),
+            tuple(new_histories),
+        )
 
-    def forward(self, *args: Any, **kwargs: Any) -> tuple[Tensor, tuple[Tensor, ...], tuple[Tensor, ...]]:
+    def forward(
+        self, *args: Any, **kwargs: Any
+    ) -> tuple[
+        Tensor,
+        tuple[Tensor, ...],
+        tuple[Tensor, ...],
+        tuple[Tensor, ...],
+        tuple[Tensor, ...],
+    ]:
         return self.forward_step(*args, **kwargs)
 
 

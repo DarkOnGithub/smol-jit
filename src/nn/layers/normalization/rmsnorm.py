@@ -43,8 +43,6 @@ class RMSNorm(Module):
         device: DeviceLike = "cpu",
     ) -> None:
         super().__init__()
-        if device != "cpu":
-            raise ValueError("NN layers currently support device='cpu' only")
         self.normalized_shape = _validate_normalized_shape(normalized_shape)
         self.eps = _validate_eps(eps)
         dtype = _validate_float_dtype(dtype)
@@ -97,8 +95,6 @@ class RMSNormGated(Module):
         device: DeviceLike = "cpu",
     ) -> None:
         super().__init__()
-        if device != "cpu":
-            raise ValueError("NN layers currently support device='cpu' only")
         self.normalized_shape = _validate_normalized_shape(normalized_shape)
         self.eps = _validate_eps(eps)
         dtype = _validate_float_dtype(dtype)
