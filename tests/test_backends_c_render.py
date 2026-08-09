@@ -5,7 +5,9 @@ from __future__ import annotations
 import ctypes
 import shutil
 import subprocess
+import tempfile
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -58,6 +60,7 @@ from schedule.kernel.linear import (
 from schedule.kernel.linear.schema import LinearMemoryProof, MemoryProofKind
 
 CLANG = shutil.which("clang")
+OBJDUMP = shutil.which("objdump")
 
 
 def _kernel(instructions, *, inputs=(), outputs=(), rank=0, proofs=()):
@@ -68,6 +71,70 @@ def _kernel(instructions, *, inputs=(), outputs=(), rank=0, proofs=()):
         tuple(instructions),
         (1,) * rank,
         tuple(proofs),
+    )
+
+
+def _offset_chain_kernel(expression) -> LinearKernelIR:
+    index = ValueType(np.dtype("int64"))
+    value = ValueType(np.dtype("float32"))
+    instructions = [
+        LinearInstr(0, LinearOp.LOOP_BEGIN, Result(0, index), (), LoopBeginAttrs(0, 1, 2, 1))
+    ]
+    next_id = 1
+
+    def emit(node) -> int:
+        nonlocal next_id
+        if node == ("loop",):
+            return 0
+        if node[0] == "const":
+            result = next_id
+            next_id += 1
+            instructions.append(
+                LinearInstr(result, LinearOp.CONST, Result(result, index), (), ConstAttrs(node[1]))
+            )
+            return result
+        left = emit(node[1])
+        right = emit(node[2])
+        result = next_id
+        next_id += 1
+        instructions.append(
+            LinearInstr(
+                result,
+                LinearOp.ALU,
+                Result(result, index),
+                (left, right),
+                ALUAttrs({"add": ALUOp.ADD, "sub": ALUOp.SUB, "mul": ALUOp.MUL}[node[0]]),
+            )
+        )
+        return result
+
+    root = emit(expression)
+    divisor = emit(("const", 3))
+    modulo = next_id
+    next_id += 1
+    instructions.append(
+        LinearInstr(modulo, LinearOp.ALU, Result(modulo, index), (root, divisor), ALUAttrs(ALUOp.MOD))
+    )
+    offset = emit(("const", 0))
+    load = next_id
+    next_id += 1
+    instructions.append(
+        LinearInstr(load, LinearOp.LOAD, Result(load, value), (modulo,), LoadAttrs(10, BoundsPolicy.ERROR))
+    )
+    store = next_id
+    next_id += 1
+    instructions.append(
+        LinearInstr(store, LinearOp.STORE, None, (offset, load), StoreAttrs(20, BoundsPolicy.ERROR))
+    )
+    instructions.append(LinearInstr(next_id, LinearOp.LOOP_END, None, (0,), NoAttrs()))
+    return _kernel(
+        instructions,
+        inputs=(10,),
+        outputs=(20,),
+        proofs=(
+            LinearMemoryProof(load, 10, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),
+            LinearMemoryProof(store, 20, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 1),
+        ),
     )
 
 
@@ -540,13 +607,32 @@ def test_native_clamp_and_ignore_policies_use_extent_safely() -> None:
     assert ignore_output[0] == 0.0
 
 
+def _compile_object_and_disassemble(rendered: RenderedCKernel) -> str:
+    if CLANG is None or OBJDUMP is None:
+        pytest.skip("requires clang and objdump")
+    with tempfile.TemporaryDirectory(dir=Path.cwd(), prefix=".c-object-") as directory:
+        root = Path(directory)
+        source = root / "kernel.c"
+        object_file = root / "kernel.o"
+        source.write_text(rendered.source, encoding="utf-8")
+        subprocess.run(
+            [CLANG, "-std=c23", "-fopenmp", "-c", str(source), "-o", str(object_file)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return subprocess.run(
+            [OBJDUMP, "-d", str(object_file)],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+
+
 def _compile_and_call(rendered: RenderedCKernel, *arrays: np.ndarray) -> int:
     if CLANG is None:
         pytest.skip("requires clang")
-    import tempfile
-    from pathlib import Path
-
-    with tempfile.TemporaryDirectory() as directory:
+    with tempfile.TemporaryDirectory(dir=Path.cwd(), prefix=".c-test-") as directory:
         root = Path(directory)
         source = root / "kernel.c"
         library = root / "kernel.so"
@@ -859,6 +945,65 @@ def test_positive_projection_offset_normalization_is_proof_backed_and_divide_fre
     output = np.zeros((2, 3, 4), dtype=np.float32)
     assert _compile_and_call(rendered, input_values, output) == 0
     assert np.array_equal(output, input_values.reshape(2, 3, 4))
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        (
+            "mul",
+            ("mul", ("sub", ("loop",), ("const", 1)), ("const", (1 << 63) - 1)),
+            ("const", 2),
+        ),
+        (
+            "sub",
+            ("add", ("mul", ("loop",), ("const", (1 << 63) - 1)), ("const", 1)),
+            ("mul", ("loop",), ("const", (1 << 63) - 1)),
+        ),
+        (
+            "mul",
+            (
+                "add",
+                ("mul", ("loop",), ("const", (1 << 63) - 1)),
+                ("const", -(1 << 63) + 1),
+            ),
+            ("const", 2),
+        ),
+    ],
+)
+def test_offset_normalization_rejects_int64_cancellation_and_factor_overflow(expression) -> None:
+    kernel = _offset_chain_kernel(expression)
+    assert memory_offset_normalizations(kernel) == ()
+    source = render_c_kernel(kernel).source
+    assert "mod_i64_const" in source
+
+
+@pytest.mark.skipif(CLANG is None or OBJDUMP is None, reason="requires clang and objdump")
+def test_real_transposed_projection_is_parallel_divide_free_and_native_exact() -> None:
+    x = Tensor.input("projection_x", (1, 768), dtype="float32")
+    weights = Tensor.input("projection_weights", (3072, 768), dtype="float32")
+    scheduled = schedule_global(
+        create_schedule(x.matmul(weights.transpose(1, 0)), use_cache=False),
+        policy=CSchedulePolicy(),
+    )[0]
+    linear = linearize(scheduled)
+    rendered = render_c_kernel(linear)
+    assert rendered.parallelized
+    assert rendered.source.count("#pragma omp parallel for") == 1
+    assert "omp reduction" not in rendered.source
+    assert "floor_i64" not in rendered.source
+    assert "mod_i64" not in rendered.source
+    assert "idiv" not in rendered.source
+    assert "in_1[(((loop_0) * (INT64_C(768))) + loop_1)]" in rendered.source
+    object_text = _compile_object_and_disassemble(rendered)
+    assert "idiv" not in object_text.lower()
+
+    rng = np.random.default_rng(2026)
+    x_values = rng.normal(size=(1, 768)).astype(np.float32)
+    weight_values = rng.normal(size=(3072, 768)).astype(np.float32)
+    output = np.zeros((1, 3072), dtype=np.float32)
+    assert _compile_and_call(rendered, x_values, weight_values, output) == 0
+    np.testing.assert_allclose(output, x_values @ weight_values.T, rtol=5e-5, atol=5e-5)
 
 
 def test_parallel_proof_separates_outer_output_work_from_private_sum_and_max() -> None:

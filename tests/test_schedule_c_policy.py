@@ -19,7 +19,6 @@ from core.tensor import where
 from schedule.fusion.ir import ExprFactory, ExprOp, Store
 from schedule.fusion.lower import lower_rangeified
 from schedule.fusion.rangeify import rangeify
-from schedule.kernel.linear.validate import linear_openmp_work_estimate
 
 c_schedule = pytest.importorskip("backends.c.schedule")
 CSchedulePolicy = c_schedule.CSchedulePolicy
@@ -57,9 +56,27 @@ def test_c_policy_keeps_work_below_the_compiler_threshold_serial() -> None:
 
 
 def test_c_policy_work_estimate_multiplies_output_and_private_reduction_extents() -> None:
-    assert linear_openmp_work_estimate((999,), (1_000,)) == 999_000
-    assert linear_openmp_work_estimate((1_000,), (1_000,)) == c_schedule.C_OPENMP_MIN_WORK
-    assert linear_openmp_work_estimate((1_000_000_000,), (1_000_000_000,)) == c_schedule.C_OPENMP_MIN_WORK
+    estimate = c_schedule.c_openmp_work_estimate
+    assert estimate((999,), ((1_000,),)) == 999_000
+    assert estimate((1_000,), ((1_000,),)) == c_schedule.C_OPENMP_MIN_WORK
+    assert estimate((1_000_000_000,), ((1_000_000_000,),)) == c_schedule.C_OPENMP_MIN_WORK
+
+
+def test_c_policy_sibling_reduction_lifecycles_sum_their_private_work() -> None:
+    estimate = c_schedule.c_openmp_work_estimate
+    assert estimate((499,), ((1_000,), (1_000,))) == 998_000
+    assert estimate((500,), ((1_000,), (1_000,))) == c_schedule.C_OPENMP_MIN_WORK
+    assert estimate((100,), ((10, 10), (10, 10))) == 20_000
+
+
+@pytest.mark.parametrize(("output_extent", "selected"), [(499, False), (500, True)])
+def test_c_policy_sibling_reduction_boundary_is_structural(output_extent: int, selected: bool) -> None:
+    source = Tensor.input(
+        f"c_policy_sibling_{output_extent}", (output_extent, 1_000), dtype="float32"
+    )
+    value = source.sum(1) + source.max(1)
+    plan = CSchedulePolicy().plan_axes(single_kernel(value))
+    assert plan.axes[0].parallel_candidate is selected
 
 
 @pytest.mark.parametrize("shape", [(1_000, 1_000), (100, 100, 100)])

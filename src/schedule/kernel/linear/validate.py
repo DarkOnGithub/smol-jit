@@ -144,6 +144,30 @@ def _offset_affine_interval(
     return minimum, maximum
 
 
+def _offset_affine_emission_safe(
+    value: _Affine,
+    loop_intervals: tuple[tuple[int, int], ...],
+) -> bool:
+    """Prove the exact left-to-right affine expression emitted by C is safe."""
+    if not _offset_in_range(value.constant):
+        return False
+    minimum = maximum = value.constant
+    for coefficient, (start, end) in zip(value.coefficients, loop_intervals):
+        if not _offset_in_range(coefficient):
+            return False
+        product_a = coefficient * start
+        product_b = coefficient * end
+        product_min = min(product_a, product_b)
+        product_max = max(product_a, product_b)
+        if not _offset_in_range(product_min) or not _offset_in_range(product_max):
+            return False
+        minimum += product_min
+        maximum += product_max
+        if not _offset_in_range(minimum) or not _offset_in_range(maximum):
+            return False
+    return True
+
+
 def _offset_term_interval(
     term: _OffsetTerm,
     loop_intervals: tuple[tuple[int, int], ...],
@@ -158,6 +182,8 @@ def _offset_term_interval(
                 return None
             minimum += interval[0]
             maximum += interval[1]
+            if not _offset_in_range(minimum) or not _offset_in_range(maximum):
+                return None
         return (minimum, maximum) if _offset_in_range(minimum) and _offset_in_range(maximum) else None
     if term[0] == "mul":
         interval = _offset_term_interval(cast(_OffsetTerm, term[1]), loop_intervals)
@@ -201,7 +227,7 @@ def _offset_make_mul(
         return term
     if isinstance(term, _Affine):
         result = _affine_scale(term, factor)
-        return result if _offset_affine_interval(result, loop_intervals) is not None else None
+        return result if _offset_affine_emission_safe(result, loop_intervals) else None
     if term[0] == "mul":
         return _offset_make_mul(
             cast(_OffsetTerm, term[1]), factor * cast(int, term[2]), loop_intervals
@@ -225,6 +251,15 @@ def _offset_make_add(
     terms: tuple[_OffsetTerm, ...],
     loop_intervals: tuple[tuple[int, int], ...],
 ) -> _OffsetTerm | None:
+    running_minimum = running_maximum = 0
+    for term in terms:
+        interval = _offset_term_interval(term, loop_intervals)
+        if interval is None:
+            return None
+        running_minimum += interval[0]
+        running_maximum += interval[1]
+        if not _offset_in_range(running_minimum) or not _offset_in_range(running_maximum):
+            return None
     flat: list[_OffsetTerm] = []
     for term in terms:
         if not isinstance(term, _Affine) and term[0] == "add":
@@ -241,7 +276,7 @@ def _offset_make_add(
     if affine != _Affine(0, (0,) * len(loop_intervals)):
         symbolic.append(affine)
     if not symbolic:
-        return affine if _offset_affine_interval(affine, loop_intervals) is not None else None
+        return affine if _offset_affine_emission_safe(affine, loop_intervals) else None
     if len(symbolic) == 1:
         return symbolic[0]
 
@@ -318,17 +353,35 @@ def _offset_make_div_or_mod(
     affine = _offset_affine(term)
     if interval[0] >= 0 and interval[1] < divisor:
         if op == "div":
-            return _Affine(0, (0,) * len(loop_intervals))
+            result = _Affine(0, (0,) * len(loop_intervals))
+            return result if _offset_affine_emission_safe(result, loop_intervals) else None
+        if isinstance(term, _Affine) and not _offset_affine_emission_safe(term, loop_intervals):
+            return None
         return term
     if affine is not None:
+        quotient = _Affine(
+            affine.constant // divisor,
+            tuple(coefficient // divisor for coefficient in affine.coefficients),
+        )
+        remainder = _affine_add(affine, _affine_scale(quotient, -divisor))
+        remainder_interval = _offset_affine_interval(remainder, loop_intervals)
+        if (
+            remainder_interval is not None
+            and 0 <= remainder_interval[0]
+            and remainder_interval[1] < divisor
+        ):
+            result = quotient if op == "div" else remainder
+            if _offset_affine_emission_safe(result, loop_intervals):
+                return result
         if all(coefficient % divisor == 0 for coefficient in affine.coefficients):
             if op == "div":
                 result = _Affine(
                     affine.constant // divisor,
                     tuple(coefficient // divisor for coefficient in affine.coefficients),
                 )
-                return result if _offset_affine_interval(result, loop_intervals) is not None else None
-            return _Affine(affine.constant % divisor, (0,) * len(loop_intervals))
+                return result if _offset_affine_emission_safe(result, loop_intervals) else None
+            result = _Affine(affine.constant % divisor, (0,) * len(loop_intervals))
+            return result if _offset_affine_emission_safe(result, loop_intervals) else None
         quotient_low = interval[0] // divisor
         quotient_high = interval[1] // divisor
         if quotient_low == quotient_high:
@@ -338,7 +391,7 @@ def _offset_make_div_or_mod(
                 affine,
                 _Affine(-quotient_low * divisor, (0,) * len(loop_intervals)),
             )
-            return result if _offset_affine_interval(result, loop_intervals) is not None else None
+            return result if _offset_affine_emission_safe(result, loop_intervals) else None
     result = (op, term, divisor)
     return result if _offset_term_interval(result, loop_intervals) is not None else None
 
@@ -578,7 +631,7 @@ def memory_offset_normalizations(
             continue
         simplified = _offset_simplify(term, intervals)
         affine = _offset_affine(simplified) if simplified is not None else None
-        if affine is None or not _offset_affine_interval(affine, intervals):
+        if affine is None or not _offset_affine_emission_safe(affine, intervals):
             continue
         # A plain affine offset is already emitted without integer division;
         # only select chains which actually contain a positive projection.
@@ -1085,32 +1138,6 @@ def validate_linear_kernel(kernel: LinearKernelIR) -> None:
     parallel_access_facts(kernel)
 
 
-LINEAR_OPENMP_MIN_WORK = 1_000_000
-
-
-def linear_openmp_work_estimate(
-    output_extents: tuple[int, ...],
-    reduction_extents: tuple[int, ...] = (),
-) -> int:
-    """Return a bounded static OpenMP work estimate.
-
-    The estimate is deliberately just the number of independent output
-    iterations times the wholly nested serial reduction iterations.  It is
-    saturated at the compiler-owned threshold so huge model dimensions cannot
-    overflow or make this policy a general cost model.
-    """
-    estimate = 1
-    for extent in (*output_extents, *reduction_extents):
-        if type(extent) is not int or extent <= 0:
-            return 0
-        if estimate >= LINEAR_OPENMP_MIN_WORK:
-            return LINEAR_OPENMP_MIN_WORK
-        if estimate > LINEAR_OPENMP_MIN_WORK // extent:
-            return LINEAR_OPENMP_MIN_WORK
-        estimate *= extent
-    return estimate
-
-
 def parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
     """Recompute the authoritative counted-loop legality proof from Linear IR."""
     candidate_loops = tuple(
@@ -1238,12 +1265,6 @@ def parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
         loop_extents[index] for index, value_id in enumerate(loop_result_ids) if value_id in output_loop_ids
     )
     total_output_extent = _product(output_extents)
-    reduction_extents = tuple(
-        loop_extents[index] for index, value_id in enumerate(loop_result_ids) if value_id in reduction_loop_ids
-    )
-    if linear_openmp_work_estimate(output_extents, reduction_extents) < LINEAR_OPENMP_MIN_WORK:
-        _fail("parallel candidate is below the compiler-owned work threshold")
-
     forbidden = {
         LinearOp.PROGRAM_ID,
         LinearOp.IOTA,
@@ -1314,7 +1335,7 @@ def parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
         _fail("parallel candidate memory proofs must cover exactly every memory instruction")
 
     normalizations = memory_offset_normalizations(kernel)
-    normalized_by_instruction = {item.instruction_id: item.affine for item in normalizations}
+    normalized_by_value = {item.offset_value_id: item.affine for item in normalizations}
     normalized_values = {
         value_id for item in normalizations for value_id in item.value_ids
     }
@@ -1340,8 +1361,8 @@ def parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
     def summarize(value_id: int) -> _Affine | None:
         if value_id in memo:
             return memo[value_id]
-        if value_id in normalized_by_instruction:
-            memo[value_id] = normalized_by_instruction[value_id]
+        if value_id in normalized_by_value:
+            memo[value_id] = normalized_by_value[value_id]
             return memo[value_id]
         if value_id in visiting:
             return None
