@@ -14,7 +14,21 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, cast
+
+import numpy as np
+
+from backends.backend import DeviceLike
+from core import Tensor
+from core.tensor import where
+
+from .._validation import (
+    _validate_device,
+    _validate_float_dtype,
+)
+from ..containers import ModuleList
+from ..core import Module
+from ..layers import Embedding, GemmaRMSNorm, Linear
 
 LayerType = Literal["full_attention", "linear_attention"]
 
@@ -904,4 +918,435 @@ class Qwen35Config:
         return 2 * key_heads * key_dim + value_heads * value_dim
 
 
-__all__ = ["Qwen35Config"]
+def _qwen_model_dtype(dtype: Any) -> np.dtype:
+    result = _validate_float_dtype(dtype)
+    if result not in (np.dtype(np.float16), np.dtype(np.float32)):
+        raise ValueError("Qwen3.5 engine dtype must be np.float16 or np.float32")
+    return result
+
+
+def _require_phase1_config(config: Qwen35Config) -> None:
+    if not isinstance(config, Qwen35Config):
+        raise TypeError("config must be a Qwen35Config")
+    if any(layer != "full_attention" for layer in config.layer_types):
+        raise ValueError(
+            "Qwen Phase 1 supports only all-full-attention layer_types; "
+            "linear_attention is deferred to Phase 2"
+        )
+    if not config.tie_word_embeddings:
+        raise ValueError("untied Qwen logits are deferred; tied embeddings are required")
+
+
+def _position_vector(position: Tensor, device: DeviceLike) -> Tensor:
+    if not isinstance(position, Tensor):
+        raise TypeError("position must be a Tensor")
+    if position.device != device:
+        raise ValueError(f"position must be on device {device!r}")
+    if position.dtype != np.dtype(np.int64):
+        raise ValueError("position must have dtype np.int64")
+    if position.ndim not in (0, 1) or (position.ndim == 1 and position.shape != (1,)):
+        raise ValueError("position must be an int64 scalar or a tensor with shape (1,)")
+    return position if position.ndim == 1 else position.unsqueeze(0)
+
+
+class _Qwen35Rotary(Module):
+    """Parameter-free partial 1D RoPE owned by the top-level model."""
+
+    device: DeviceLike
+    _inverse_frequency: np.ndarray
+
+    def __init__(self, config: Qwen35Config, *, device: DeviceLike = "cpu") -> None:
+        super().__init__()
+        self.device = _validate_device(device)
+        positions = np.arange(0, config.rotary_dim, 2, dtype=np.float32)
+        object.__setattr__(
+            self,
+            "_inverse_frequency",
+            np.power(
+                config.rope_theta, -(positions / float(config.rotary_dim))
+            ).astype(np.float32),
+        )
+
+    def forward(self, position: Tensor) -> tuple[Tensor, Tensor]:
+        position_vector = _position_vector(position, self.device)
+        inverse_frequency = Tensor.tensor(
+            self._inverse_frequency, dtype=np.float32, device=self.device
+        )
+        frequencies = position_vector.cast(np.float32).unsqueeze(-1) * inverse_frequency
+        embedding = Tensor.concat((frequencies, frequencies), axis=-1)
+        return embedding.cos(), embedding.sin()
+
+
+class _Qwen35SelfAttention(Module):
+    """One-token full attention with pure fixed-cache row proposals."""
+
+    device: DeviceLike
+    def __init__(
+        self,
+        config: Qwen35Config,
+        cache_capacity: int,
+        *,
+        dtype: Any = np.float32,
+        device: DeviceLike = "cpu",
+    ) -> None:
+        super().__init__()
+        _require_phase1_config(config)
+        device = _validate_device(device)
+        self.config = config
+        self.cache_capacity = _positive_int("cache_capacity", cache_capacity)
+        if self.cache_capacity > config.max_position_embeddings:
+            raise ValueError("cache_capacity must not exceed max_position_embeddings")
+        self.dtype = _qwen_model_dtype(dtype)
+        self.device = device
+        self.num_heads = config.num_attention_heads
+        self.num_key_value_heads = config.num_key_value_heads
+        self.head_dim = config.head_dim
+        self.hidden_size = config.hidden_size
+        self.rotary_dim = config.rotary_dim
+        self.q_proj = Linear(
+            config.hidden_size,
+            2 * self.num_heads * self.head_dim,
+            bias=False,
+            dtype=self.dtype,
+            device=device,
+        )
+        self.k_proj = Linear(
+            config.hidden_size,
+            self.num_key_value_heads * self.head_dim,
+            bias=False,
+            dtype=self.dtype,
+            device=device,
+        )
+        self.v_proj = Linear(
+            config.hidden_size,
+            self.num_key_value_heads * self.head_dim,
+            bias=False,
+            dtype=self.dtype,
+            device=device,
+        )
+        self.o_proj = Linear(
+            self.num_heads * self.head_dim,
+            config.hidden_size,
+            bias=False,
+            dtype=self.dtype,
+            device=device,
+        )
+        self.q_norm = GemmaRMSNorm(
+            self.head_dim, eps=config.rms_norm_eps, dtype=self.dtype, device=device
+        )
+        self.k_norm = GemmaRMSNorm(
+            self.head_dim, eps=config.rms_norm_eps, dtype=self.dtype, device=device
+        )
+    def apply_rotary(
+        self, query: Tensor, key: Tensor, cos: Tensor, sin: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        """Apply partial 1D RoPE while passing the remaining head dimensions through."""
+        if query.shape[-1] != self.head_dim or key.shape[-1] != self.head_dim:
+            raise ValueError("Qwen attention heads have the wrong head_dim")
+        cos = cos.unsqueeze(1)
+        sin = sin.unsqueeze(1)
+        q_rot, q_pass = query[..., : self.rotary_dim], query[..., self.rotary_dim :]
+        k_rot, k_pass = key[..., : self.rotary_dim], key[..., self.rotary_dim :]
+        half = self.rotary_dim // 2
+        q_rotate = Tensor.concat((-q_rot[..., half:], q_rot[..., :half]), axis=-1)
+        k_rotate = Tensor.concat((-k_rot[..., half:], k_rot[..., :half]), axis=-1)
+        q_rotated = q_rot * cos.cast(query.dtype) + q_rotate * sin.cast(query.dtype)
+        k_rotated = k_rot * cos.cast(key.dtype) + k_rotate * sin.cast(key.dtype)
+        return (
+            Tensor.concat((q_rotated, q_pass), axis=-1),
+            Tensor.concat((k_rotated, k_pass), axis=-1),
+        )
+
+    def _validate_inputs(
+        self,
+        x: Tensor,
+        cache_position: Tensor,
+        key_cache: Tensor,
+        value_cache: Tensor,
+    ) -> None:
+        if x.device != self.device:
+            raise ValueError(f"attention input must be on device {self.device!r}")
+        if x.ndim != 2 or x.shape != (x.shape[0], self.hidden_size):
+            raise ValueError(
+                f"attention input must have shape (B, {self.hidden_size}), got {x.shape}"
+            )
+        if x.dtype != self.dtype:
+            raise ValueError(f"attention input must use model dtype {self.dtype.name}")
+        _position_vector(cache_position, self.device)
+        expected = (
+            x.shape[0],
+            self.num_key_value_heads,
+            self.cache_capacity,
+            self.head_dim,
+        )
+        for name, cache in (("key", key_cache), ("value", value_cache)):
+            if not isinstance(cache, Tensor):
+                raise TypeError(f"{name}_cache must be a Tensor")
+            if cache.shape != expected:
+                raise ValueError(f"{name}_cache must have shape {expected}, got {cache.shape}")
+            if cache.dtype != self.dtype:
+                raise ValueError(f"{name}_cache must use model dtype {self.dtype.name}")
+            if cache.device != self.device:
+                raise ValueError(f"{name}_cache must be on device {self.device!r}")
+
+    def _expand_kv(self, cache: Tensor, batch: int) -> Tensor:
+        if self.num_heads == self.num_key_value_heads:
+            return cache
+        groups = self.num_heads // self.num_key_value_heads
+        return cache.reshape(
+            (batch, self.num_key_value_heads, 1, self.cache_capacity, self.head_dim)
+        ).expand(
+            (batch, self.num_key_value_heads, groups, self.cache_capacity, self.head_dim)
+        ).reshape((batch, self.num_heads, self.cache_capacity, self.head_dim))
+
+    def forward_step(
+        self,
+        x: Tensor,
+        cos: Tensor,
+        sin: Tensor,
+        key_cache: Tensor,
+        value_cache: Tensor,
+        *,
+        cache_position: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Return attention output plus proposed current K/V rows.
+
+        ``key_cache`` and ``value_cache`` are immutable graph inputs.  The
+        returned rows are the only state update information; a runner owns
+        inserting them after the complete step succeeds.
+        """
+        self._validate_inputs(x, cache_position, key_cache, value_cache)
+        batch = x.shape[0]
+        projected = self.q_proj(x).reshape(
+            (batch, self.num_heads, 2 * self.head_dim)
+        )
+        query, gate = projected.split((self.head_dim, self.head_dim), axis=-1)
+        query = self.q_norm(query)
+        key = self.k_norm(
+            self.k_proj(x).reshape((batch, self.num_key_value_heads, self.head_dim))
+        )
+        value = self.v_proj(x).reshape(
+            (batch, self.num_key_value_heads, self.head_dim)
+        )
+        query, key = self.apply_rotary(query, key, cos, sin)
+
+        new_key = key.unsqueeze(2)
+        new_value = value.unsqueeze(2)
+        position_vector = _position_vector(cache_position, self.device)
+        cache_positions = Tensor.arange(
+            self.cache_capacity, dtype=np.int64, device=self.device
+        )
+        selector = cache_positions.eq(position_vector).cast(self.dtype).reshape(
+            (1, 1, self.cache_capacity, 1)
+        )
+        updated_key = key_cache * (1 - selector) + new_key * selector
+        updated_value = value_cache * (1 - selector) + new_value * selector
+
+        query_heads = query.unsqueeze(2).cast(np.float32)
+        key_heads = self._expand_kv(updated_key, batch).cast(np.float32)
+        value_heads = self._expand_kv(updated_value, batch).cast(np.float32)
+        scores = query_heads.matmul(key_heads.transpose(-2, -1)) / np.sqrt(self.head_dim)
+        valid = cache_positions.le(position_vector).reshape((1, 1, 1, self.cache_capacity))
+        scores = where(valid, scores, -np.finfo(np.float32).max)
+        attended = scores.softmax(axis=-1).matmul(value_heads).cast(self.dtype)
+        attended = attended.transpose(1, 2).reshape(
+            (batch, self.num_heads * self.head_dim)
+        )
+        attended = attended * gate.reshape((batch, self.num_heads * self.head_dim)).sigmoid()
+        return self.o_proj(attended), new_key, new_value
+
+    def forward(self, *args: Any, **kwargs: Any) -> tuple[Tensor, Tensor, Tensor]:
+        return self.forward_step(*args, **kwargs)
+
+
+class _Qwen35MLP(Module):
+    """Dense gated SiLU gate/up/down MLP."""
+
+    def __init__(
+        self,
+        config: Qwen35Config,
+        *,
+        dtype: Any = np.float32,
+        device: DeviceLike = "cpu",
+    ) -> None:
+        super().__init__()
+        model_dtype = _qwen_model_dtype(dtype)
+        device = _validate_device(device)
+        self.gate_proj = Linear(
+            config.hidden_size, config.intermediate_size, bias=False,
+            dtype=model_dtype, device=device
+        )
+        self.up_proj = Linear(
+            config.hidden_size, config.intermediate_size, bias=False,
+            dtype=model_dtype, device=device
+        )
+        self.down_proj = Linear(
+            config.intermediate_size, config.hidden_size, bias=False,
+            dtype=model_dtype, device=device
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.down_proj(self.gate_proj(x).silu() * self.up_proj(x))
+
+
+class _Qwen35Block(Module):
+    """Pre-norm full-attention residual block with transactional KV proposals."""
+
+    def __init__(
+        self,
+        config: Qwen35Config,
+        cache_capacity: int,
+        *,
+        dtype: Any = np.float32,
+        device: DeviceLike = "cpu",
+    ) -> None:
+        super().__init__()
+        _require_phase1_config(config)
+        model_dtype = _qwen_model_dtype(dtype)
+        device = _validate_device(device)
+        self.input_layernorm = GemmaRMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps, dtype=model_dtype, device=device
+        )
+        self.self_attn = _Qwen35SelfAttention(
+            config, cache_capacity, dtype=model_dtype, device=device
+        )
+        self.post_attention_layernorm = GemmaRMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps, dtype=model_dtype, device=device
+        )
+        self.mlp = _Qwen35MLP(config, dtype=model_dtype, device=device)
+
+    def forward_step(
+        self,
+        x: Tensor,
+        cos: Tensor,
+        sin: Tensor,
+        key_cache: Tensor,
+        value_cache: Tensor,
+        *,
+        cache_position: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        attention, new_key, new_value = self.self_attn.forward_step(
+            self.input_layernorm(x), cos, sin, key_cache, value_cache,
+            cache_position=cache_position,
+        )
+        x = x + attention
+        x = x + self.mlp(self.post_attention_layernorm(x))
+        return x, new_key, new_value
+
+    def forward(self, *args: Any, **kwargs: Any) -> tuple[Tensor, Tensor, Tensor]:
+        return self.forward_step(*args, **kwargs)
+
+
+class Qwen35(Module):
+    """Phase 1 all-full-attention Qwen graph with tied embedding logits."""
+
+    device: DeviceLike
+
+    def __init__(
+        self,
+        config: Qwen35Config,
+        *,
+        cache_capacity: int,
+        dtype: Any = np.float32,
+        device: DeviceLike = "cpu",
+    ) -> None:
+        super().__init__()
+        _require_phase1_config(config)
+        device = _validate_device(device)
+        model_dtype = _qwen_model_dtype(dtype)
+        cache_capacity = _positive_int("cache_capacity", cache_capacity)
+        if cache_capacity > config.max_position_embeddings:
+            raise ValueError("cache_capacity must not exceed max_position_embeddings")
+        self.config = config
+        self.cache_capacity = cache_capacity
+        self.dtype = model_dtype
+        self.device = device
+        self.embed_tokens = Embedding(
+            config.vocab_size, config.hidden_size, dtype=model_dtype, device=device
+        )
+        self.rotary_emb = _Qwen35Rotary(config, device=device)
+        self.layers = ModuleList(
+            _Qwen35Block(config, cache_capacity, dtype=model_dtype, device=device)
+            for _ in range(config.num_hidden_layers)
+        )
+        self.norm = GemmaRMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps, dtype=model_dtype, device=device
+        )
+        self.eval()
+
+    def _validate_inputs(
+        self,
+        token_ids: Tensor,
+        position: Tensor,
+        key_cache: Sequence[Tensor],
+        value_cache: Sequence[Tensor],
+    ) -> tuple[tuple[Tensor, ...], tuple[Tensor, ...]]:
+        if not isinstance(token_ids, Tensor):
+            raise TypeError("token_ids must be a Tensor")
+        if token_ids.ndim != 1 or token_ids.dtype != np.dtype(np.int64):
+            raise ValueError("token_ids must have shape (B,) and dtype np.int64")
+        if token_ids.device != self.device:
+            raise ValueError(f"token_ids must be on device {self.device!r}")
+        _position_vector(position, self.device)
+        try:
+            keys = tuple(key_cache)
+            values = tuple(value_cache)
+        except TypeError as error:
+            raise TypeError("key_cache and value_cache must be per-layer Tensor sequences") from error
+        if len(keys) != self.config.num_hidden_layers or len(values) != self.config.num_hidden_layers:
+            raise ValueError(
+                f"key_cache and value_cache must each contain {self.config.num_hidden_layers} layers"
+            )
+        expected = self.config.full_attention_kv_shape_for(
+            self.cache_capacity, batch_size=token_ids.shape[0]
+        )
+        for index, (key, value) in enumerate(zip(keys, values, strict=True)):
+            if not isinstance(key, Tensor) or not isinstance(value, Tensor):
+                raise TypeError(f"cache layer {index} must contain Tensor key/value inputs")
+            if key.shape != expected or value.shape != expected:
+                raise ValueError(f"cache layer {index} must have key/value shape {expected}")
+            if key.dtype != self.dtype or value.dtype != self.dtype:
+                raise ValueError(f"cache layer {index} must use model dtype {self.dtype.name}")
+            if key.device != self.device or value.device != self.device:
+                raise ValueError(f"cache layer {index} must be on device {self.device!r}")
+        return keys, values
+
+    def embed_rope(
+        self, token_ids: Tensor, position: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Return embedded tokens and one shared cos/sin DAG for all layers."""
+        hidden = self.embed_tokens(token_ids)
+        cos, sin = self.rotary_emb(position)
+        return hidden, cos, sin
+
+    def forward_step(
+        self,
+        token_ids: Tensor,
+        position: Tensor,
+        key_cache: Sequence[Tensor],
+        value_cache: Sequence[Tensor],
+    ) -> tuple[Tensor, tuple[Tensor, ...], tuple[Tensor, ...]]:
+        """Build one pure token step and return logits plus proposed KV rows."""
+        keys, values = self._validate_inputs(token_ids, position, key_cache, value_cache)
+        hidden, cos, sin = self.embed_rope(token_ids, position)
+        new_keys: list[Tensor] = []
+        new_values: list[Tensor] = []
+        for index, layer in enumerate(self.layers):
+            layer = cast(_Qwen35Block, layer)
+            hidden, new_key, new_value = layer.forward_step(
+                hidden, cos, sin, keys[index], values[index], cache_position=position
+            )
+            new_keys.append(new_key)
+            new_values.append(new_value)
+        hidden = self.norm(hidden)
+        logits = hidden.matmul(self.embed_tokens.weight.T)
+        return logits, tuple(new_keys), tuple(new_values)
+
+    def forward(self, *args: Any, **kwargs: Any) -> tuple[Tensor, tuple[Tensor, ...], tuple[Tensor, ...]]:
+        return self.forward_step(*args, **kwargs)
+
+
+__all__ = [
+    "Qwen35",
+    "Qwen35Config",
+]

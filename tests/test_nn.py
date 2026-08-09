@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, cast
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -30,6 +31,7 @@ from nn.layers.normalization.rmsnorm import (
     RMSNormGated,
 )
 from nn.layers.sparse.embedding import Embedding as FamilyEmbedding
+from schedule import create_schedule
 
 
 class Pair(Module):
@@ -154,6 +156,14 @@ def test_normalization_variants_and_initialization_conventions() -> None:
     assert gated.weight.node.attrs["value"].tolist() == [1.0] * 6
     assert rms(x).shape == gemma(x).shape == gated(x, gate).shape == (2, 6)
     assert rms(x).dtype == gemma(x).dtype == gated(x, gate).dtype == np.dtype(np.float16)
+
+
+def test_gemma_rmsnorm_builds_gpu_graph() -> None:
+    x = Tensor.input("gpu_gemma_x", (2, 6), dtype=np.float32, device="gpu")
+    output = GemmaRMSNorm(6, device="gpu")(x)
+    assert output.device == "gpu"
+    schedule = create_schedule(output, use_cache=False)
+    schedule.validate()
 
 
 def test_initializers_create_requested_constant_tensors() -> None:
