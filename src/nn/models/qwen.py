@@ -1,0 +1,907 @@
+"""Strict configuration contract for the dense text-only Qwen3.5 port.
+
+This module deliberately contains no graph, layer, loader, or PyTorch code.  It
+only translates the official language-model configuration into an immutable
+engine contract.  The multimodal wrapper is accepted so that the text config
+from a live checkpoint can be used, while vision and sparse/MoE text configs
+are rejected rather than silently approximated.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, ClassVar, Literal
+
+LayerType = Literal["full_attention", "linear_attention"]
+
+QWEN_LANGUAGE_MODEL_PREFIX = "model.language_model."
+QWEN_EMBEDDING_WEIGHT_NAME = "model.language_model.embed_tokens.weight"
+QWEN_SUPPORTED_EXECUTION_DTYPES = frozenset(("float16", "float32", "bfloat16"))
+QWEN_RECURRENT_STATE_DTYPE = "float32"
+
+_OUTER_MODEL_TYPE = "qwen3_5"
+_OUTER_ARCHITECTURE = "Qwen3_5ForConditionalGeneration"
+_TEXT_MODEL_TYPE = "qwen3_5_text"
+_TEXT_ARCHITECTURES = frozenset(("Qwen3_5ForCausalLM", "Qwen3_5TextModel"))
+
+_MISSING = object()
+_LAYER_TYPES = frozenset(("full_attention", "linear_attention"))
+_VISION_KEYS = frozenset(
+    {
+        "vision_config",
+        "visual",
+        "image_token_id",
+        "image_token_index",
+        "video_token_id",
+        "video_token_index",
+        "vision_start_token_id",
+        "vision_end_token_id",
+        "vision_token_id",
+        "audio_token_id",
+        "audio_start_token_id",
+        "audio_end_token_id",
+    }
+)
+_MOE_KEYS = frozenset(
+    {
+        "num_experts",
+        "num_experts_per_tok",
+        "moe_intermediate_size",
+        "shared_expert_intermediate_size",
+        "num_shared_experts",
+        "n_shared_experts",
+        "expert_intermediate_size",
+        "decoder_sparse_step",
+        "router_aux_loss_coef",
+        "shared_expert_gate",
+    }
+)
+_MTP_KEYS = frozenset(
+    {
+        "num_nextn_predict_layers",
+        "mtp_num_hidden_layers",
+        "mtp_num_layers",
+        "num_mtp_layers",
+        "mtp_hidden_size",
+        "mtp_intermediate_size",
+        "mtp_num_heads",
+        "mtp_num_key_value_heads",
+        "mtp_vocab_size",
+        "mtp_loss_weight",
+        "mtp_dtype",
+        "mtp_use_dedicated_embeddings",
+        "mtp_config",
+        "mtp",
+    }
+)
+
+
+def _selected(
+    values: Mapping[str, Any], names: Sequence[str], *, default: Any = _MISSING
+) -> Any:
+    """Select one canonical field while rejecting conflicting aliases."""
+    present = [(name, values[name]) for name in names if name in values]
+    if not present:
+        if default is _MISSING:
+            raise ValueError(f"missing required Qwen3.5 config field: {names[0]}")
+        return default
+    first_name, first_value = present[0]
+    for name, value in present[1:]:
+        if value != first_value:
+            raise ValueError(
+                f"conflicting Qwen3.5 config fields {first_name!r} and {name!r}"
+            )
+    return first_value
+
+
+def _selected_from_sources(
+    sources: Sequence[Mapping[str, Any]], names: Sequence[str], *, default: Any = _MISSING
+) -> Any:
+    """Select a field across an outer wrapper and its text config."""
+    present = [(name, source[name]) for source in sources for name in names if name in source]
+    if not present:
+        if default is _MISSING:
+            raise ValueError(f"missing required Qwen3.5 config field: {names[0]}")
+        return default
+    first_name, first_value = present[0]
+    for name, value in present[1:]:
+        if value != first_value:
+            raise ValueError(
+                f"conflicting Qwen3.5 config fields {first_name!r} and {name!r}"
+            )
+    return first_value
+
+
+def _positive_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _finite_float(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite number")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be a finite number")
+    return result
+
+
+def _unwrap_text_config(
+    config: Mapping[str, Any],
+) -> tuple[Mapping[str, Any], tuple[Mapping[str, Any], ...]]:
+    """Return the text config and sources used for metadata resolution."""
+    if "text_config" not in config:
+        if _VISION_KEYS.intersection(config):
+            found = ", ".join(sorted(_VISION_KEYS.intersection(config)))
+            raise ValueError(
+                "Qwen3.5 text-only config contains unsupported vision fields: " + found
+            )
+        return config, (config,)
+
+    nested = config["text_config"]
+    if not isinstance(nested, Mapping):
+        raise TypeError("Qwen3.5 text_config must be a mapping")
+    if "text_config" in nested:
+        raise ValueError("Qwen3.5 text_config must not contain another text_config")
+
+    nested_vision = _VISION_KEYS.intersection(nested)
+    if nested_vision:
+        found = ", ".join(sorted(nested_vision))
+        raise ValueError(
+            "Qwen3.5 text_config contains unsupported vision fields: " + found
+        )
+    if "vision_config" in config and not isinstance(config["vision_config"], Mapping):
+        raise ValueError("outer Qwen3.5 vision_config must be a mapping")
+    return nested, (config, nested)
+
+
+def _reject_unsupported_fields(
+    outer: Mapping[str, Any], text: Mapping[str, Any], *, wrapped: bool
+) -> None:
+    sparse = _MOE_KEYS.intersection(set(outer) | set(text))
+    if sparse:
+        found = ", ".join(sorted(sparse))
+        raise ValueError("Qwen3.5 sparse/MoE config is unsupported: " + found)
+
+    if "mamba_dtype" in outer or "mamba_dtype" in text:
+        raise ValueError(
+            "Qwen3.5 accepts only the official mamba_ssm_dtype compatibility field"
+        )
+
+    if wrapped and "vision_config" in text:
+        # Kept as a separate guard for an actionable text-side error if the
+        # vision key set is expanded later.
+        raise ValueError("Qwen3.5 text-side vision config is unsupported")
+
+    _validate_mtp_metadata(outer, text)
+
+    rope_scaling = text.get("rope_scaling")
+    if rope_scaling not in (None, {}):
+        raise ValueError("Qwen3.5 rope scaling is unsupported; use default RoPE")
+
+
+def _validate_architecture_field(
+    values: Mapping[str, Any], *, role: str, required: bool, allowed: frozenset[str]
+) -> None:
+    architectures = values.get("architectures", _MISSING)
+    if architectures is _MISSING:
+        if required:
+            raise ValueError(f"Qwen3.5 {role} architectures are required")
+        return
+    if isinstance(architectures, (str, bytes)) or not isinstance(architectures, Sequence):
+        raise TypeError(f"Qwen3.5 {role} architectures must be a sequence")
+    if len(architectures) != 1 or architectures[0] not in allowed:
+        raise ValueError(
+            f"Qwen3.5 {role} architectures must be exactly one of {sorted(allowed)}, "
+            f"got {architectures!r}"
+        )
+
+
+def _validate_qwen_identity(
+    outer: Mapping[str, Any], text: Mapping[str, Any], *, wrapped: bool
+) -> None:
+    outer_model_type = outer.get("model_type", _MISSING)
+    if wrapped:
+        if outer_model_type != _OUTER_MODEL_TYPE:
+            raise ValueError(
+                "wrapped Qwen3.5 config model_type must be exactly 'qwen3_5'"
+            )
+        _validate_architecture_field(
+            outer,
+            role="outer",
+            required=True,
+            allowed=frozenset((_OUTER_ARCHITECTURE,)),
+        )
+        if text.get("model_type", _MISSING) != _TEXT_MODEL_TYPE:
+            raise ValueError(
+                "wrapped Qwen3.5 text_config model_type must be exactly "
+                "'qwen3_5_text'"
+            )
+        _validate_architecture_field(
+            text, role="text", required=False, allowed=_TEXT_ARCHITECTURES
+        )
+        return
+
+    if outer_model_type != _TEXT_MODEL_TYPE:
+        raise ValueError(
+            "text-only Qwen3.5 config model_type must be exactly 'qwen3_5_text'"
+        )
+    _validate_architecture_field(
+        outer, role="text-only", required=True, allowed=_TEXT_ARCHITECTURES
+    )
+
+
+def _validate_mtp_metadata(
+    outer: Mapping[str, Any], text: Mapping[str, Any]
+) -> None:
+    """Accept auxiliary MTP metadata, but never let it replace the text stack."""
+    metadata = {
+        key: value
+        for source in (outer, text)
+        for key, value in source.items()
+        if key in _MTP_KEYS or key.startswith("mtp_")
+    }
+    if not metadata:
+        return
+
+    stack_keys = {
+        "hidden_size",
+        "num_attention_heads",
+        "num_key_value_heads",
+        "num_hidden_layers",
+        "intermediate_size",
+        "vocab_size",
+        "head_dim",
+        "layer_types",
+    }
+    for key, value in metadata.items():
+        if key in {"mtp", "mtp_config"}:
+            if not isinstance(value, Mapping):
+                raise TypeError(f"Qwen3.5 {key} must be a mapping")
+            if stack_keys.intersection(value):
+                raise ValueError(
+                    f"Qwen3.5 {key} must not replace the main text stack"
+                )
+        elif key == "mtp_use_dedicated_embeddings":
+            if not isinstance(value, bool):
+                raise TypeError(f"Qwen3.5 {key} must be a boolean")
+            if value:
+                raise ValueError(
+                    "Qwen3.5 dedicated MTP embeddings are unsupported"
+                )
+        elif key.endswith("dtype"):
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"Qwen3.5 {key} must be a non-empty dtype string")
+        elif key.endswith("loss_weight"):
+            weight = _finite_float(key, value)
+            if weight < 0:
+                raise ValueError(f"Qwen3.5 {key} must not be negative")
+        elif not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise ValueError(f"Qwen3.5 {key} must be a non-negative integer")
+
+
+@dataclass(frozen=True, slots=True)
+class Qwen35Config:
+    """Immutable dense text-only Qwen3.5 configuration.
+
+    ``max_position_embeddings`` is the model's semantic maximum context.  It
+    is not an instruction to allocate a runner cache; later runners must pass
+    an explicit bounded ``cache_capacity`` to
+    :meth:`full_attention_kv_shape_for`.
+
+    The official parameter prefix is ``model.language_model.`` and tied
+    embeddings use ``model.language_model.embed_tokens.weight`` for both token
+    embeddings and logits.  ``mrope_section`` and ``mrope_interleaved`` are
+    retained as validated metadata: ordinary text positions use the
+    text-only 1D interpretation in later phases, while vision/multiaxis
+    execution remains unsupported.  No speculative full state-name map belongs
+    here.
+    """
+
+    hidden_size: int
+    num_attention_heads: int
+    num_key_value_heads: int
+    num_hidden_layers: int
+    intermediate_size: int
+    vocab_size: int
+    max_position_embeddings: int
+    head_dim: int
+    layer_types: Sequence[str]
+
+    tie_word_embeddings: bool
+    rope_theta: float
+    partial_rotary_factor: float
+
+    linear_num_key_heads: int | None = None
+    linear_num_value_heads: int | None = None
+    linear_key_head_dim: int | None = None
+    linear_value_head_dim: int | None = None
+    linear_conv_kernel_dim: int | None = None
+
+    hidden_act: str = "silu"
+    attention_bias: bool = False
+    rms_norm_eps: float = 1e-6
+    torch_dtype: str | None = None
+    attention_dropout: float = 0.0
+    attn_output_gate: bool = True
+    full_attention_interval: int | None = None
+    mlp_only_layers: Sequence[int] = ()
+    mrope_interleaved: bool | None = None
+    mrope_section: Sequence[int] | None = None
+    mtp_num_hidden_layers: int | None = None
+    mtp_use_dedicated_embeddings: bool | None = None
+    mtp_metadata_keys: Sequence[str] = ()
+    use_cache: bool = True
+    eos_token_id: int | None = None
+    initializer_range: float | None = None
+    transformers_version: str | None = None
+
+    LANGUAGE_MODEL_PREFIX: ClassVar[str] = QWEN_LANGUAGE_MODEL_PREFIX
+    EMBEDDING_WEIGHT_NAME: ClassVar[str] = QWEN_EMBEDDING_WEIGHT_NAME
+
+    def __post_init__(self) -> None:
+        positive_fields = (
+            ("hidden_size", self.hidden_size),
+            ("num_attention_heads", self.num_attention_heads),
+            ("num_key_value_heads", self.num_key_value_heads),
+            ("num_hidden_layers", self.num_hidden_layers),
+            ("intermediate_size", self.intermediate_size),
+            ("vocab_size", self.vocab_size),
+            ("max_position_embeddings", self.max_position_embeddings),
+            ("head_dim", self.head_dim),
+        )
+        for name, value in positive_fields:
+            _positive_int(name, value)
+
+        if self.num_attention_heads % self.num_key_value_heads:
+            raise ValueError(
+                "num_attention_heads must be divisible by num_key_value_heads for GQA"
+            )
+
+        if isinstance(self.layer_types, (str, bytes)) or not isinstance(
+            self.layer_types, Sequence
+        ):
+            raise TypeError("layer_types must be a sequence of per-layer layout names")
+        normalized_layers = tuple(self.layer_types)
+        if len(normalized_layers) != self.num_hidden_layers:
+            raise ValueError(
+                "layer_types must contain exactly one entry per num_hidden_layers"
+            )
+        if any(layer not in _LAYER_TYPES for layer in normalized_layers):
+            raise ValueError(
+                "layer_types entries must be exactly 'full_attention' or 'linear_attention'"
+            )
+        object.__setattr__(self, "layer_types", normalized_layers)
+
+        if self.hidden_act != "silu":
+            raise ValueError(
+                "Qwen3.5 engine supports only hidden_act='silu', got "
+                f"{self.hidden_act!r}"
+            )
+        if not isinstance(self.attention_bias, bool):
+            raise TypeError("attention_bias must be a boolean")
+        if self.attention_bias:
+            raise ValueError("Qwen3.5 attention bias is unsupported; expected false")
+        if not isinstance(self.tie_word_embeddings, bool):
+            raise TypeError("tie_word_embeddings must be a boolean")
+
+        if not isinstance(self.use_cache, bool):
+            raise TypeError("use_cache must be a boolean")
+        if not self.use_cache:
+            raise ValueError("Qwen3.5 inference contract requires use_cache=true")
+        if self.eos_token_id is not None:
+            _positive_int("eos_token_id", self.eos_token_id)
+        if self.initializer_range is not None:
+            initializer_range = _finite_float(
+                "initializer_range", self.initializer_range
+            )
+            if initializer_range <= 0:
+                raise ValueError("initializer_range must be positive")
+            object.__setattr__(self, "initializer_range", initializer_range)
+        if self.transformers_version is not None and (
+            not isinstance(self.transformers_version, str)
+            or not self.transformers_version
+        ):
+            raise ValueError(
+                "transformers_version must be a non-empty string when present"
+            )
+
+        rope_theta = _finite_float("rope_theta", self.rope_theta)
+        if rope_theta <= 0:
+            raise ValueError("rope_theta must be positive")
+        partial_factor = _finite_float("partial_rotary_factor", self.partial_rotary_factor)
+        if not 0 < partial_factor <= 1:
+            raise ValueError("partial_rotary_factor must be in the interval (0, 1]")
+        raw_rotary_dim = self.head_dim * partial_factor
+        rotary_dim = round(raw_rotary_dim)
+        if not math.isclose(raw_rotary_dim, rotary_dim, rel_tol=0.0, abs_tol=1e-9):
+            raise ValueError("partial_rotary_factor must produce an integer rotary dimension")
+        if rotary_dim < 2 or rotary_dim > self.head_dim or rotary_dim % 2:
+            raise ValueError(
+                "partial_rotary_factor must produce an even rotary dimension"
+            )
+        object.__setattr__(self, "rope_theta", rope_theta)
+        object.__setattr__(self, "partial_rotary_factor", partial_factor)
+
+        rms_norm_eps = _finite_float("rms_norm_eps", self.rms_norm_eps)
+        if rms_norm_eps <= 0:
+            raise ValueError("rms_norm_eps must be positive")
+        object.__setattr__(self, "rms_norm_eps", rms_norm_eps)
+
+        if self.torch_dtype is not None and (
+            not isinstance(self.torch_dtype, str) or not self.torch_dtype
+        ):
+            raise ValueError("torch_dtype must be a non-empty string when present")
+        if self.torch_dtype is not None and self.torch_dtype not in QWEN_SUPPORTED_EXECUTION_DTYPES:
+            raise ValueError(
+                "Qwen3.5 torch_dtype must be one of "
+                f"{sorted(QWEN_SUPPORTED_EXECUTION_DTYPES)}"
+            )
+
+        attention_dropout = _finite_float("attention_dropout", self.attention_dropout)
+        if attention_dropout != 0:
+            raise ValueError(
+                "Qwen3.5 inference contract requires attention_dropout=0"
+            )
+        object.__setattr__(self, "attention_dropout", attention_dropout)
+        if not isinstance(self.attn_output_gate, bool):
+            raise TypeError("attn_output_gate must be a boolean")
+        if not self.attn_output_gate:
+            raise ValueError(
+                "Qwen3.5 inference contract requires attn_output_gate=true"
+            )
+
+        if self.full_attention_interval is not None:
+            interval = _positive_int(
+                "full_attention_interval", self.full_attention_interval
+            )
+            expected_layers = tuple(
+                "full_attention" if (index + 1) % interval == 0 else "linear_attention"
+                for index in range(self.num_hidden_layers)
+            )
+            if normalized_layers != expected_layers:
+                raise ValueError(
+                    "full_attention_interval contradicts the explicit layer_types schedule"
+                )
+
+        if isinstance(self.mlp_only_layers, (str, bytes)) or not isinstance(
+            self.mlp_only_layers, Sequence
+        ):
+            raise TypeError("mlp_only_layers must be a sequence")
+        normalized_mlp_only = tuple(self.mlp_only_layers)
+        if normalized_mlp_only:
+            raise ValueError(
+                "Qwen3.5 supports only an empty mlp_only_layers list"
+            )
+        object.__setattr__(self, "mlp_only_layers", normalized_mlp_only)
+
+        if self.mtp_num_hidden_layers is not None:
+            _positive_int("mtp_num_hidden_layers", self.mtp_num_hidden_layers)
+        if self.mtp_use_dedicated_embeddings is not None:
+            if not isinstance(self.mtp_use_dedicated_embeddings, bool):
+                raise TypeError("mtp_use_dedicated_embeddings must be a boolean")
+            if self.mtp_use_dedicated_embeddings:
+                raise ValueError(
+                    "Qwen3.5 dedicated MTP embeddings are unsupported"
+                )
+
+        if (self.mrope_interleaved is None) != (self.mrope_section is None):
+            raise ValueError(
+                "mrope_interleaved and mrope_section must be provided together"
+            )
+        if self.mrope_interleaved is not None:
+            if not isinstance(self.mrope_interleaved, bool):
+                raise TypeError("mrope_interleaved must be a boolean")
+            assert self.mrope_section is not None
+            if isinstance(self.mrope_section, (str, bytes)) or not isinstance(
+                self.mrope_section, Sequence
+            ):
+                raise TypeError("mrope_section must be a sequence")
+            normalized_mrope = tuple(self.mrope_section)
+            if len(normalized_mrope) != 3 or any(
+                isinstance(section, bool)
+                or not isinstance(section, int)
+                or section <= 0
+                for section in normalized_mrope
+            ):
+                raise ValueError("mrope_section must contain three positive integers")
+            if 2 * sum(normalized_mrope) != rotary_dim:
+                raise ValueError(
+                    "mrope_section frequency pairs must cover half the rotary dimension"
+                )
+            object.__setattr__(self, "mrope_section", normalized_mrope)
+
+        if isinstance(self.mtp_metadata_keys, (str, bytes)) or not isinstance(
+            self.mtp_metadata_keys, Sequence
+        ):
+            raise TypeError("mtp_metadata_keys must be a sequence")
+        if any(not isinstance(key, str) or not key for key in self.mtp_metadata_keys):
+            raise ValueError("mtp_metadata_keys must contain non-empty strings")
+        object.__setattr__(self, "mtp_metadata_keys", tuple(self.mtp_metadata_keys))
+
+        has_linear = "linear_attention" in normalized_layers
+        linear_values = (
+            ("linear_num_key_heads", self.linear_num_key_heads),
+            ("linear_num_value_heads", self.linear_num_value_heads),
+            ("linear_key_head_dim", self.linear_key_head_dim),
+            ("linear_value_head_dim", self.linear_value_head_dim),
+            ("linear_conv_kernel_dim", self.linear_conv_kernel_dim),
+        )
+        supplied_linear = [value is not None for _, value in linear_values]
+        if has_linear and not all(supplied_linear):
+            missing = ", ".join(name for name, value in linear_values if value is None)
+            raise ValueError(
+                "linear-attention config fields are required for linear layers: " + missing
+            )
+        if any(supplied_linear) and not all(supplied_linear):
+            missing = ", ".join(name for name, value in linear_values if value is None)
+            raise ValueError("linear-attention config fields are incomplete: " + missing)
+        if all(supplied_linear):
+            for name, value in linear_values:
+                _positive_int(name, value)
+            assert self.linear_num_key_heads is not None
+            assert self.linear_num_value_heads is not None
+            if self.linear_num_value_heads % self.linear_num_key_heads:
+                raise ValueError(
+                    "linear_num_value_heads must be divisible by linear_num_key_heads"
+                )
+
+    @classmethod
+    def from_dict(cls, config: Mapping[str, Any]) -> Qwen35Config:
+        """Parse a text-only or official multimodal-wrapper config mapping."""
+        if not isinstance(config, Mapping):
+            raise TypeError("Qwen3.5 config must be a mapping")
+        text, sources = _unwrap_text_config(config)
+        _reject_unsupported_fields(config, text, wrapped=len(sources) == 2)
+        _validate_qwen_identity(config, text, wrapped="text_config" in config)
+
+        layer_types = _selected(text, ("layer_types",))
+        if not isinstance(layer_types, Sequence) or isinstance(layer_types, (str, bytes)):
+            raise TypeError("layer_types must be a sequence of per-layer layout names")
+
+        rope_parameters = text.get("rope_parameters", _MISSING)
+        if rope_parameters is _MISSING:
+            rope_values: Mapping[str, Any] = {}
+        elif not isinstance(rope_parameters, Mapping):
+            raise ValueError("rope_parameters must be a mapping")
+        else:
+            rope_values = rope_parameters
+
+        rope_type = _selected(rope_values, ("rope_type", "type"), default=None)
+        if rope_type is not None and rope_type != "default":
+            raise ValueError(
+                "Qwen3.5 supports only default one-dimensional RoPE, got "
+                f"{rope_type!r}"
+            )
+
+        dtype = _selected_from_sources(
+            sources, ("torch_dtype", "dtype"), default=None
+        )
+        if dtype is not None and (not isinstance(dtype, str) or not dtype):
+            raise ValueError("torch_dtype must be a non-empty string when present")
+
+        def optional_linear(name: str, alias: str) -> int | None:
+            value = _selected(text, (name, alias), default=None)
+            return None if value is None else _positive_int(name, value)
+
+        ignored_mamba_dtype = text.get("mamba_ssm_dtype", _MISSING)
+        if ignored_mamba_dtype is not _MISSING:
+            if not isinstance(ignored_mamba_dtype, str) or not ignored_mamba_dtype:
+                raise ValueError(
+                    "Qwen3.5 mamba_ssm_dtype must be a non-empty string"
+                )
+            if ignored_mamba_dtype != "float32":
+                raise ValueError(
+                    "Qwen3.5 mamba_ssm_dtype must be the official 'float32'"
+                )
+
+        return cls(
+            hidden_size=_positive_int(
+                "hidden_size", _selected(text, ("hidden_size", "n_embed"))
+            ),
+            num_attention_heads=_positive_int(
+                "num_attention_heads",
+                _selected(text, ("num_attention_heads", "n_heads")),
+            ),
+            num_key_value_heads=_positive_int(
+                "num_key_value_heads",
+                _selected(text, ("num_key_value_heads", "n_kv_heads")),
+            ),
+            num_hidden_layers=_positive_int(
+                "num_hidden_layers", _selected(text, ("num_hidden_layers", "n_layer"))
+            ),
+            intermediate_size=_positive_int(
+                "intermediate_size", _selected(text, ("intermediate_size", "n_mlp"))
+            ),
+            vocab_size=_positive_int(
+                "vocab_size", _selected(text, ("vocab_size", "n_vocab"))
+            ),
+            max_position_embeddings=_positive_int(
+                "max_position_embeddings",
+                _selected(text, ("max_position_embeddings", "context_length")),
+            ),
+            # Deliberately required: unlike GPT-2, Qwen3.5's official head_dim
+            # is not hidden_size / num_attention_heads.
+            head_dim=_positive_int(
+                "head_dim", _selected(text, ("head_dim", "d_head"))
+            ),
+            layer_types=tuple(layer_types),
+            linear_num_key_heads=optional_linear("linear_num_key_heads", "n_linear_k_heads"),
+            linear_num_value_heads=optional_linear(
+                "linear_num_value_heads", "n_linear_v_heads"
+            ),
+            linear_key_head_dim=optional_linear("linear_key_head_dim", "d_linear_k"),
+            linear_value_head_dim=optional_linear("linear_value_head_dim", "d_linear_v"),
+            linear_conv_kernel_dim=optional_linear(
+                "linear_conv_kernel_dim", "linear_conv_kernel"
+            ),
+            hidden_act=_selected(text, ("hidden_act",), default="silu"),
+            attention_bias=_selected(text, ("attention_bias", "qkv_bias"), default=False),
+            tie_word_embeddings=_selected_from_sources(
+                sources, ("tie_word_embeddings",)
+            ),
+            rope_theta=_selected_from_sources(
+                (rope_values, text), ("rope_theta",)
+            ),
+            partial_rotary_factor=_selected_from_sources(
+                (rope_values, text), ("partial_rotary_factor",)
+            ),
+            rms_norm_eps=_selected(text, ("rms_norm_eps",), default=1e-6),
+            torch_dtype=dtype,
+            attention_dropout=_selected_from_sources(
+                sources, ("attention_dropout",), default=0.0
+            ),
+            attn_output_gate=_selected(text, ("attn_output_gate",), default=True),
+            full_attention_interval=_selected(
+                text, ("full_attention_interval",), default=None
+            ),
+            mlp_only_layers=_selected(text, ("mlp_only_layers",), default=[]),
+            mrope_interleaved=_selected_from_sources(
+                (rope_values, text), ("mrope_interleaved",), default=None
+            ),
+            mrope_section=_selected_from_sources(
+                (rope_values, text), ("mrope_section",), default=None
+            ),
+            mtp_num_hidden_layers=_selected(
+                text, ("mtp_num_hidden_layers",), default=None
+            ),
+            mtp_use_dedicated_embeddings=_selected(
+                text, ("mtp_use_dedicated_embeddings",), default=None
+            ),
+            mtp_metadata_keys=tuple(
+                sorted(
+                    {
+                        key
+                        for source in (config, text)
+                        for key in source
+                        if key in _MTP_KEYS or key.startswith("mtp_")
+                    }
+                )
+            ),
+            use_cache=_selected(text, ("use_cache",), default=True),
+            eos_token_id=_selected(text, ("eos_token_id",), default=None),
+            initializer_range=_selected(
+                text, ("initializer_range",), default=None
+            ),
+            transformers_version=_selected_from_sources(
+                sources, ("transformers_version",), default=None
+            ),
+        )
+
+    @classmethod
+    def from_hf_config(cls, config: Mapping[str, Any]) -> Qwen35Config:
+        """Alias matching :class:`GPTConfig`'s Hugging Face parser."""
+        return cls.from_dict(config)
+
+    @classmethod
+    def from_config_dict(cls, config: Mapping[str, Any]) -> Qwen35Config:
+        """Alias matching the restored PyTorch reference's config parser."""
+        return cls.from_dict(config)
+
+    @classmethod
+    def from_config_file(cls, path: str | Path) -> Qwen35Config:
+        """Read a local JSON config without downloading or importing a loader."""
+        config_path = Path(path).expanduser()
+        try:
+            with config_path.open(encoding="utf-8") as handle:
+                value = json.load(handle)
+        except OSError as error:
+            raise ValueError(f"could not read Qwen3.5 config file: {config_path}") from error
+        if not isinstance(value, Mapping):
+            raise TypeError("Qwen3.5 config file must contain a JSON object")
+        return cls.from_dict(value)
+
+    @property
+    def rotary_dim(self) -> int:
+        """Number of rotated coordinates in full-attention Q/K heads."""
+        return round(self.head_dim * self.partial_rotary_factor)
+
+    @property
+    def context_length(self) -> int:
+        """Semantic model context; not a runner cache allocation."""
+        return self.max_position_embeddings
+
+    @property
+    def max_context(self) -> int:
+        """Explicit alias for the semantic maximum context."""
+        return self.max_position_embeddings
+
+    @property
+    def semantic_max_context(self) -> int:
+        """Name the model limit explicitly, distinct from runner capacity."""
+        return self.max_position_embeddings
+
+    @property
+    def dtype(self) -> str | None:
+        """Official ``dtype`` metadata, retained without importing PyTorch."""
+        return self.torch_dtype
+
+    def resolve_execution_dtype(self, execution_dtype: str | None = None) -> str:
+        """Resolve a backend-selected model dtype without claiming CPU bf16 support.
+
+        When omitted, the explicit checkpoint dtype is used, falling back to
+        float32.  A CPU runner should pass ``"float32"`` explicitly; this
+        config contract does not make a CPU bfloat16 claim.
+        """
+        selected = (
+            execution_dtype
+            if execution_dtype is not None
+            else self.torch_dtype or "float32"
+        )
+        if selected not in QWEN_SUPPORTED_EXECUTION_DTYPES:
+            raise ValueError(
+                "Qwen3.5 execution dtype must be one of "
+                f"{sorted(QWEN_SUPPORTED_EXECUTION_DTYPES)}"
+            )
+        return selected
+
+    def kv_cache_dtype(self, execution_dtype: str | None = None) -> str:
+        """Return the KV-cache dtype for the selected execution model."""
+        return self.resolve_execution_dtype(execution_dtype)
+
+    def conv_history_dtype(self, execution_dtype: str | None = None) -> str:
+        """Return the DeltaNet convolution-history dtype."""
+        return self.resolve_execution_dtype(execution_dtype)
+
+    @property
+    def recurrent_state_dtype(self) -> str:
+        """DeltaNet recurrent matrices are accumulated and stored in float32."""
+        return QWEN_RECURRENT_STATE_DTYPE
+
+    # These read-only aliases preserve the restored reference's compact names
+    # for the later graph/model phases without duplicating constructor state.
+    @property
+    def n_embed(self) -> int:
+        return self.hidden_size
+
+    @property
+    def n_heads(self) -> int:
+        return self.num_attention_heads
+
+    @property
+    def n_kv_heads(self) -> int:
+        return self.num_key_value_heads
+
+    @property
+    def n_layer(self) -> int:
+        return self.num_hidden_layers
+
+    @property
+    def n_mlp(self) -> int:
+        return self.intermediate_size
+
+    @property
+    def n_vocab(self) -> int:
+        return self.vocab_size
+
+    @property
+    def d_head(self) -> int:
+        return self.head_dim
+
+    @property
+    def n_linear_k_heads(self) -> int | None:
+        return self.linear_num_key_heads
+
+    @property
+    def n_linear_v_heads(self) -> int | None:
+        return self.linear_num_value_heads
+
+    @property
+    def d_linear_k(self) -> int | None:
+        return self.linear_key_head_dim
+
+    @property
+    def d_linear_v(self) -> int | None:
+        return self.linear_value_head_dim
+
+    @property
+    def linear_conv_kernel(self) -> int | None:
+        return self.linear_conv_kernel_dim
+
+    @property
+    def full_attention_kv_shape(self) -> tuple[int, int, int, int]:
+        """Batch-one KV tensor shape at semantic maximum context."""
+        return self.full_attention_kv_shape_for(self.max_position_embeddings)
+
+    @property
+    def batch_one_full_attention_kv_shape(self) -> tuple[int, int, int, int]:
+        """Explicitly named batch-one form of :attr:`full_attention_kv_shape`."""
+        return self.full_attention_kv_shape
+
+    def full_attention_kv_shape_for(
+        self, cache_capacity: int, *, batch_size: int = 1
+    ) -> tuple[int, int, int, int]:
+        """Return ``(batch, kv_heads, capacity, head_dim)`` for one KV tensor."""
+        _positive_int("cache_capacity", cache_capacity)
+        _positive_int("batch_size", batch_size)
+        if cache_capacity > self.max_position_embeddings:
+            raise ValueError(
+                "cache_capacity must not exceed max_position_embeddings"
+            )
+        return (
+            batch_size,
+            self.num_key_value_heads,
+            cache_capacity,
+            self.head_dim,
+        )
+
+    def _require_linear_contract(self) -> tuple[int, int, int, int, int]:
+        values = (
+            self.linear_num_key_heads,
+            self.linear_num_value_heads,
+            self.linear_key_head_dim,
+            self.linear_value_head_dim,
+            self.linear_conv_kernel_dim,
+        )
+        if any(value is None for value in values):
+            raise ValueError("this Qwen3.5 config has no linear-attention shape contract")
+        key_heads, value_heads, key_dim, value_dim, kernel = values
+        assert key_heads is not None
+        assert value_heads is not None
+        assert key_dim is not None
+        assert value_dim is not None
+        assert kernel is not None
+        return key_heads, value_heads, key_dim, value_dim, kernel
+
+    @property
+    def delta_state_shape(self) -> tuple[int, int, int, int]:
+        """Batch-one DeltaNet state ``(B, value_heads, key_dim, value_dim)``."""
+        key_heads, value_heads, key_dim, value_dim, _ = self._require_linear_contract()
+        del key_heads
+        return (1, value_heads, key_dim, value_dim)
+
+    @property
+    def delta_net_state_shape(self) -> tuple[int, int, int, int]:
+        """Alias naming the recurrent state by its DeltaNet implementation."""
+        return self.delta_state_shape
+
+    def delta_state_shape_for(self, *, batch_size: int = 1) -> tuple[int, int, int, int]:
+        _positive_int("batch_size", batch_size)
+        _, value_heads, key_dim, value_dim, _ = self._require_linear_contract()
+        return (batch_size, value_heads, key_dim, value_dim)
+
+    @property
+    def conv_history_shape(self) -> tuple[int, int, int]:
+        """Batch-one depthwise-convolution history ``(B, channels, kernel - 1)``."""
+        key_heads, value_heads, key_dim, value_dim, kernel = self._require_linear_contract()
+        channels = 2 * key_heads * key_dim + value_heads * value_dim
+        return (1, channels, kernel - 1)
+
+    def conv_history_shape_for(self, *, batch_size: int = 1) -> tuple[int, int, int]:
+        _positive_int("batch_size", batch_size)
+        _, _, _, _, kernel = self._require_linear_contract()
+        return (batch_size, self.conv_channels, kernel - 1)
+
+    @property
+    def conv_channels(self) -> int:
+        """Depthwise convolution channels for concatenated Q/K/V projections."""
+        key_heads, value_heads, key_dim, value_dim, _ = self._require_linear_contract()
+        return 2 * key_heads * key_dim + value_heads * value_dim
+
+
+__all__ = ["Qwen35Config"]

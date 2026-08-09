@@ -19,6 +19,7 @@ from .gpt2_loader import (
     load_gpt2_state_dict,
 )
 from .gpt2_runner import GPT2Runner, GraphExecutable, sample_logits
+from .qwen import Qwen35Config
 
 __all__ = [
     "GPT",
@@ -34,6 +35,7 @@ __all__ = [
     "GraphExecutable",
     "KVCache",
     "LoadReport",
+    "Qwen35Config",
     "Transformer",
     "load_gpt2_pretrained",
     "load_gpt2_state_dict",
