@@ -1269,7 +1269,6 @@ def parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
         LinearOp.PROGRAM_ID,
         LinearOp.IOTA,
         LinearOp.ASSERT,
-        LinearOp.SELECT,
     }
     if any(instr.op in forbidden for instr in kernel.instructions):
         _fail("parallel candidate contains a forbidden status, mask, or backend operation")
@@ -1342,6 +1341,12 @@ def parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
     for instr in kernel.instructions:
         if instr.op is LinearOp.ALU and isinstance(instr.attrs, ALUAttrs) and instr.attrs.op in {ALUOp.DIV, ALUOp.MOD}:
             result_type = instr.result.type if instr.result is not None else None
+            if (
+                result_type is not None
+                and _kind(result_type.dtype) == "floating"
+                and instr.attrs.op is ALUOp.MOD
+            ):
+                _fail("parallel candidate contains floating-point modulo")
             if result_type is not None and _kind(result_type.dtype) == "integer":
                 divisor = None
                 if len(instr.operands) == 2:

@@ -1251,15 +1251,23 @@ class _Renderer:
                 # operands and applied branch-active error masks.  Emit the
                 # final eager selection exactly once.
                 self.writer.line(f"{name} = tl.where({condition}, {true_value}, {false_value})")
+                condition_mask = self.value_masks.get(instr.operands[0])
                 true_mask = self.value_masks.get(instr.operands[1])
                 false_mask = self.value_masks.get(instr.operands[2])
-                if true_mask is not None or false_mask is not None:
+                if (
+                    condition_mask is not None
+                    or true_mask is not None
+                    or false_mask is not None
+                ):
+                    condition_mask = condition_mask or "True"
                     true_mask = true_mask or "True"
                     false_mask = false_mask or "True"
                     assert instr.result is not None
+                    selected_mask = (
+                        f"tl.where({condition}, {true_mask}, {false_mask})"
+                    )
                     self.value_masks[instr.result.id] = (
-                        f"(({condition}) & ({true_mask})) | "
-                        f"((~({condition})) & ({false_mask}))"
+                        f"(({condition_mask}) & ({selected_mask}))"
                     )
             elif op is LinearOp.LOAD:
                 self._emit_load(instr)

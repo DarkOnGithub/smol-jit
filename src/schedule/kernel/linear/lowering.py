@@ -418,6 +418,16 @@ class _Linearizer:
     ) -> int:
         true_value, false_value, shape = self._align(true_value, false_value, dtype)
         condition_type = self.value_types[condition]
+        # A lane predicate may select between two scalar values.  Keep the
+        # shape closure explicit in Linear IR: both branches become the one
+        # supported lane shape before SELECT, rather than teaching the schema
+        # or a renderer an implicit broadcast rule.
+        if condition_type.shape and not shape:
+            if len(condition_type.shape) != 1:
+                raise ValueError("SELECT condition shape cannot be represented linearly")
+            true_value = self._broadcast(true_value, condition_type.shape)
+            false_value = self._broadcast(false_value, condition_type.shape)
+            shape = condition_type.shape
         if condition_type.shape not in {(), shape}:
             raise ValueError("SELECT condition shape cannot be represented linearly")
         result = self._pure(

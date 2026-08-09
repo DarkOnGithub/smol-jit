@@ -27,6 +27,7 @@ from backends.c.render import (
 )
 from backends.c.schedule import C_OPENMP_MIN_WORK, CSchedulePolicy
 from core import Tensor
+from nn.models.gpt2 import Block, GPTConfig
 from schedule import create_schedule
 from schedule.kernel import schedule_global
 from schedule.kernel.linear import (
@@ -1004,6 +1005,55 @@ def test_real_transposed_projection_is_parallel_divide_free_and_native_exact() -
     output = np.zeros((1, 3072), dtype=np.float32)
     assert _compile_and_call(rendered, x_values, weight_values, output) == 0
     np.testing.assert_allclose(output, x_values @ weight_values.T, rtol=5e-5, atol=5e-5)
+
+
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+def test_gpt_block_program_28_select_and_float_div_are_status_free_native() -> None:
+    config = GPTConfig(
+        vocab_size=32,
+        context_length=1024,
+        num_layers=1,
+        embd_size=768,
+        num_heads=12,
+    )
+    block = Block(config)
+    hidden = Tensor.input("c_program_28_hidden", (1, 768), dtype="float32")
+    position = Tensor.input("c_program_28_position", (1,), dtype="int64")
+    key_cache = Tensor.input("c_program_28_key_cache", (1, 12, 1024, 64), dtype="float32")
+    value_cache = Tensor.input("c_program_28_value_cache", (1, 12, 1024, 64), dtype="float32")
+    schedule = create_schedule(
+        block.forward_step(hidden, position, key_cache, value_cache)[0], use_cache=False
+    )
+    linear = linearize(schedule_one(schedule.kernels[27], CSchedulePolicy()))
+    facts = parallel_access_facts(linear)
+    assert facts is not None
+    assert sum(item.op is LinearOp.SELECT for item in linear.instructions) == 1
+    assert sum(item.op is LinearOp.REDUCE_INIT for item in linear.instructions) == 1
+    assert any(
+        item.op is LinearOp.ALU
+        and isinstance(item.attrs, ALUAttrs)
+        and item.attrs.op is ALUOp.DIV
+        and item.result is not None
+        and item.result.type.dtype.kind == "f"
+        for item in linear.instructions
+    )
+    assert not any(item.op is LinearOp.ASSERT for item in linear.instructions)
+
+    rendered = render_c_kernel(linear)
+    assert rendered.parallelized
+    assert rendered.source.count("#pragma omp parallel for") == 1
+    assert "omp reduction" not in rendered.source
+    assert "int32_t status" not in rendered.source
+    assert "STATUS_" not in rendered.source
+    inputs = [
+        np.zeros(metadata.extent or 1, dtype=metadata.dtype)
+        for metadata in rendered.input_buffers
+    ]
+    outputs = [
+        np.zeros(metadata.extent or 1, dtype=metadata.dtype)
+        for metadata in rendered.output_buffers
+    ]
+    assert _compile_and_call(rendered, *inputs, *outputs) == 0
 
 
 def test_parallel_proof_separates_outer_output_work_from_private_sum_and_max() -> None:

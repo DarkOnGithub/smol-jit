@@ -23,12 +23,13 @@ from backends.triton.render import (
     COMPARE_RENDERERS,
     LINEAR_OP_RENDERERS,
     RenderedTritonKernel,
-    _Renderer,
     TritonCapabilityError,
+    _Renderer,
     render_triton_kernel,
 )
 from backends.triton.schedule import TritonSchedulePolicy
 from core import Tensor
+from core.tensor import where
 from nn.models.gpt2 import Block, GPTConfig
 from schedule import create_schedule
 from schedule.kernel.linear import (
@@ -687,6 +688,37 @@ def test_select_emits_one_direct_where_after_dependency_safety() -> None:
     assert "false_safe" not in source
     assert "tl.where(v_2, v_10, v_12)" in source
     assert "active=((v_2))" in source
+
+
+@pytest.mark.parametrize("operation", ["sum", "max"])
+def test_lane_select_tail_validity_includes_condition_and_selected_branch(
+    operation: str,
+) -> None:
+    source = Tensor.input(f"triton_select_tail_{operation}", (2, 3072), dtype="float32")
+    value = where(source >= 0, 1.0, -1.0)
+    rendered = _render(getattr(value, operation)(1), block_size=128)
+
+    select_line = next(
+        line
+        for line in rendered.source.splitlines()
+        if line.strip().startswith("v_") and " = tl.where(" in line
+    )
+    select_name = select_line.split(" = ", 1)[0].strip()
+    condition_name = select_line.split("tl.where(", 1)[1].split(",", 1)[0]
+    load_line = next(line for line in rendered.source.splitlines() if "tl.load(in_0" in line)
+    condition_mask = load_line.split("mask=", 1)[1].split(",", 1)[0]
+    validity_line = next(
+        line
+        for line in rendered.source.splitlines()
+        if f"{select_name}, tl.full" in line
+    )
+    assert condition_mask in validity_line
+    assert f"tl.where({condition_name}, True, True)" in validity_line
+    assert "tl.where(" in validity_line
+    assert "True, True" in validity_line
+    assert "tl.sum(" in validity_line or "_smol_maximum(" in validity_line
+    assert rendered.lane_block == 4096
+    assert "tl.full((), 3072, dtype=tl.int64)" in rendered.source
 
 
 def _assignment_rhs(source: str, value_id: int) -> str:

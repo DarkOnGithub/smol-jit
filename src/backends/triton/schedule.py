@@ -119,9 +119,10 @@ def _structural_update_shapes_supported(expression: Expr, lane_range_id: int) ->
             true_supported, true_lane = visit(value.inputs[1])
             false_supported, false_lane = visit(value.inputs[2])
             supported = condition_supported and true_supported and false_supported
-            if condition_lane and not (true_lane or false_lane):
-                supported = False
-            result = supported, true_lane or false_lane
+            # The common linearizer closes a lane predicate selecting between
+            # two scalar branches by explicitly broadcasting both branches
+            # to the predicate's one-dimensional shape before SELECT.
+            result = supported, condition_lane or true_lane or false_lane
         elif value.op in {ExprOp.REDUCE, ExprOp.ARG_REDUCE}:
             # Nested reductions are independently rejected by the structural
             # reduction count; treating one here as unsupported is defensive.

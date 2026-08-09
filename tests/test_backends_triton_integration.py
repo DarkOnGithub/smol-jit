@@ -11,6 +11,7 @@ from backends.triton import (
 )
 from backends.triton.schedule import TritonSchedulePolicy
 from core import Tensor
+from core.tensor import where
 from execution import (
     build_execution_plan,
     compile_schedule,
@@ -242,6 +243,40 @@ def test_real_structural_contraction_ordinary_replay_profile_parity() -> None:
         auto_executable.clear()
         off_runtime.clear()
         auto_runtime.clear()
+
+
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+@pytest.mark.parametrize(("operation", "expected"), [("sum", -3072.0), ("max", -1.0)])
+def test_real_lane_select_tail_uses_reduction_identity(operation: str, expected: float) -> None:
+    import torch
+
+    source = Tensor.input(
+        f"triton_select_tail_real_{operation}",
+        (2, 3072),
+        dtype="float32",
+        device="gpu",
+    )
+    expression = getattr(where(source >= 0, 1.0, -1.0), operation)(1)
+    linear = linearize(
+        schedule_one(
+            single_kernel(expression), TritonSchedulePolicy(block_size=128)
+        )
+    )
+    assert any(instruction.op is LinearOp.REDUCE_AXIS for instruction in linear.instructions)
+    backend = TritonBackend(TritonOptions(replay="off"))
+    resource = backend.compile(linear)
+    runtime = TorchCudaExecutionRuntime(resource_type=type(resource))
+    values = torch.full((2, 3072), -1.0, device="cuda:0", dtype=torch.float32)
+    output = torch.empty((2,), device="cuda:0", dtype=torch.float64)
+    try:
+        runtime.launch(resource, (values, output))
+        runtime.synchronize()
+        torch.testing.assert_close(
+            output, torch.full((2,), expected, device="cuda:0", dtype=torch.float64)
+        )
+    finally:
+        runtime.clear()
+        resource.clear()
 
 
 @pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")

@@ -290,6 +290,41 @@ def _is_float_to_integer_cast(expression: Expr) -> bool:
     )
 
 
+def _is_proven_total_eager_select(
+    expression: Expr, offset_expression_ids: set[int]
+) -> bool:
+    """Prove that an eager SELECT has no status-producing dependency.
+
+    Linear SELECT values are formed before the scalar C renderer stores the
+    result.  The proof therefore admits only branches whose complete source
+    subgraph is already total: unmasked loads, non-checked casts, floating
+    division, and the ordinary pure arithmetic operations.  Integer
+    DIV/MOD remain an offset-only privilege, and floating modulo is kept out
+    of this Phase 4 subset.
+    """
+    if expression.op is not ExprOp.SELECT or len(expression.inputs) != 3:
+        return False
+    for value in _walk_expr(expression):
+        if value.op in {ExprOp.REDUCE, ExprOp.ARG_REDUCE}:
+            return False
+        if _is_float_to_integer_cast(value) or _is_integer_divmod(value):
+            return False
+        if value.op in {ExprOp.DIV, ExprOp.MOD}:
+            if value.dtype.kind != "f" and id(value) not in offset_expression_ids:
+                return False
+            if (
+                value.dtype.kind == "f"
+                and value.op is ExprOp.MOD
+                and id(value) not in offset_expression_ids
+            ):
+                return False
+        if value.op is ExprOp.LOAD:
+            metadata = value.arg
+            if not isinstance(metadata, Load) or metadata.predicate is not None or metadata.bounds_checks:
+                return False
+    return True
+
+
 def _is_zero_constant(expression: Expr) -> bool:
     return expression.op is ExprOp.CONST and isinstance(expression.arg, (int, np.integer)) and int(expression.arg) == 0
 
@@ -388,12 +423,25 @@ def _is_parallel_candidate(kernel: RangeKernel) -> bool:
     roots.extend(store.value for store in kernel.stores)
     for root in roots:
         for expression in _walk_expr(root):
-            if expression.op is ExprOp.SELECT:
+            if expression.op is ExprOp.SELECT and not _is_proven_total_eager_select(
+                expression, offset_expression_ids
+            ):
                 return False
             if expression.op is ExprOp.REDUCE and getattr(getattr(expression.arg, "op", None), "name", None) not in {"SUM", "MAX"}:
                 return False
             if _is_integer_divmod(expression) or (
                 expression.op in {ExprOp.DIV, ExprOp.MOD}
+                and expression.dtype.kind != "f"
+                and id(expression) not in offset_expression_ids
+            ):
+                return False
+            # IEEE floating-point division is a total, status-free value
+            # operation in the scalar renderer.  Floating modulo remains on
+            # the conservative path; integer DIV/MOD remain legal only for
+            # proven offset projections above.
+            if (
+                expression.op is ExprOp.MOD
+                and expression.dtype.kind == "f"
                 and id(expression) not in offset_expression_ids
             ):
                 return False

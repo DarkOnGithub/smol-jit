@@ -146,10 +146,10 @@ def test_tiny_gpu_gpt2_block_schedules_and_linearizes_all_kernels() -> None:
     assert affected > 0
 
 
-def test_structural_preflight_falls_back_for_vector_select_in_block_update() -> None:
+def test_structural_preflight_closes_scalar_select_in_block_update() -> None:
     config = GPTConfig(
         vocab_size=32,
-        context_length=8,
+        context_length=1024,
         num_layers=1,
         embd_size=768,
         num_heads=12,
@@ -158,14 +158,19 @@ def test_structural_preflight_falls_back_for_vector_select_in_block_update() -> 
     hidden = Tensor.input("triton_full_block_hidden", (1, 768), dtype="float32", device="gpu")
     position = Tensor.input("triton_full_block_position", (1,), dtype="int64", device="gpu")
     key_cache = Tensor.input(
-        "triton_full_block_key_cache", (1, 12, 8, 64), dtype="float32", device="gpu"
+        "triton_full_block_key_cache", (1, 12, 1024, 64), dtype="float32", device="gpu"
     )
     value_cache = Tensor.input(
-        "triton_full_block_value_cache", (1, 12, 8, 64), dtype="float32", device="gpu"
+        "triton_full_block_value_cache", (1, 12, 1024, 64), dtype="float32", device="gpu"
     )
     schedule = create_schedule(
         block.forward_step(hidden, position, key_cache, value_cache)[0], use_cache=False
     )
+    selected = sum(
+        triton_schedule._structural_contraction(kernel) is not None
+        for kernel in schedule.kernels
+    )
+    assert (selected, len(schedule.kernels) - selected) == (7, 21)
 
     def contains_select(expression) -> bool:
         seen: set[int] = set()
@@ -190,7 +195,7 @@ def test_structural_preflight_falls_back_for_vector_select_in_block_update() -> 
             for reduction in triton_schedule._reduction_values(kernel)
         )
     )
-    assert triton_schedule._structural_contraction(failing_shape) is None
+    assert triton_schedule._structural_contraction(failing_shape) is not None
 
     planned = schedule_one(failing_shape, TritonSchedulePolicy())
     reduction_expr = next(
@@ -202,14 +207,24 @@ def test_structural_preflight_falls_back_for_vector_select_in_block_update() -> 
     )
     reduction_range = reduction_expr.arg.ranges[0]
     reduction_binding = _binding_for(planned, reduction_range.id)
-    assert all(
-        axis.binding is scheduled.AxisBinding.SERIAL
-        for axis in planned.axes
-        if axis.id in reduction_binding.axis_ids
-    )
+    assert tuple(
+        axis.binding for axis in planned.axes if axis.id in reduction_binding.axis_ids
+    ) == (scheduled.AxisBinding.LANE,)
     linear = linearize(planned)
-    assert any(instruction.op is LinearOp.REDUCE_INIT for instruction in linear.instructions)
-    assert not any(instruction.op is LinearOp.REDUCE_AXIS for instruction in linear.instructions)
+    assert not any(instruction.op is LinearOp.REDUCE_INIT for instruction in linear.instructions)
+    assert sum(instruction.op is LinearOp.REDUCE_AXIS for instruction in linear.instructions) == 1
+    select = next(instruction for instruction in linear.instructions if instruction.op is LinearOp.SELECT)
+    branch_producers = {
+        result.id: instruction
+        for instruction in linear.instructions
+        if instruction.result is not None
+        for result in (instruction.result,)
+    }
+    for operand in select.operands[1:]:
+        producer = branch_producers[operand]
+        assert producer.op is LinearOp.BROADCAST
+        assert producer.result is not None
+        assert producer.result.type.shape == (4096,)
 
 
 def test_triton_uses_program_and_lane_for_reduction_output_coordinates() -> None:
