@@ -29,6 +29,7 @@ from .qwen_loader import (
     load_qwen_pretrained,
     load_qwen_state_dict,
 )
+from .qwen_runner import Qwen35Runner
 
 __all__ = [
     "GPT",
@@ -46,6 +47,7 @@ __all__ = [
     "LoadReport",
     "Qwen35",
     "Qwen35Config",
+    "Qwen35Runner",
     "QwenLoadReport",
     "QwenStateDictError",
     "Transformer",
