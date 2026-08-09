@@ -6,7 +6,13 @@ from typing import cast
 import numpy as np
 import pytest
 
-from backends.c import CBackend, CExecutionRuntime, COptions, CReplayResource
+from backends.c import (
+    CBackend,
+    CExecutionRuntime,
+    CKernelResource,
+    COptions,
+    CReplayResource,
+)
 from backends.c.replay import _source
 from core import Tensor
 from execution import (
@@ -170,3 +176,32 @@ def test_shared_replay_program_set_keeps_second_c_executable_usable() -> None:
         if second is not None:
             second.clear()
         program_set.close()
+
+
+@pytest.mark.skipif(shutil.which("clang") is None, reason="requires clang")
+def test_required_replay_preserves_parallel_private_reduction_results() -> None:
+    source = Tensor.input("replay_private_reduction", (2, 4, 5), dtype="float32")
+    result = source.sum(2)
+    schedule = create_schedule(result, use_cache=False)
+    memory_plan = plan_memory(schedule)
+    backend = CBackend(COptions(clang_path=shutil.which("clang"), replay="required"))
+    from execution import build_execution_plan, compile_schedule
+
+    compiled = compile_schedule(schedule, backend=backend)
+    assert cast(CKernelResource, compiled[0].resource).parallelized
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    executable = prepare(
+        plan,
+        schedule=schedule,
+        runtime=CExecutionRuntime(),
+        memory_plan=memory_plan,
+        compiled=compiled,
+        backend=backend,
+        constants=(),
+    )
+    values = np.arange(40, dtype=np.float32).reshape(2, 4, 5)
+    try:
+        assert executable.replay_enabled
+        assert np.array_equal(np.asarray(executable.run((values,))[0]), values.sum(2))
+    finally:
+        executable.clear()

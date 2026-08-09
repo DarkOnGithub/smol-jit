@@ -18,7 +18,6 @@ from core import Tensor
 from execution import build_execution_plan, compile_schedule, prepare
 from schedule import create_schedule, plan_memory
 
-
 CLANG = shutil.which("clang")
 
 
@@ -126,10 +125,57 @@ def _run_ranked_subprocess(threads: int) -> dict[str, list[list[float]]]:
     return __import__("json").loads(result.stdout)
 
 
+_REDUCTION_RUNNER = textwrap.dedent(
+    """
+    import json
+    import numpy as np
+    import shutil
+    from backends.c import CBackend, CExecutionRuntime, COptions
+    from core import Tensor
+    from execution import build_execution_plan, compile_schedule, prepare
+    from schedule import create_schedule, plan_memory
+
+    backend = CBackend(COptions(clang_path=shutil.which("clang"), replay="off"))
+    source = Tensor.input("openmp_reduction_source", (2, 4, 5), dtype="float32")
+    observed = {}
+    values = np.arange(40, dtype=np.float32).reshape(2, 4, 5)
+    for name, result in (("sum", source.sum(2)), ("max", source.max(2))):
+        schedule = create_schedule(result, use_cache=False)
+        compiled = compile_schedule(schedule, backend=backend)
+        resource = compiled[0].resource
+        assert resource.parallelized
+        assert "omp reduction" not in resource.source
+        memory_plan = plan_memory(schedule)
+        plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+        executable = prepare(plan, schedule=schedule, runtime=CExecutionRuntime(), memory_plan=memory_plan,
+                             compiled=compiled, backend=backend, constants=())
+        try:
+            observed[name] = np.asarray(executable.run((values,))[0]).tolist()
+        finally:
+            executable.clear()
+    print(json.dumps(observed))
+    """
+)
+
+
+def _run_reduction_subprocess(threads: int) -> dict[str, list[list[float]]]:
+    environment = os.environ.copy()
+    environment["OMP_NUM_THREADS"] = str(threads)
+    result = subprocess.run(
+        [sys.executable, "-c", _REDUCTION_RUNNER],
+        check=True,
+        cwd=os.getcwd(),
+        env=environment,
+        text=True,
+        capture_output=True,
+    )
+    return __import__("json").loads(result.stdout)
+
+
 @pytest.mark.skipif(CLANG is None, reason="requires clang")
 def test_automatic_openmp_matches_expected_output_under_one_two_and_four_threads() -> None:
     expected = [float(index + 1) for index in range(128)]
-    for threads in (1, 2, 4):
+    for threads in (1, 2, 4, 8):
         assert _run_subprocess(threads) == pytest.approx(expected)
 
 
@@ -139,9 +185,17 @@ def test_canonical_two_and_three_dimensional_openmp_matches_numpy_repeatedly() -
         "4x8": (np.arange(32, dtype=np.float32).reshape(4, 8) + 1).tolist(),
         "2x3x4": (np.arange(24, dtype=np.float32).reshape(2, 3, 4) + 1).tolist(),
     }
-    for threads in (1, 2, 4):
+    for threads in (1, 2, 4, 8):
         observed = _run_ranked_subprocess(threads)
         assert observed == {key: [value, value, value] for key, value in expected.items()}
+
+
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+def test_private_sum_and_max_reductions_match_numpy_under_bounded_thread_counts() -> None:
+    expected_values = np.arange(40, dtype=np.float32).reshape(2, 4, 5)
+    expected = {"sum": expected_values.sum(2).tolist(), "max": expected_values.max(2).tolist()}
+    for threads in (1, 2, 4, 8):
+        assert _run_reduction_subprocess(threads) == expected
 
 
 @pytest.mark.skipif(CLANG is None, reason="requires clang")
@@ -177,15 +231,18 @@ def test_canonical_two_dimensional_candidate_compiles_with_one_outer_pragma() ->
 
 
 @pytest.mark.skipif(CLANG is None, reason="requires clang")
-def test_reduction_resources_remain_serial() -> None:
+def test_outer_output_loop_parallelizes_around_private_reduction() -> None:
     source = Tensor.input("serial_reduction", (2, 3, 4), dtype="float32")
     schedule = create_schedule(source.sum(1), use_cache=False)
     backend = CBackend(COptions(clang_path=CLANG, replay="off"))
     compiled = compile_schedule(schedule, backend=backend)
     resources = [cast(CKernelResource, item.resource) for item in compiled]
     try:
-        assert all(not item.parallelized for item in resources)
-        assert all("#pragma omp parallel for" not in item.source for item in resources)
+        assert len(resources) == 1
+        assert resources[0].parallelized
+        assert resources[0].source.count("#pragma omp parallel for") == 1
+        assert "omp reduction" not in resources[0].source
+        assert "float acc_" in resources[0].source
     finally:
         for resource in resources:
             resource.clear()

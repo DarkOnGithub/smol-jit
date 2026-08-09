@@ -15,6 +15,7 @@ from typing import Any, cast
 
 import numpy as np
 
+from backends._shared import json_identity
 from core.tensor.dtypes import reduction_accumulator_dtype
 from schedule.kernel.linear.schema import (
     ALUAttrs,
@@ -40,11 +41,11 @@ from schedule.kernel.linear.schema import (
     ValueType,
 )
 from schedule.kernel.linear.validate import (
+    LinearOffsetNormalization,
+    memory_offset_normalizations,
     parallel_access_facts,
     validate_linear_kernel,
 )
-
-from backends._shared import json_identity
 
 ABI_VERSION = "smol-c-scalar-v1"
 F16 = np.dtype(np.float16)
@@ -372,6 +373,17 @@ class _Renderer:
         self.proofs = {proof.instruction_id: proof for proof in kernel.memory_proofs}
         self.parallel_facts = parallel_access_facts(kernel)
         self.parallelized = self.parallel_facts is not None
+        self.offset_normalizations = {
+            item.instruction_id: item for item in memory_offset_normalizations(kernel)
+        }
+        self.normalized_values = {
+            value_id
+            for item in self.offset_normalizations.values()
+            for value_id in item.value_ids
+        }
+        self.normalized_by_value = {
+            item.offset_value_id: item for item in self.offset_normalizations.values()
+        }
         self.producers: dict[int, LinearInstr] = {}
         self.constants: dict[int, object] = {}
         self.constant_names: dict[tuple[str, bytes], str] = {}
@@ -428,9 +440,32 @@ class _Renderer:
         self.writer.line(text)
 
     def _expr(self, value_id: int) -> str:
+        normalization = self.normalized_by_value.get(value_id)
+        if normalization is not None:
+            return self._normalized_affine_expression(normalization)
         if value_id in self.lazy_values:
             return self._lazy_expression(value_id)
         return self.values[value_id]
+
+    def _normalized_affine_expression(self, normalization: LinearOffsetNormalization) -> str:
+        terms: list[str] = []
+        if normalization.affine.constant:
+            terms.append(_c_i64_literal(normalization.affine.constant))
+        for value_id, coefficient in zip(
+            normalization.loop_value_ids, normalization.affine.coefficients
+        ):
+            if not coefficient:
+                continue
+            variable = self._expr(value_id)
+            if coefficient == 1:
+                terms.append(variable)
+            elif coefficient == -1:
+                terms.append(f"(-({variable}))")
+            else:
+                terms.append(f"(({variable}) * ({_c_i64_literal(coefficient)}))")
+        if not terms:
+            return "INT64_C(0)"
+        return terms[0] if len(terms) == 1 else "(" + " + ".join(terms) + ")"
 
     def _dtype(self, value_id: int) -> np.dtype:
         return self.types[value_id]
@@ -886,6 +921,9 @@ class _Renderer:
         op = instr.op
         if instr.result is not None:
             _scalar_type(instr.result.type, op)
+            if instr.result.id in self.normalized_values:
+                self.types[instr.result.id] = np.dtype(instr.result.type.dtype)
+                return
             if instr.result.id in self.lazy_values:
                 self.types[instr.result.id] = np.dtype(instr.result.type.dtype)
                 return

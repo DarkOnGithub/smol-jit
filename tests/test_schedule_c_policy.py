@@ -5,22 +5,20 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
-
-from core import Tensor
-from core.tensor import where
-from schedule.fusion.ir import ExprFactory, ExprOp, Store
-from schedule.fusion.lower import lower_rangeified
-from schedule.fusion.rangeify import rangeify
-
 from _schedule_kernel_helpers import (
-    nested_for_axis_ids,
     lexical_statements,
+    nested_for_axis_ids,
     schedule_one,
     scheduled,
     single_kernel,
     statements_of_type,
 )
 
+from core import Tensor
+from core.tensor import where
+from schedule.fusion.ir import ExprFactory, ExprOp, Store
+from schedule.fusion.lower import lower_rangeified
+from schedule.fusion.rangeify import rangeify
 
 c_schedule = pytest.importorskip("backends.c.schedule")
 CSchedulePolicy = c_schedule.CSchedulePolicy
@@ -49,6 +47,12 @@ def test_c_policy_marks_only_a_direct_positive_one_dimensional_output_loop() -> 
     plan = CSchedulePolicy().plan_axes(single_kernel(source + 1))
     assert tuple(axis.parallel_candidate for axis in plan.axes) == (True,)
     assert plan.axes[0].binding is scheduled.AxisBinding.SERIAL
+
+
+def test_c_policy_keeps_work_below_the_compiler_threshold_serial() -> None:
+    source = Tensor.input("c_policy_below_threshold", (c_schedule.C_OPENMP_MIN_WORK - 1,), dtype="float32")
+    plan = CSchedulePolicy().plan_axes(single_kernel(source + 1))
+    assert all(not axis.parallel_candidate for axis in plan.axes)
 
 
 @pytest.mark.parametrize("shape", [(2, 8), (2, 3, 4)])

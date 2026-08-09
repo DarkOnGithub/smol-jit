@@ -1,8 +1,8 @@
 """Axis planning for the C backend.
 
 This module deliberately stops at the backend-neutral scheduled-kernel IR.
-The C policy is the serial reference shape: canonical serial loops leave
-legal inner loops available for the C compiler's autovectorizer.
+The C policy keeps canonical serial loops and marks only a narrowly proven
+outer output loop as an OpenMP candidate; the Linear IR proof is authoritative.
 """
 
 from __future__ import annotations
@@ -12,15 +12,19 @@ from dataclasses import replace
 import numpy as np
 
 from schedule.fusion.ir import Expr, ExprOp, Load, Range, RangeKernel, Store
+from schedule.kernel.linear.validate import LINEAR_OPENMP_MIN_WORK
 from schedule.kernel.scheduled import (
     AxisPlan,
     KernelSchedulePolicy,
     SerialSchedulePolicy,
 )
 
+C_OPENMP_MIN_WORK = LINEAR_OPENMP_MIN_WORK
+
+
 
 class CSchedulePolicy:
-    """Deterministic serial policy used by the C backend."""
+    """Deterministic C policy with a conservative OpenMP prefilter."""
 
     name = "c"
 
@@ -165,7 +169,14 @@ def _safe_load_indices(load: Load, ranges: tuple[Range, ...]) -> bool:
 def _is_integer_divmod(expression: Expr) -> bool:
     if expression.op not in {ExprOp.DIV, ExprOp.MOD}:
         return False
-    return expression.dtype.kind in "iu"
+    if expression.dtype.kind not in "iu" or len(expression.inputs) != 2:
+        return False
+    divisor = expression.inputs[1]
+    return not (
+        divisor.op is ExprOp.CONST
+        and isinstance(divisor.arg, (int, np.integer))
+        and int(divisor.arg) > 0
+    )
 
 
 def _is_float_to_integer_cast(expression: Expr) -> bool:
@@ -192,6 +203,8 @@ def _is_parallel_candidate(kernel: RangeKernel) -> bool:
     if not kernel.outputs or len(kernel.stores) != len(kernel.outputs):
         return False
     domain = tuple(range_.extent for range_ in ranges)
+    if int(np.prod(domain, dtype=np.int64)) < C_OPENMP_MIN_WORK:
+        return False
     outputs = tuple(kernel.outputs)
     if len({id(output) for output in outputs}) != len(outputs):
         return False
@@ -213,23 +226,52 @@ def _is_parallel_candidate(kernel: RangeKernel) -> bool:
         ):
             return False
 
+    offset_expression_ids: set[int] = set()
+    for store in kernel.stores:
+        for index in store.indices:
+            offset_expression_ids.update(id(expression) for expression in _walk_expr(index))
+    for root in (*kernel.values, *(store.value for store in kernel.stores)):
+        for expression in _walk_expr(root):
+            if expression.op is ExprOp.LOAD:
+                metadata = expression.arg
+                if isinstance(metadata, Load):
+                    for index in metadata.indices:
+                        offset_expression_ids.update(id(item) for item in _walk_expr(index))
+
+    reduction_ranges: list[Range] = []
+    for root in (*kernel.values, *(store.value for store in kernel.stores)):
+        for expression in _walk_expr(root):
+            if expression.op is ExprOp.ARG_REDUCE:
+                return False
+            if expression.op is ExprOp.REDUCE:
+                for range_ in getattr(expression.arg, "ranges", ()):
+                    if isinstance(range_, Range) and range_ not in reduction_ranges:
+                        reduction_ranges.append(range_)
+                metadata = expression.arg
+                if any(
+                    child.op in {ExprOp.REDUCE, ExprOp.ARG_REDUCE}
+                    for child in _walk_expr(getattr(metadata, "value", expression))
+                ):
+                    return False
+    all_ranges = (*ranges, *reduction_ranges)
     roots = [*kernel.values]
     roots.extend(store.value for store in kernel.stores)
     for root in roots:
         for expression in _walk_expr(root):
-            if expression.op in {
-                ExprOp.REDUCE,
-                ExprOp.ARG_REDUCE,
-                ExprOp.SELECT,
-            }:
+            if expression.op is ExprOp.SELECT:
                 return False
-            if _is_integer_divmod(expression):
+            if expression.op is ExprOp.REDUCE and getattr(getattr(expression.arg, "op", None), "name", None) not in {"SUM", "MAX"}:
+                return False
+            if _is_integer_divmod(expression) or (
+                expression.op in {ExprOp.DIV, ExprOp.MOD}
+                and id(expression) not in offset_expression_ids
+            ):
                 return False
             if _is_float_to_integer_cast(expression):
                 return False
             if expression.op is ExprOp.AXIS and not any(
                 isinstance(expression.arg, Range) and expression.arg is range_
-                for range_ in ranges
+                for range_ in all_ranges
             ):
                 return False
             if expression.op is ExprOp.LOAD:
@@ -239,7 +281,7 @@ def _is_parallel_candidate(kernel: RangeKernel) -> bool:
                 if (
                     metadata.predicate is not None
                     or metadata.bounds_checks
-                    or not _safe_load_indices(metadata, ranges)
+                    or not _safe_load_indices(metadata, all_ranges)
                 ):
                     return False
     return True

@@ -52,6 +52,8 @@ from schedule.kernel.linear import (
     TieBreak,
     ValueType,
     linearize,
+    memory_offset_normalizations,
+    parallel_access_facts,
 )
 from schedule.kernel.linear.schema import LinearMemoryProof, MemoryProofKind
 
@@ -840,6 +842,36 @@ def test_linearizer_proofs_carry_scheduled_buffer_element_extents() -> None:
     assert {proof.buffer_id: proof.extent for proof in kernel.memory_proofs} == {0: 6, 100: 6}
     rendered = render_c_kernel(kernel)
     assert all(item.dtype == np.dtype("float32") for item in (*rendered.input_buffers, *rendered.output_buffers))
+
+
+@pytest.mark.skipif(CLANG is None, reason="requires clang")
+def test_positive_projection_offset_normalization_is_proof_backed_and_divide_free() -> None:
+    source = Tensor.input("reshape_projection", (4, 6), dtype="float32")
+    value = source.reshape((2, 3, 4))
+    linear = linearize(schedule_one(single_kernel(value), CSchedulePolicy()))
+    facts = memory_offset_normalizations(linear)
+    assert facts
+    assert parallel_access_facts(linear) is None
+    rendered = render_c_kernel(linear)
+    assert "floor_i64" not in rendered.source
+    assert "mod_i64" not in rendered.source
+    input_values = np.arange(24, dtype=np.float32).reshape(4, 6)
+    output = np.zeros((2, 3, 4), dtype=np.float32)
+    assert _compile_and_call(rendered, input_values, output) == 0
+    assert np.array_equal(output, input_values.reshape(2, 3, 4))
+
+
+def test_parallel_proof_separates_outer_output_work_from_private_sum_and_max() -> None:
+    for operation in ("sum", "max"):
+        source = Tensor.input(f"private_{operation}", (2, 4, 5), dtype="float32")
+        linear = linearize(schedule_one(single_kernel(getattr(source, operation)(2)), CSchedulePolicy()))
+        facts = parallel_access_facts(linear)
+        assert facts is not None
+        rendered = render_c_kernel(linear)
+        assert rendered.parallelized
+        assert rendered.source.count("#pragma omp parallel for") == 1
+        assert "omp reduction" not in rendered.source
+        assert "float acc_" in rendered.source
 
 
 @pytest.mark.skipif(CLANG is None, reason="requires clang")
