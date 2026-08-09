@@ -109,6 +109,22 @@ def test_chained_matmul_reduction_intermediate_is_materialized() -> None:
     assert schedule.kernels[0].outputs == (boundary.node,)
 
 
+def test_nested_reduction_without_activation_is_materialized() -> None:
+    source = Tensor.input("nested_reduction_source", (2, 3, 4), dtype="float32")
+    upstream = source.sum(axis=2)
+    output = (upstream + 1).sum(axis=1)
+
+    schedule = create_schedule(output)
+    schedule.validate()
+
+    assert len(schedule.kernels) == 2
+    assert any(
+        item.node is upstream.node
+        and item.reason is MaterializationReason.INCOMPATIBLE_REDUCTION_SCOPE
+        for item in schedule.boundaries
+    )
+
+
 @pytest.mark.parametrize(
     ("name", "activation"),
     [
@@ -139,7 +155,7 @@ def test_square_matmul_supported_activation_has_incompatible_scope(
     ), name
 
 
-def test_arbitrary_comparison_is_not_an_activation_boundary() -> None:
+def test_arbitrary_comparison_still_exposes_incompatible_reduction_scope() -> None:
     source = Tensor.input("comparison_source", (4, 4), dtype="float32")
     first_weight = Tensor.input("comparison_first", (4, 4), dtype="float32")
     second_weight = Tensor.input("comparison_second", (4, 4), dtype="float32")
@@ -150,7 +166,12 @@ def test_arbitrary_comparison_is_not_an_activation_boundary() -> None:
     schedule = create_schedule(output)
     schedule.validate()
 
-    assert len(schedule.kernels) == 1
+    assert len(schedule.kernels) == 2
+    assert any(
+        item.reason is MaterializationReason.INCOMPATIBLE_REDUCTION_SCOPE
+        and item.node.op.name == "SUM"
+        for item in schedule.boundaries
+    )
 
 
 def test_marked_reduction_scope_through_permute_is_unproven() -> None:
@@ -159,6 +180,23 @@ def test_marked_reduction_scope_through_permute_is_unproven() -> None:
     permuted = base.relu().permute(0, 2, 1)
     other = Tensor.input("view_scope_other", (2, 2, 2), dtype="float32")
     output = (permuted * other).sum(axis=2)
+
+    schedule = create_schedule(output)
+    schedule.validate()
+
+    assert any(
+        item.node is base.node
+        and item.reason is MaterializationReason.INCOMPATIBLE_REDUCTION_SCOPE
+        for item in schedule.boundaries
+    )
+
+
+def test_reduction_scope_through_reshape_is_unproven() -> None:
+    source = Tensor.input("reshape_scope_source", (2, 2, 2), dtype="float32")
+    base = source.sum(axis=2, keepdims=True)
+    reshaped = base.relu().reshape(2, 2)
+    other = Tensor.input("reshape_scope_other", (2, 2), dtype="float32")
+    output = (reshaped * other).sum(axis=1)
 
     schedule = create_schedule(output)
     schedule.validate()

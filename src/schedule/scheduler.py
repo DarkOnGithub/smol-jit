@@ -7,7 +7,7 @@ from typing import Any
 
 from backends.backend import BackendCapabilities
 from graph.canonicalize import canonicalize_graph_outputs, graph_cache_key_outputs
-from graph.ops import SEMANTIC_ATTR, GraphOp, GraphSemantic
+from graph.ops import GraphOp
 from graph.traversal import compute_users_outputs, topological_order_outputs
 from observability import progress, stage
 
@@ -168,38 +168,6 @@ def _first_reduction_domains(
     return tuple(reductions)
 
 
-def _activation_reaches_reduction(
-    node: Any,
-    domain: Any,
-    users: dict[Any, tuple[Any, ...]],
-) -> bool:
-    """Whether an activation occurs before one of the first reductions.
-
-    This deliberately stops at the first reduction on each path.  Thus the
-    MAX/SUM pair inside softmax remains a compound reduction, while a matmul
-    followed by GELU and another matmul exposes the producer that would
-    otherwise be recomputed in the second matmul's domain.
-    """
-    queue = [(user, False) for user in users.get(node, ())]
-    seen: set[tuple[int, bool]] = set()
-    while queue:
-        current, activated = queue.pop(0)
-        state = (id(current), activated)
-        if state in seen:
-            continue
-        seen.add(state)
-        if current.op in _REDUCTION_OPS:
-            if current is domain and activated:
-                return True
-            continue
-        activated = activated or (
-            current.attrs.get(SEMANTIC_ATTR)
-            is GraphSemantic.NONLINEAR_ACTIVATION
-        )
-        queue.extend((user, activated) for user in users.get(current, ()))
-    return False
-
-
 def _reduction_axes(node: Any) -> tuple[int, ...] | None:
     if node.op not in _REDUCTION_OPS or len(node.inputs) != 1:
         return None
@@ -296,9 +264,10 @@ def _reuse_forced(
     Lowering a reduction directly inside another reduction domain makes
     the producer run once per consumer-domain element.  That is useful for
     compatible compound reductions, but is pathological for chains such as
-    ``matmul -> activation -> matmul``: the first matmul is recomputed for
-    every output of the second one.  The existing rangeifier then owns the
-    actual boundary and dependency construction.
+    ``reduction -> elementwise -> reduction`` when the domains are not
+    compatible: the first reduction is recomputed for every output of the
+    second one.  The existing rangeifier then owns the actual boundary and
+    dependency construction.
     """
     users = compute_users_outputs(nodes)
     forced: list[Materialization] = []
@@ -310,9 +279,7 @@ def _reuse_forced(
             for domain in _first_reduction_domains(node, users)
         )
         if not any(
-            _activation_reaches_reduction(node, domain, users)
-            and not _reduction_scope_compatible(node, domain)
-            for domain in domains
+            not _reduction_scope_compatible(node, domain) for domain in domains
         ):
             continue
         direct_users = users.get(node, ())

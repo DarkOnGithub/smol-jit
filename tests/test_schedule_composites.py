@@ -118,7 +118,7 @@ def test_mean_and_stable_softmax_keep_reductions_in_one_kernel() -> None:
     )
 
 
-def test_attention_nested_reductions_keep_their_scopes_in_one_kernel() -> None:
+def test_attention_nested_reductions_materialize_incompatible_scopes() -> None:
     query = _float_input("nested_q", (2, 4, 8))
     key = _float_input("nested_k", (2, 4, 8))
     value = _float_input("nested_v", (2, 4, 8))
@@ -127,13 +127,21 @@ def test_attention_nested_reductions_keep_their_scopes_in_one_kernel() -> None:
     schedule = create_schedule(attention)
     schedule.validate()
 
-    assert len(schedule.kernels) == 1
+    assert len(schedule.kernels) > 1
+    assert any(
+        item.node.op.name == "SUM"
+        and item.node.shape == (2, 4, 4)
+        and item.reason is MaterializationReason.INCOMPATIBLE_REDUCTION_SCOPE
+        for item in schedule.boundaries
+    )
     rendered = schedule.render()
-    assert rendered.count("reduce(") >= 5
+    assert rendered.count("reduce(") >= 4
     assert "reduce(max" in rendered
     assert "reduce(sum" in rendered
-    assert len(schedule.kernels[0].values) == 1
-    assert any(item.op.name == "REDUCE" for item in schedule.kernels[0].values)
+    assert any(
+        any(item.op.name == "REDUCE" for item in kernel.values)
+        for kernel in schedule.kernels
+    )
 
 
 def test_transformer_shaped_nested_attention_and_mlp_schedule() -> None:
@@ -164,7 +172,7 @@ def test_transformer_shaped_nested_attention_and_mlp_schedule() -> None:
         and boundary.reason is MaterializationReason.INCOMPATIBLE_REDUCTION_SCOPE
         for boundary in schedule.boundaries
     )
-    assert schedule.render().count("reduce(") >= 12
+    assert schedule.render().count("reduce(") >= 10
 
 
 @pytest.mark.parametrize(

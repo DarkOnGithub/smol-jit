@@ -22,7 +22,9 @@ from core.tensor.dtypes import (
     normalize_dtype,
     reduction_accumulator_dtype,
 )
-from schedule import create_schedule
+from schedule import MaterializationReason, create_schedule
+from schedule.fusion.lower import lower_rangeified
+from schedule.fusion.rangeify import rangeify
 from schedule.fusion.ir import BoundsCheck as SourceBoundsCheck
 from schedule.fusion.ir import BoundsPolicy as SourceBoundsPolicy
 from schedule.fusion.ir import (
@@ -86,6 +88,19 @@ def kernel(instructions, *, inputs=(), outputs=(), rank=0, extents=(), proofs=()
     return LinearKernelIR(
         tuple(inputs), tuple(outputs), rank, tuple(instructions), tuple(extents), tuple(proofs),
     )
+
+
+def _unsplit_kernel(value: Tensor):
+    """Build the one-kernel IR needed by linearizer-only tests.
+
+    ``create_schedule`` intentionally applies the reuse-aware partitioning
+    policy.  These tests exercise lexical nested-reduction lowering, so they
+    use the lower-level rangeifier result to retain that original compound
+    kernel while checking the public scheduler boundary separately.
+    """
+    lowered = lower_rangeified(rangeify((value.node,)))
+    assert len(lowered.kernels) == 1
+    return lowered.kernels[0]
 
 
 def _clamp_scheduled(
@@ -372,7 +387,17 @@ def test_linearize_nested_matmul_reductions_inside_enclosing_update_scope() -> N
     left = Tensor.input("nested_chain_left", (2, 3), dtype="float32")
     middle = Tensor.input("nested_chain_middle", (3, 4), dtype="float32")
     right = Tensor.input("nested_chain_right", (4, 5), dtype="float32")
-    ir = linearize(schedule_one(single_kernel(left.matmul(middle).matmul(right))))
+    value = left.matmul(middle).matmul(right)
+    schedule = create_schedule(value, use_cache=False)
+    assert any(
+        boundary.reason is MaterializationReason.INCOMPATIBLE_REDUCTION_SCOPE
+        and boundary.node.shape == (2, 4)
+        for boundary in schedule.boundaries
+    )
+
+    # Keep the compound kernel intact here: this test covers linearizer
+    # lexical scope handling independently of scheduler partitioning.
+    ir = linearize(schedule_one(_unsplit_kernel(value)))
     validate_linear_kernel(ir)
 
     # The second reduction is emitted while the first reduction's coordinate
@@ -409,14 +434,24 @@ def test_linearize_rank_three_attention_and_broadcasted_higher_rank_batch() -> N
         .softmax()
         .matmul(rank_three[2])
     )
-    rank_three_ir = linearize(schedule_one(single_kernel(rank_three_attention)))
+    rank_three_schedule = create_schedule(rank_three_attention, use_cache=False)
+    assert any(
+        boundary.reason is MaterializationReason.INCOMPATIBLE_REDUCTION_SCOPE
+        for boundary in rank_three_schedule.boundaries
+    )
+    rank_three_ir = linearize(schedule_one(_unsplit_kernel(rank_three_attention)))
     validate_linear_kernel(rank_three_ir)
 
     query = Tensor.input("linear_attention_q", (2, 3, 4, 5), dtype="float32")
     key = Tensor.input("linear_attention_k", (1, 3, 4, 5), dtype="float32")
     value = Tensor.input("linear_attention_v", (2, 1, 4, 5), dtype="float32")
     attention = query.matmul(key.transpose(-2, -1)).softmax().matmul(value)
-    ir = linearize(schedule_one(single_kernel(attention)))
+    attention_schedule = create_schedule(attention, use_cache=False)
+    assert any(
+        boundary.reason is MaterializationReason.INCOMPATIBLE_REDUCTION_SCOPE
+        for boundary in attention_schedule.boundaries
+    )
+    ir = linearize(schedule_one(_unsplit_kernel(attention)))
     validate_linear_kernel(ir)
     assert sum(item.op is LinearOp.REDUCE_INIT for item in ir.instructions) >= 6
 
