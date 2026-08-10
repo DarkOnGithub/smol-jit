@@ -266,6 +266,75 @@ def test_manifest_rejects_duplicate_normalized_key_and_path_escape(tmp_path: Pat
         load_qwen_pretrained(tmp_path, cache_capacity=5)
 
 
+@pytest.mark.parametrize(
+    "relative",
+    [None, "", "/tmp/escape.safetensors", "../escape.safetensors", "escape.bin"],
+)
+def test_safe_child_rejects_invalid_local_shard_paths(
+    tmp_path: Path, relative: Any
+) -> None:
+    with pytest.raises(QwenStateDictError):
+        qwen_loader._safe_child(tmp_path, relative)
+
+
+def test_safe_child_rejects_local_external_symlink(tmp_path: Path) -> None:
+    root = tmp_path / "snapshot"
+    external = tmp_path / "blobs"
+    root.mkdir()
+    external.mkdir()
+    blob = external / "hash-without-suffix"
+    save_file({"weight": torch.zeros((2,))}, str(blob))
+    (root / "model.safetensors").symlink_to(blob)
+
+    with pytest.raises(QwenStateDictError, match="escapes"):
+        qwen_loader._safe_child(root, "model.safetensors")
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_trusted_remote_external_symlink_manifest_and_header_work(
+    tmp_path: Path, indexed: bool
+) -> None:
+    root = tmp_path / "snapshots" / "revision"
+    blobs = tmp_path / "blobs"
+    root.mkdir(parents=True)
+    blobs.mkdir()
+    blob = blobs / "hash-without-safetensors-suffix"
+    save_file({"weight": torch.zeros((2,))}, str(blob))
+    if indexed:
+        (root / "model-00001-of-00001.safetensors").symlink_to(blob)
+        (root / "model.safetensors.index.json").write_text(
+            json.dumps(
+                {
+                    "weight_map": {
+                        "weight": "model-00001-of-00001.safetensors",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+    else:
+        (root / "model.safetensors").symlink_to(blob)
+
+    key_to_path, headers = qwen_loader._manifest(root, trusted_remote=True)
+    assert key_to_path["weight"] == blob.resolve()
+    assert headers["weight"] == ((2,), "F32")
+
+
+def test_trusted_remote_provenance_is_only_set_by_snapshot_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local = qwen_loader._resolve_checkpoint(tmp_path)
+    assert local.root == tmp_path.resolve()
+    assert local.trusted_remote is False
+
+    remote_root = tmp_path / "remote"
+    remote_root.mkdir()
+    monkeypatch.setattr(qwen_loader, "_snapshot_download", lambda _repo: remote_root)
+    remote = qwen_loader._resolve_checkpoint("Qwen/test")
+    assert remote.root == remote_root.resolve()
+    assert remote.trusted_remote is True
+
+
 def test_index_manifest_rejects_extra_missing_and_cross_assigned_headers(
     tmp_path: Path,
 ) -> None:

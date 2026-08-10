@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import numpy as np
@@ -24,6 +24,12 @@ _MTP_KEY = re.compile(
     r"|^(?:model\.)?(?:mtp|mtp_layers|mtp_head)(?:\.|$)"
 )
 _ALLOWED_SAFE_DTYPES = frozenset(("F16", "F32", "F64", "BF16"))
+
+
+@dataclass(frozen=True, slots=True)
+class _ResolvedCheckpoint:
+    root: Path
+    trusted_remote: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,33 +350,61 @@ def _snapshot_download(repo_id: str) -> Path:
     )
 
 
-def _resolve_checkpoint(checkpoint: str | Path) -> Path:
+def _resolve_checkpoint(checkpoint: str | Path) -> _ResolvedCheckpoint:
     source = Path(checkpoint).expanduser()
     if source.exists():
         if not source.is_dir():
             raise ValueError("Qwen checkpoint path must be a directory")
-        return source.resolve()
-    return _snapshot_download(str(checkpoint)).expanduser().resolve()
+        return _ResolvedCheckpoint(source.resolve(), trusted_remote=False)
+    return _ResolvedCheckpoint(
+        _snapshot_download(str(checkpoint)).expanduser().resolve(), trusted_remote=True
+    )
 
 
-def _safe_child(root: Path, relative: str) -> Path:
+def _safe_child(root: Path, relative: str, *, trusted_remote: bool = False) -> Path:
     if not isinstance(relative, str) or not relative:
         raise QwenStateDictError(
             "safetensors index contains an invalid shard path",
             QwenLoadReport((), (), (), ()),
         )
-    candidate = (root / relative).resolve()
-    if root not in candidate.parents:
+
+    relative_path = Path(relative)
+    if (
+        relative_path.is_absolute()
+        or PureWindowsPath(relative).is_absolute()
+        or ".." in relative_path.parts
+        or ".." in PureWindowsPath(relative).parts
+    ):
         raise QwenStateDictError(
             f"safetensors shard escapes checkpoint directory: {relative!r}",
             QwenLoadReport((), (), (relative,), ()),
         )
-    if candidate.suffix != ".safetensors" or not candidate.is_file():
+    if relative_path.suffix != ".safetensors" or not relative.endswith(".safetensors"):
+        raise QwenStateDictError(
+            f"safetensors shard path has an invalid suffix: {relative!r}",
+            QwenLoadReport((), (), (relative,), ()),
+        )
+
+    checkpoint_root = root.resolve()
+    candidate = checkpoint_root / relative_path
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise QwenStateDictError(
+            f"safetensors shard does not exist: {relative!r}",
+            QwenLoadReport((), (), (relative,), ()),
+        ) from error
+    if not resolved.is_file():
         raise QwenStateDictError(
             f"safetensors shard does not exist: {relative!r}",
             QwenLoadReport((), (), (relative,), ()),
         )
-    return candidate
+    if not trusted_remote and checkpoint_root not in resolved.parents:
+        raise QwenStateDictError(
+            f"safetensors shard escapes checkpoint directory: {relative!r}",
+            QwenLoadReport((), (), (relative,), ()),
+        )
+    return resolved
 
 
 def _header(path: Path) -> dict[str, tuple[tuple[int, ...], str]]:
@@ -408,7 +442,9 @@ def _manifest_error(message: str, *, unexpected: tuple[str, ...] = ()) -> QwenSt
     )
 
 
-def _manifest(root: Path) -> tuple[dict[str, Path], dict[str, tuple[tuple[int, ...], str]]]:
+def _manifest(
+    root: Path, *, trusted_remote: bool = False
+) -> tuple[dict[str, Path], dict[str, tuple[tuple[int, ...], str]]]:
     indexes = sorted(root.glob("*.safetensors.index.json"))
     if len(indexes) > 1:
         raise _manifest_error(
@@ -433,17 +469,21 @@ def _manifest(root: Path) -> tuple[dict[str, Path], dict[str, tuple[tuple[int, .
         for key, relative in weight_map.items():
             if not isinstance(key, str) or not key or not isinstance(relative, str):
                 raise TypeError("safetensors index keys and shard paths must be strings")
-            path = _safe_child(root, relative)
+            path = _safe_child(root, relative, trusted_remote=trusted_remote)
             key_to_path[key] = path
             paths.add(path)
     else:
         single = root / "model.safetensors"
-        if not single.is_file():
+        if single.is_file():
+            single = _safe_child(root, "model.safetensors", trusted_remote=trusted_remote)
+        else:
             candidates = sorted(root.glob("*.safetensors"))
             if len(candidates) != 1:
                 raise FileNotFoundError("expected one model.safetensors or an index manifest")
-            single = candidates[0]
-        paths.add(single.resolve())
+            single = _safe_child(
+                root, candidates[0].name, trusted_remote=trusted_remote
+            )
+        paths.add(single)
 
     if indexes:
         for path in sorted(paths):
@@ -567,12 +607,15 @@ def load_qwen_pretrained(
     if cache_capacity <= 0:
         raise ValueError("cache_capacity must be positive")
     target_dtype = _engine_dtype(dtype)
-    root = _resolve_checkpoint(checkpoint)
+    resolved_checkpoint = _resolve_checkpoint(checkpoint)
+    root = resolved_checkpoint.root
     config = Qwen35Config.from_config_file(root / "config.json")
     if cache_capacity > config.max_position_embeddings:
         raise ValueError("cache_capacity must not exceed max_position_embeddings")
     expected_shapes = _expected_shapes(config)
-    key_to_path, headers = _manifest(root)
+    key_to_path, headers = _manifest(
+        root, trusted_remote=resolved_checkpoint.trusted_remote
+    )
     _report, expected_raw = _classify_manifest(key_to_path, headers, expected_shapes)
     model = Qwen35(
         config,
