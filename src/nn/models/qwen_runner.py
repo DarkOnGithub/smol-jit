@@ -348,9 +348,6 @@ class Qwen35Runner:
             raise RuntimeError("Qwen35Runner GPU requires CUDA availability")
         if int(torch.cuda.device_count()) < 1:
             raise RuntimeError("Qwen35Runner GPU requires cuda:0")
-        capability = tuple(int(item) for item in torch.cuda.get_device_capability(0))
-        if capability != (8, 6):
-            raise RuntimeError(f"Qwen35Runner GPU requires SM86 on cuda:0, got SM{capability}")
 
     def _adapt_cuda_tensor(self, tensor: object, *, writable: bool = True) -> object:
         return _adapt_cuda_tensor_core(

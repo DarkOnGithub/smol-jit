@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
-from typing import Any, cast
+from typing import Any, TypeGuard, cast
 
 import numpy as np
 
@@ -27,18 +27,14 @@ from backends._shared import IDENTITY as _IDENTITY
 from backends._shared import SYMBOL as _SYMBOL
 from backends._shared import json_identity as _json_identity
 
-from .render import (
-    TritonCapabilityError as RenderTritonCapabilityError,
-    render_triton_kernel as _render_triton_kernel,
-)
+from .render import TritonCapabilityError as RenderTritonCapabilityError
+from .render import render_triton_kernel as _render_triton_kernel
 
 TRITON_ABI_VERSION = "smol-triton-v1"
 TRITON_MIN_VERSION = (3, 6)
 TRITON_MAX_VERSION = (3, 8)
 TORCH_MIN_VERSION = (2, 11)
 TARGET_DEVICE = "cuda:0"
-TARGET_NAME = "NVIDIA GeForce RTX 3070 Laptop GPU"
-TARGET_COMPUTE_CAPABILITY = (8, 6)
 _STATUS_ABI = "smol-triton-error-v1"
 
 
@@ -63,7 +59,7 @@ class TritonCUDAError(TritonCapabilityError):
 
 
 class TritonDeviceError(TritonCapabilityError):
-    """The available CUDA device is not the fixed initial target."""
+    """The selected CUDA device has an invalid or unavailable identity."""
 
 
 class TritonVersionError(TritonCapabilityError):
@@ -117,9 +113,9 @@ class TritonRuntimeIdentity:
     triton_version: str
     torch_version: str
     cuda_version: str
+    device_name: str
+    compute_capability: tuple[int, int]
     device: str = TARGET_DEVICE
-    device_name: str = TARGET_NAME
-    compute_capability: tuple[int, int] = TARGET_COMPUTE_CAPABILITY
     driver_version: str | None = None
 
     @property
@@ -153,7 +149,7 @@ class TritonConfigSpec:
         if self.num_stages not in {1, 2, 3}:
             raise ValueError("Triton num_stages must be one of 1, 2, or 3")
         if self.num_ctas != 1:
-            raise ValueError("SM86 Triton configs must use num_ctas=1")
+            raise ValueError("Triton configs must use num_ctas=1")
 
     @property
     def kwargs_dict(self) -> dict[str, object]:
@@ -243,11 +239,23 @@ def _import_dependency(name: str) -> ModuleType:
         ) from error
 
 
+def _valid_compute_capability(value: object) -> TypeGuard[tuple[int, int]]:
+    if type(value) is not tuple or len(value) != 2:
+        return False
+    major, minor = value
+    return (
+        type(major) is int
+        and type(minor) is int
+        and major >= 1
+        and minor >= 0
+    )
+
+
 def validate_triton_availability(
     *, torch_module: ModuleType | object | None = None,
     triton_module: ModuleType | object | None = None,
 ) -> TritonRuntimeIdentity:
-    """Validate the fixed host/device contract and return actual identities.
+    """Validate the host/device contract and return the detected identity.
 
     Module arguments are an intentional test seam and are also useful to
     embedders that load an isolated torch installation.  They do not alter
@@ -281,9 +289,9 @@ def validate_triton_availability(
         raise TritonCUDAError("PyTorch reports CUDA unavailable; Triton requires CUDA")
     try:
         count = int(cuda.device_count())
-        if count != 1:
+        if count < 1:
             raise TritonDeviceError(
-                f"Triton targets exactly one CUDA device at cuda:0; found {count} devices"
+                "Triton requires at least one CUDA device so cuda:0 is available"
             )
         device_name = str(cuda.get_device_name(0))
         capability = tuple(int(item) for item in cuda.get_device_capability(0))
@@ -291,14 +299,11 @@ def validate_triton_availability(
         raise
     except Exception as error:
         raise TritonAPIError(f"PyTorch CUDA device identity query failed: {error}") from error
-    if device_name != TARGET_NAME:
+    if not device_name.strip():
+        raise TritonDeviceError("PyTorch returned an empty CUDA device name for cuda:0")
+    if not _valid_compute_capability(capability):
         raise TritonDeviceError(
-            f"unsupported Triton device at cuda:0: {device_name!r}; expected {TARGET_NAME!r}"
-        )
-    if capability != TARGET_COMPUTE_CAPABILITY:
-        raise TritonDeviceError(
-            f"unsupported compute capability at cuda:0: SM{capability[0]}{capability[1]}; "
-            "expected SM86"
+            f"invalid CUDA compute capability at cuda:0: {capability!r}"
         )
     cuda_version = getattr(getattr(torch, "version", None), "cuda", None)
     if not isinstance(cuda_version, str) or not cuda_version:
@@ -331,7 +336,7 @@ def validate_triton_availability(
         cuda_version=cuda_version,
         device=TARGET_DEVICE,
         device_name=device_name,
-        compute_capability=cast(tuple[int, int], capability),
+        compute_capability=capability,
         driver_version=driver,
     )
 
@@ -415,8 +420,8 @@ class TritonKernelResource:
     triton_version: str = ""
     torch_version: str = ""
     cuda_version: str = ""
-    device_name: str = TARGET_NAME
-    compute_capability: tuple[int, int] = TARGET_COMPUTE_CAPABILITY
+    device_name: str = ""
+    compute_capability: tuple[int, int] = (0, 0)
     input_buffers: tuple[TritonBufferMetadata, ...] = ()
     output_buffers: tuple[TritonBufferMetadata, ...] = ()
     program_extents: tuple[int, ...] = ()
@@ -530,8 +535,10 @@ class TritonKernelResource:
             raise TritonResourceError("resource must be an exact TritonKernelResource")
         if self.device != "gpu" or self.target_device != TARGET_DEVICE or self.abi_version != TRITON_ABI_VERSION:
             raise TritonResourceError("invalid Triton resource ABI or device")
-        if self.device_name != TARGET_NAME or self.compute_capability != TARGET_COMPUTE_CAPABILITY:
-            raise TritonResourceError("Triton resource device identity is not the fixed SM86 target")
+        if type(self.device_name) is not str or not self.device_name.strip():
+            raise TritonResourceError("Triton resource device name is invalid")
+        if not _valid_compute_capability(self.compute_capability):
+            raise TritonResourceError("Triton resource compute capability is invalid")
         if self._closed or not callable(self._function) or self._module is None:
             raise TritonResourceError("Triton resource callable has been released")
         if not _SYMBOL.fullmatch(self.symbol):
@@ -546,7 +553,7 @@ class TritonKernelResource:
         if self.grid != expected_grid or self.lane_block <= 0:
             raise TritonResourceError("Triton grid or lane block is invalid")
         if self.num_ctas != 1 or self.num_warps not in {2, 4, 8}:
-            raise TritonResourceError("Triton resource config is not SM86-safe")
+            raise TritonResourceError("Triton resource launch config is invalid")
         if (
             self.precision not in {"fast", "strict"}
             or type(self.error_checks) is not bool
@@ -809,9 +816,7 @@ def compile_triton_kernel(
 
 
 __all__ = [
-    "TARGET_COMPUTE_CAPABILITY",
     "TARGET_DEVICE",
-    "TARGET_NAME",
     "TRITON_ABI_VERSION",
     "TRITON_CONFIG_CHOICES",
     "TRITON_MAX_VERSION",

@@ -32,7 +32,7 @@ from .schedule import TritonSchedulePolicy
 
 @dataclass(frozen=True, slots=True)
 class TritonCapabilities(BackendCapabilities):
-    """Explicit capability metadata for the fixed SM86 implementation."""
+    """Capability metadata for the detected CUDA device."""
 
     static_shapes: bool = True
     bfloat16: bool = True
@@ -40,7 +40,7 @@ class TritonCapabilities(BackendCapabilities):
     bounded_config_selection: bool = True
     cuda_graph_support: bool = True
     dot_diagnostic: bool = True
-    target: str = "cuda:0 / NVIDIA GeForce RTX 3070 Laptop GPU / SM86"
+    target: str = "cuda:0"
 
 
 class TritonBackend(Backend):
@@ -61,10 +61,18 @@ class TritonBackend(Backend):
             torch_module=torch_module,
             triton_module=triton_module,
         )
+        identity = self.compiler.identity
+        capability = identity.compute_capability
         super().__init__(
             "triton",
             "gpu",
-            capabilities=TritonCapabilities(),
+            capabilities=TritonCapabilities(
+                bfloat16=capability >= (8, 0),
+                target=(
+                    f"{identity.device} / {identity.device_name} / "
+                    f"SM{capability[0]}{capability[1]}"
+                ),
+            ),
             schedule_policy=cast(Any, TritonSchedulePolicy(128)),
             supports_parallel_compile=False,
         )
@@ -86,6 +94,12 @@ class TritonBackend(Backend):
             raise TritonResourceError("Triton resource version does not match backend identity")
         if resource.torch_version != self.runtime_identity.torch_version:
             raise TritonResourceError("Triton resource PyTorch version does not match backend identity")
+        if (
+            resource.target_device != self.runtime_identity.device
+            or resource.device_name != self.runtime_identity.device_name
+            or resource.compute_capability != self.runtime_identity.compute_capability
+        ):
+            raise TritonResourceError("Triton resource device does not match backend identity")
         if (resource.precision, resource.enable_dot, resource.error_checks) != (
             self.options.precision, self.options.enable_dot, self.options.error_checks
         ):

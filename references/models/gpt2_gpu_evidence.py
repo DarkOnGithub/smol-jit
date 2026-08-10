@@ -128,13 +128,13 @@ def _target_environment() -> dict[str, object]:
     import torch
 
     if not torch.cuda.is_available():
-        raise RuntimeError("requires CUDA on the target RTX 3070")
-    if torch.cuda.device_count() != 1:
-        raise RuntimeError("requires exactly one CUDA device")
+        raise RuntimeError("requires CUDA at cuda:0")
+    if torch.cuda.device_count() < 1:
+        raise RuntimeError("requires at least one CUDA device")
     name = str(torch.cuda.get_device_name(0))
     capability = tuple(int(value) for value in torch.cuda.get_device_capability(0))
-    if name != "NVIDIA GeForce RTX 3070 Laptop GPU" or capability != (8, 6):
-        raise RuntimeError(f"requires RTX 3070 Laptop GPU SM86 at cuda:0; found {name} SM{capability}")
+    if not name or len(capability) != 2:
+        raise RuntimeError(f"invalid CUDA identity at cuda:0: {name!r} {capability!r}")
     driver = "unknown"
     driver_source = "unavailable"
     try:

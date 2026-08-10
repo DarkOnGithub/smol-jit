@@ -12,7 +12,6 @@ from importlib import import_module
 from .schedule import TritonSchedulePolicy
 
 _LAZY = {
-    "TARGET_COMPUTE_CAPABILITY": (".compiler", "TARGET_COMPUTE_CAPABILITY"),
     "TritonBackend": (".backend", "TritonBackend"),
     "TritonCapabilities": (".backend", "TritonCapabilities"),
     "TritonOptions": (".compiler", "TritonOptions"),
@@ -37,8 +36,6 @@ _LAZY = {
     "TritonReplayUnavailable": (".replay", "TritonReplayUnavailable"),
     "CUDA_DEVICE": (".runtime", "CUDA_DEVICE"),
     "GPU_DEVICE": (".runtime", "GPU_DEVICE"),
-    "CUDA_DEVICE_NAME": (".runtime", "CUDA_DEVICE_NAME"),
-    "CUDA_COMPUTE_CAPABILITY": (".runtime", "CUDA_COMPUTE_CAPABILITY"),
     "TorchCudaExecutionRuntime": (".runtime", "TorchCudaExecutionRuntime"),
     "TorchCudaArena": (".runtime", "TorchCudaArena"),
     "TorchCudaBuffer": (".runtime", "TorchCudaBuffer"),
@@ -50,7 +47,7 @@ _LAZY = {
 _LAZY.update({
     name: (".compiler", name)
     for name in (
-        "TRITON_ABI_VERSION", "TARGET_DEVICE", "TARGET_NAME", "TritonBackendError", "TritonCapabilityError",
+        "TRITON_ABI_VERSION", "TARGET_DEVICE", "TritonBackendError", "TritonCapabilityError",
         "TritonDependencyError", "TritonMissingDependencyError", "TritonCUDAError",
         "TritonDeviceError", "TritonVersionError", "TritonVersionCapabilityError",
         "TritonAPIError", "TritonCompilationError", "TritonCompilerError",
@@ -70,13 +67,9 @@ def __getattr__(name: str) -> object:
 
 
 __all__ = [
-    "CUDA_COMPUTE_CAPABILITY",
     "CUDA_DEVICE",
-    "CUDA_DEVICE_NAME",
     "GPU_DEVICE",
-    "TARGET_COMPUTE_CAPABILITY",
     "TARGET_DEVICE",
-    "TARGET_NAME",
     "TRITON_ABI_VERSION",
     "TRITON_CONFIG_CHOICES",
     "TRITON_MAX_VERSION",

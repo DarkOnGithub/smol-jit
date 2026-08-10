@@ -869,16 +869,10 @@ def test_checked_float_integer_boundaries_are_explicit() -> None:
     assert "< 128.0" in signed_source
 
 
-def test_sm86_representative_differential_matrix() -> None:
+def test_cuda_representative_differential_matrix() -> None:
     torch = pytest.importorskip("torch", reason="torch is unavailable off-machine")
-    if not torch.cuda.is_available():
-        pytest.skip("cuda:0 RTX3070 SM86 target unavailable off-machine")
-    if (
-        torch.cuda.device_count() < 1
-        or torch.cuda.get_device_name(0) != "NVIDIA GeForce RTX 3070 Laptop GPU"
-        or torch.cuda.get_device_capability(0) != (8, 6)
-    ):
-        pytest.skip("requires cuda:0 NVIDIA GeForce RTX 3070 Laptop GPU SM86")
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 1:
+        pytest.skip("requires CUDA at cuda:0")
     device = "cuda:0"
 
     def execute(rendered: RenderedTritonKernel, inputs: tuple[object, ...], output):
@@ -1177,16 +1171,10 @@ def test_sm86_representative_differential_matrix() -> None:
     assert int(ignore_error[0]) == 0
 
 
-def test_sm86_vector_accumulator_output_reductions_differential() -> None:
+def test_cuda_vector_accumulator_output_reductions_differential() -> None:
     torch = pytest.importorskip("torch", reason="torch is unavailable off-machine")
-    if not torch.cuda.is_available():
-        pytest.skip("cuda:0 RTX3070 SM86 target unavailable off-machine")
-    if (
-        torch.cuda.device_count() < 1
-        or torch.cuda.get_device_name(0) != "NVIDIA GeForce RTX 3070 Laptop GPU"
-        or torch.cuda.get_device_capability(0) != (8, 6)
-    ):
-        pytest.skip("requires cuda:0 NVIDIA GeForce RTX 3070 Laptop GPU SM86")
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 1:
+        pytest.skip("requires CUDA at cuda:0")
 
     device = "cuda:0"
     values = torch.tensor(
@@ -1249,16 +1237,10 @@ def test_sm86_vector_accumulator_output_reductions_differential() -> None:
     assert "_smol_argmax_first" in arg_rendered.source
 
 
-def test_sm86_structural_contraction_sum_max_and_fallback_differential() -> None:
+def test_cuda_structural_contraction_sum_max_and_fallback_differential() -> None:
     torch = pytest.importorskip("torch", reason="torch is unavailable off-machine")
-    if not torch.cuda.is_available():
-        pytest.skip("cuda:0 RTX3070 SM86 target unavailable off-machine")
-    if (
-        torch.cuda.device_count() < 1
-        or torch.cuda.get_device_name(0) != "NVIDIA GeForce RTX 3070 Laptop GPU"
-        or torch.cuda.get_device_capability(0) != (8, 6)
-    ):
-        pytest.skip("requires cuda:0 NVIDIA GeForce RTX 3070 Laptop GPU SM86")
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 1:
+        pytest.skip("requires CUDA at cuda:0")
 
     device = "cuda:0"
 

@@ -48,16 +48,13 @@ def _target_cuda_available() -> bool:
 
         return (
             bool(torch.cuda.is_available())
-            and int(torch.cuda.device_count()) == 1
-            and torch.cuda.get_device_name(0)
-            == "NVIDIA GeForce RTX 3070 Laptop GPU"
-            and tuple(torch.cuda.get_device_capability(0)) == (8, 6)
+            and int(torch.cuda.device_count()) >= 1
         )
     except (AttributeError, ImportError, RuntimeError):
         return False
 
 
-@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires CUDA at cuda:0")
 @pytest.mark.parametrize("shape", [(), (5,), (257,), (3, 4)])
 def test_real_renderer_backend_runtime_scalar_tail_and_multidimensional(
     shape: tuple[int, ...],
@@ -100,7 +97,7 @@ def test_real_renderer_backend_runtime_scalar_tail_and_multidimensional(
         resource.clear()
 
 
-@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires CUDA at cuda:0")
 def test_real_low_precision_unary_intrinsics_share_one_compile() -> None:
     import torch
 
@@ -147,7 +144,7 @@ def test_real_low_precision_unary_intrinsics_share_one_compile() -> None:
             runtime.clear()
 
 
-@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires CUDA at cuda:0")
 def test_real_renderer_common_schedule_prepare_run_replay_off() -> None:
     import torch
 
@@ -177,8 +174,8 @@ def test_real_renderer_common_schedule_prepare_run_replay_off() -> None:
         runtime.clear()
 
 
-@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
-def test_real_movement_fanout_recomputation_matches_sm86() -> None:
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires CUDA at cuda:0")
+def test_real_movement_fanout_recomputation_matches_cuda() -> None:
     import torch
 
     history = Tensor.input(
@@ -227,7 +224,7 @@ def test_real_movement_fanout_recomputation_matches_sm86() -> None:
         runtime.clear()
 
 
-@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires CUDA at cuda:0")
 def test_real_phase3a_history_select_copy_uses_multidimensional_grid() -> None:
     import torch
 
@@ -283,7 +280,7 @@ def test_real_phase3a_history_select_copy_uses_multidimensional_grid() -> None:
         runtime.clear()
 
 
-@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires CUDA at cuda:0")
 def test_real_p58_like_serial_and_map_policies_are_bitwise_equal() -> None:
     """GPU-only regression for the generalized pure-map p58 plan.
 
@@ -343,7 +340,7 @@ def test_real_p58_like_serial_and_map_policies_are_bitwise_equal() -> None:
     assert torch.equal(serial, mapped)
 
 
-@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires CUDA at cuda:0")
 def test_real_phase3a_padded_state_broadcast_matches_torch() -> None:
     import torch
 
@@ -391,7 +388,7 @@ def test_real_phase3a_padded_state_broadcast_matches_torch() -> None:
         runtime.clear()
 
 
-@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires CUDA at cuda:0")
 def test_real_phase3a_positive_index_mod_reshape_matches_torch() -> None:
     import torch
 
@@ -432,7 +429,7 @@ def test_real_phase3a_positive_index_mod_reshape_matches_torch() -> None:
         runtime.clear()
 
 
-@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires CUDA at cuda:0")
 def test_real_launch_waits_for_non_owned_producer_stream() -> None:
     import torch
 
@@ -459,7 +456,7 @@ def test_real_launch_waits_for_non_owned_producer_stream() -> None:
         resource.clear()
 
 
-@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires CUDA at cuda:0")
 def test_real_executable_local_replay_parity_and_stable_staging() -> None:
     import torch
 
@@ -494,7 +491,7 @@ def test_real_executable_local_replay_parity_and_stable_staging() -> None:
         runtime.clear()
 
 
-@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires CUDA at cuda:0")
 def test_real_structural_contraction_ordinary_replay_profile_parity() -> None:
     import torch
 
@@ -550,7 +547,7 @@ def test_real_structural_contraction_ordinary_replay_profile_parity() -> None:
         auto_runtime.clear()
 
 
-@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires CUDA at cuda:0")
 @pytest.mark.parametrize(("operation", "expected"), [("sum", -3072.0), ("max", -1.0)])
 def test_real_lane_select_tail_uses_reduction_identity(operation: str, expected: float) -> None:
     import torch
@@ -584,7 +581,7 @@ def test_real_lane_select_tail_uses_reduction_identity(operation: str, expected:
         resource.clear()
 
 
-@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires CUDA at cuda:0")
 def test_profiled_run_bypasses_local_replay() -> None:
     import torch
 
@@ -615,7 +612,7 @@ def test_profiled_run_bypasses_local_replay() -> None:
         runtime.clear()
 
 
-@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires CUDA at cuda:0")
 def test_real_capture_failure_auto_falls_back_and_required_raises(monkeypatch) -> None:
     import torch
 
@@ -671,7 +668,7 @@ def test_real_capture_failure_auto_falls_back_and_required_raises(monkeypatch) -
         required_runtime.clear()
 
 
-@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires CUDA at cuda:0")
 def test_real_shared_program_set_owns_distinct_local_graphs() -> None:
     import torch
 
@@ -722,7 +719,7 @@ def test_real_shared_program_set_owns_distinct_local_graphs() -> None:
         runtime.clear()
 
 
-@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires CUDA at cuda:0")
 def test_real_replay_error_status_is_checked_once_after_graph_replay() -> None:
     expression = LinearKernelIR(
         (),

@@ -30,7 +30,7 @@ def _fake_modules() -> tuple[types.ModuleType, types.ModuleType]:
     torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
         is_available=lambda: True,
         device_count=lambda: 1,
-        get_device_name=lambda index: "NVIDIA GeForce RTX 3070 Laptop GPU",
+        get_device_name=lambda index: "Test CUDA GPU",
         get_device_capability=lambda index: (8, 6),
     )
     triton = types.ModuleType("triton")

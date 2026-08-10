@@ -31,7 +31,7 @@ def _fake_modules() -> tuple[types.ModuleType, types.ModuleType]:
     torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
         is_available=lambda: True,
         device_count=lambda: 1,
-        get_device_name=lambda index: compiler.TARGET_NAME,
+        get_device_name=lambda index: "Test CUDA GPU",
         get_device_capability=lambda index: (8, 6),
     )
     return torch, triton
@@ -94,10 +94,27 @@ def test_package_import_does_not_load_optional_modules() -> None:
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("device_name", ["wrong", "NVIDIA GeForce RTX 3080 Laptop GPU"])
-def test_wrong_device_has_typed_diagnostic(device_name: str) -> None:
+def test_detected_device_identity_is_not_model_specific() -> None:
+    torch, triton = _fake_modules()
+    torch.cuda.get_device_name = lambda index: "NVIDIA GeForce RTX 4090"  # type: ignore[attr-defined]
+    torch.cuda.get_device_capability = lambda index: (8, 9)  # type: ignore[attr-defined]
+    identity = compiler.validate_triton_availability(
+        torch_module=torch, triton_module=triton
+    )
+    assert identity.device_name == "NVIDIA GeForce RTX 4090"
+    assert identity.compute_capability == (8, 9)
+
+
+@pytest.mark.parametrize(
+    ("device_name", "capability"),
+    [("", (8, 6)), ("Test CUDA GPU", ()), ("Test CUDA GPU", (0, 0))],
+)
+def test_invalid_device_identity_has_typed_diagnostic(
+    device_name: str, capability: tuple[int, ...]
+) -> None:
     torch, triton = _fake_modules()
     torch.cuda.get_device_name = lambda index: device_name  # type: ignore[attr-defined]
+    torch.cuda.get_device_capability = lambda index: capability  # type: ignore[attr-defined]
     with pytest.raises(compiler.TritonDeviceError, match="cuda:0"):
         compiler.validate_triton_availability(torch_module=torch, triton_module=triton)
 

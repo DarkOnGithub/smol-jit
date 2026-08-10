@@ -22,8 +22,6 @@ from schedule.memory import MemoryArena
 
 CUDA_DEVICE = "cuda:0"
 GPU_DEVICE = "gpu"
-CUDA_DEVICE_NAME = "NVIDIA GeForce RTX 3070 Laptop GPU"
-CUDA_COMPUTE_CAPABILITY = (8, 6)
 
 _ERROR_CATEGORIES = {
     1: "assertion",
@@ -416,7 +414,7 @@ class TorchCudaExecutionRuntime:
             raise TypeError("error_checks must be a bool")
         self._torch = _torch_module(torch_module)
         self._triton = _triton_module(triton_module)
-        self._check_device()
+        self.device_name, self.compute_capability = self._device_identity()
         stream_type = getattr(self._torch.cuda, "Stream", None)
         if not callable(stream_type):
             raise TritonRuntimeUnavailable("Torch CUDA Stream is unavailable")
@@ -452,22 +450,24 @@ class TorchCudaExecutionRuntime:
     def error_tensor(self) -> object:
         return self._error_tensor
 
-    def _check_device(self) -> None:
+    def _device_identity(self) -> tuple[str, tuple[int, int]]:
         cuda = getattr(self._torch, "cuda", None)
         if cuda is None or not bool(cuda.is_available()):
             raise TritonRuntimeUnavailable("CUDA is unavailable")
         count = int(cuda.device_count())
-        if count != 1:
+        if count < 1:
             raise TritonRuntimeUnavailable(
-                f"Triton runtime requires exactly one CUDA device at cuda:0; found {count}"
+                "Triton runtime requires at least one CUDA device so cuda:0 is available"
             )
         name = str(cuda.get_device_name(0))
-        capability = tuple(cuda.get_device_capability(0))
-        if name != CUDA_DEVICE_NAME or capability != CUDA_COMPUTE_CAPABILITY:
+        capability = tuple(int(item) for item in cuda.get_device_capability(0))
+        if not name.strip():
+            raise TritonRuntimeUnavailable("CUDA device cuda:0 has an empty name")
+        if len(capability) != 2 or capability[0] < 1 or capability[1] < 0:
             raise TritonRuntimeUnavailable(
-                "Triton runtime requires NVIDIA GeForce RTX 3070 Laptop GPU "
-                f"SM86 at cuda:0; found {name} SM{capability[0]}{capability[1]}"
+                f"CUDA device cuda:0 has invalid compute capability {capability!r}"
             )
+        return name, capability
 
     @contextmanager
     def _owned_stream(self) -> Iterator[None]:
@@ -955,9 +955,7 @@ class TorchCudaExecutionRuntime:
 
 
 __all__ = [
-    "CUDA_COMPUTE_CAPABILITY",
     "CUDA_DEVICE",
-    "CUDA_DEVICE_NAME",
     "GPU_DEVICE",
     "TorchCudaArena",
     "TorchCudaBuffer",

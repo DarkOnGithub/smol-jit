@@ -10,9 +10,8 @@ from references.models.qwen35.model import InferenceCache
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
-    or torch.cuda.device_count() < 1
-    or tuple(torch.cuda.get_device_capability(0)) != (8, 6),
-    reason="Qwen GPU tests require cuda:0 SM86",
+    or torch.cuda.device_count() < 1,
+    reason="Qwen GPU tests require CUDA at cuda:0",
 )
 
 
@@ -55,4 +54,3 @@ def test_gpu_fp16_matches_reference_and_preserves_proposal_state_dtypes() -> Non
         )
     finally:
         runner.close()
-

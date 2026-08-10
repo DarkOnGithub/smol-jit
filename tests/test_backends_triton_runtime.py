@@ -6,11 +6,8 @@ import numpy as np
 import pytest
 
 from backends.triton.runtime import (
-    CUDA_COMPUTE_CAPABILITY,
-    CUDA_DEVICE_NAME,
     TorchCudaBuffer,
     TorchCudaExecutionRuntime,
-    TritonRuntimeUnavailable,
     torch_dtype_to_engine,
 )
 from core import Tensor
@@ -50,17 +47,16 @@ def test_torch_dtype_map_is_explicit_including_bfloat16() -> None:
         torch_dtype_to_engine(torch.complex64)
 
 
-def test_runtime_rejects_non_target_device_or_capability(monkeypatch) -> None:
+def test_runtime_records_detected_device_identity() -> None:
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA device probing")
-    real_name = torch.cuda.get_device_name
-    monkeypatch.setattr(torch.cuda, "get_device_name", lambda index: "other GPU")
-    with pytest.raises(TritonRuntimeUnavailable, match="RTX 3070 Laptop GPU"):
-        TorchCudaExecutionRuntime(torch_module=torch, triton_module=object())
-    monkeypatch.setattr(torch.cuda, "get_device_name", real_name)
-    assert CUDA_DEVICE_NAME.endswith("GPU")
-    assert CUDA_COMPUTE_CAPABILITY == (8, 6)
+    runtime = TorchCudaExecutionRuntime(torch_module=torch, triton_module=object())
+    try:
+        assert runtime.device_name == torch.cuda.get_device_name(0)
+        assert runtime.compute_capability == tuple(torch.cuda.get_device_capability(0))
+    finally:
+        runtime.clear()
 
 
 @pytest.mark.skipif(

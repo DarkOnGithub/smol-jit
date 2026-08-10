@@ -2,9 +2,8 @@
 
 The harness is intentionally tiny and fixed-shape.  It compares every runner
 mode with the restored PyTorch reference, records both planned and actual
-replay staging, and validates the JSON before printing it.  CUDA evidence is
-hard-gated to the target SM86 device so a successful run cannot be mistaken
-for a portability claim.
+replay staging, and validates the JSON before printing it. The detected CUDA
+identity is recorded so evidence remains attributable to its environment.
 """
 
 from __future__ import annotations
@@ -319,8 +318,8 @@ def _target_environment() -> dict[str, object]:
     if not torch.cuda.is_available() or torch.cuda.device_count() < 1:
         raise RuntimeError("Qwen GPU evidence requires cuda:0")
     capability = tuple(int(item) for item in torch.cuda.get_device_capability(0))
-    if capability != (8, 6):
-        raise RuntimeError(f"Qwen GPU evidence requires SM86, got SM{capability}")
+    if len(capability) != 2:
+        raise RuntimeError(f"Qwen GPU evidence received invalid capability {capability!r}")
     return {
         "device": "cuda:0",
         "device_name": str(torch.cuda.get_device_name(0)),
@@ -744,8 +743,12 @@ def validate_record(record: dict[str, object]) -> None:
         else None
     )
     capability = environment.get("capability") if environment is not None else None
-    if not isinstance(capability, (tuple, list)) or tuple(capability) != (8, 6):
-        raise ValueError("evidence environment is not the required SM86 target")
+    if (
+        not isinstance(capability, (tuple, list))
+        or len(capability) != 2
+        or any(not isinstance(item, int) for item in capability)
+    ):
+        raise ValueError("evidence environment has an invalid CUDA capability")
     runs_value = record["runs"]
     expected_runs = {"cpu", "gpu_replay_off", "gpu_required", "gpu_profiled"}
     if not isinstance(runs_value, dict) or set(runs_value) != expected_runs:

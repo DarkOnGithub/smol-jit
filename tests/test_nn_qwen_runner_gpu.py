@@ -18,18 +18,15 @@ from nn.models.qwen_runner import _cuda_tensor
 from references.models.qwen35.model import InferenceCache
 
 
-def _require_sm86() -> None:
+def _require_cuda() -> None:
     if not torch.cuda.is_available() or torch.cuda.device_count() < 1:
         pytest.skip("Qwen GPU evidence requires CUDA cuda:0")
-    if tuple(torch.cuda.get_device_capability(0)) != (8, 6):
-        pytest.skip("Qwen GPU evidence requires SM86")
 
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
-    or torch.cuda.device_count() < 1
-    or tuple(torch.cuda.get_device_capability(0)) != (8, 6),
-    reason="Qwen GPU tests require cuda:0 SM86",
+    or torch.cuda.device_count() < 1,
+    reason="Qwen GPU tests require CUDA at cuda:0",
 )
 
 
@@ -108,7 +105,7 @@ def _assert_gpu_references_released(runner: Qwen35Runner) -> None:
 
 
 def test_gpu_off_required_profile_and_cpu_reference_parity() -> None:
-    _require_sm86()
+    _require_cuda()
     config = _config(["linear_attention", "full_attention", "linear_attention", "full_attention"])
     reference = _reference(config)
     cpu_model = Qwen35(config, cache_capacity=5)
