@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -78,6 +79,44 @@ def _synthetic_index_mod_kernel(
     kernel = RangeKernel(
         (loop,),
         divisor_inputs,
+        (output.node,),
+        (Store(output.node, (axis,), value),),
+    )
+    kernel.validate()
+    return kernel
+
+
+def _synthetic_float_math_kernel(
+    operation: str,
+    *,
+    source_dtype: Any = np.float32,
+    output_dtype: Any = np.float32,
+) -> RangeKernel:
+    factory = ExprFactory()
+    source = Tensor.input(
+        f"phase3a_{operation}_{np.dtype(source_dtype).name}",
+        (256,),
+        dtype=source_dtype,
+    )
+    output = Tensor.input(
+        f"phase3a_{operation}_output_{np.dtype(output_dtype).name}",
+        (256,),
+        dtype=output_dtype,
+    )
+    loop = Range(0, 256, RangeKind.LOOP)
+    axis = factory.axis(loop)
+    loaded = factory.load(source.node, (axis,), dtype=source_dtype)
+    if operation == "cast":
+        value = factory.cast(loaded, output_dtype)
+    elif operation == "div":
+        value = factory.div(loaded, factory.constant(2.0, dtype=source_dtype))
+    elif operation == "mod":
+        value = factory.mod(loaded, factory.constant(2.0, dtype=source_dtype))
+    else:  # pragma: no cover - test helper contract
+        raise AssertionError(operation)
+    kernel = RangeKernel(
+        (loop,),
+        (source.node,),
         (output.node,),
         (Store(output.node, (axis,), value),),
     )
@@ -328,6 +367,58 @@ def test_phase3a_value_and_shared_index_value_modulo_fallback() -> None:
     assert _phase3a_map_plan(shared_kernel) is None
 
 
+@pytest.mark.parametrize(
+    ("operation", "source_dtype", "output_dtype"),
+    [
+        ("cast", np.float16, np.float32),
+        ("cast", np.float32, np.float16),
+        ("div", np.float32, np.float32),
+    ],
+)
+def test_phase3a_float_casts_and_division_are_status_safe(
+    operation: str, source_dtype: Any, output_dtype: Any
+) -> None:
+    assert _phase3a_map_plan(
+        _synthetic_float_math_kernel(
+            operation, source_dtype=source_dtype, output_dtype=output_dtype
+        )
+    ) is not None
+
+
+@pytest.mark.parametrize(
+    ("operation", "source_dtype", "output_dtype"),
+    [
+        ("cast", np.float32, np.int32),
+        ("cast", np.int32, np.float32),
+        ("cast", np.int32, np.int64),
+        ("div", np.int32, np.int32),
+        ("mod", np.float32, np.float32),
+    ],
+)
+def test_phase3a_non_float_casts_and_division_or_modulo_fallback(
+    operation: str, source_dtype: Any, output_dtype: Any
+) -> None:
+    assert _phase3a_map_plan(
+        _synthetic_float_math_kernel(
+            operation, source_dtype=source_dtype, output_dtype=output_dtype
+        )
+    ) is None
+
+
+def test_phase3a_float_cast_shared_between_index_and_value_fallback() -> None:
+    factory = ExprFactory()
+    source = Tensor.input("phase3a_shared_float_cast", (256,), dtype=np.float32)
+    loop = Range(0, 256, RangeKind.LOOP)
+    axis = factory.axis(loop)
+    loaded = factory.load(source.node, (axis,), dtype=np.float32)
+    shared = factory.cast(loaded, np.float16)
+    roles: dict[int, set[str]] = {}
+    assert triton_schedule._map_expression_is_status_safe(shared, roles=roles)
+    assert not triton_schedule._map_expression_is_status_safe(
+        shared, role="index", roles=roles
+    )
+
+
 def test_phase3a_error_bounds_and_cast_remain_fallback() -> None:
     assert _phase3a_map_plan(_synthetic_index_mod_kernel(128, error_bounds=True)) is None
     cast_kernel = single_kernel(
@@ -393,11 +484,11 @@ def test_phase3a_actual_qwen_delta_targets_use_structural_identity_not_ids() -> 
     assert decay_source.grid == (16, 128)
     assert "for v_" not in history_source.source
     assert "for v_" not in decay_source.source
-    assert update_source.grid == (1,)
-    assert "range(0, 16" in update_source.source
-    assert "range(0, 128" in update_source.source
+    assert update_source.grid == (16, 128)
+    assert "for v_" not in update_source.source
+    assert "range(0, 16" not in update_source.source
     assert "_smol_floor_div" in update_source.source
-    assert "_smol_checked_cast" in update_source.source
+    assert "_smol_checked_cast(v_" not in update_source.source
 
 
 def test_tiny_gpu_gpt2_block_schedules_and_linearizes_all_kernels() -> None:

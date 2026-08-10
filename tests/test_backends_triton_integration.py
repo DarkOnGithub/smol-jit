@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any, cast
+
 import numpy as np
 import pytest
 from _schedule_kernel_helpers import schedule_one, single_kernel
@@ -37,6 +39,7 @@ from schedule.kernel.linear import (
     ValueType,
     linearize,
 )
+from schedule.kernel.scheduled import SerialSchedulePolicy
 
 
 def _target_cuda_available() -> bool:
@@ -278,6 +281,66 @@ def test_real_phase3a_history_select_copy_uses_multidimensional_grid() -> None:
     finally:
         executable.clear()
         runtime.clear()
+
+
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+def test_real_p58_like_serial_and_map_policies_are_bitwise_equal() -> None:
+    """GPU-only regression for the generalized pure-map p58 plan.
+
+    This deliberately remains a target-GPU test: the parent validation lane
+    owns its execution while compiler-policy tests run without CUDA here.
+    """
+    import torch
+
+    state = Tensor.input(
+        "triton_p58_like_state", (1, 16, 128, 128), dtype="float32", device="gpu"
+    )
+    expression = (
+        (state.cast(np.float16).cast(np.float32) / 2.0).exp()
+        + state * 0.25
+    )
+    schedule = create_schedule(expression, use_cache=False)
+    assert len(schedule.kernels) == 1
+    memory_plan = plan_memory(schedule)
+    values = torch.linspace(
+        -1.0,
+        1.0,
+        16 * 128 * 128,
+        device="cuda:0",
+        dtype=torch.float32,
+    ).reshape(1, 16, 128, 128)
+
+    def execute(policy: Any) -> tuple[Any, tuple[int, ...]]:
+        backend = TritonBackend(TritonOptions(replay="off"))
+        backend.schedule_policy = policy
+        compiled = compile_schedule(schedule, backend=backend)
+        plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+        runtime = TorchCudaExecutionRuntime(resource_type=type(compiled[0].resource))
+        executable = prepare(
+            plan,
+            schedule=schedule,
+            runtime=runtime,
+            memory_plan=memory_plan,
+            compiled=compiled,
+            backend=backend,
+            constants=(),
+        )
+        input_buffer = runtime.adapt_buffer(values, writable=False)
+        try:
+            result = cast(Any, executable.run((input_buffer,))[0]).tensor
+            runtime.synchronize()
+            output = result.detach().clone()
+            torch.cuda.synchronize()
+            return output, tuple(cast(Any, compiled[0].resource).grid)
+        finally:
+            executable.clear()
+            runtime.clear()
+
+    serial, serial_grid = execute(SerialSchedulePolicy())
+    mapped, mapped_grid = execute(TritonSchedulePolicy(block_size=128))
+    assert serial_grid == (1,)
+    assert mapped_grid == (16, 128)
+    assert torch.equal(serial, mapped)
 
 
 @pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")

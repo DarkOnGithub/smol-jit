@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from numbers import Integral
 from typing import Literal
 
+from core.tensor.dtypes import is_float_dtype
 from schedule.fusion.ir import (
     BoundsPolicy,
     Expr,
@@ -132,18 +133,38 @@ def _map_expression_is_status_safe(
         value_roles = seen_roles.setdefault(identity, set())
         if current_role in value_roles:
             return True
+        if value_roles and value.op in {ExprOp.CAST, ExprOp.DIV, ExprOp.MOD}:
+            # A node shared by an address expression and a value expression
+            # has ambiguous status/laziness provenance.  Do not let the
+            # broader floating-point allowlist make that boundary parallel.
+            return False
         value_roles.add(current_role)
 
-        if value.op in {ExprOp.CAST, ExprOp.REDUCE, ExprOp.ARG_REDUCE}:
+        if value.op in {ExprOp.REDUCE, ExprOp.ARG_REDUCE}:
             return False
-        if value.op in {ExprOp.DIV, ExprOp.MOD} and (
-            current_role != "index"
-            or len(value.inputs) != 2
-            or value.dtype.kind not in {"i", "u"}
-            or value.inputs[0].dtype.kind not in {"i", "u"}
-            or not _positive_integer_constant(value.inputs[1])
+        if value.op is ExprOp.CAST and (
+            len(value.inputs) != 1
+            or not is_float_dtype(value.dtype)
+            or not is_float_dtype(value.inputs[0].dtype)
         ):
             return False
+        if value.op in {ExprOp.DIV, ExprOp.MOD}:
+            if current_role == "index":
+                if (
+                    len(value.inputs) != 2
+                    or value.dtype.kind not in {"i", "u"}
+                    or value.inputs[0].dtype.kind not in {"i", "u"}
+                    or not _positive_integer_constant(value.inputs[1])
+                ):
+                    return False
+            elif not (
+                value.op is ExprOp.DIV
+                and len(value.inputs) == 2
+                and is_float_dtype(value.dtype)
+                and is_float_dtype(value.inputs[0].dtype)
+                and is_float_dtype(value.inputs[1].dtype)
+            ):
+                return False
         if value.op is ExprOp.LOAD and isinstance(value.arg, Load):
             if any(check.policy is BoundsPolicy.ERROR for check in value.arg.bounds_checks):
                 return False
