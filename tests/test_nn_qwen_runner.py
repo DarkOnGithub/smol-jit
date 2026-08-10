@@ -89,6 +89,33 @@ def _snapshot(runner: Qwen35Runner) -> tuple[tuple[np.ndarray, ...], ...]:
     )
 
 
+def _bare_runner_for_close(runtime: object, *, owns_runtime: bool) -> Qwen35Runner:
+    runner = object.__new__(Qwen35Runner)
+    runner._closed = False
+    runner._owns_runtime = owns_runtime
+    runner.runtime = runtime
+    runner.device = "cpu"
+    runner.embed_executable = None
+    runner.full_executables = ()
+    runner.delta_executables = ()
+    runner.head_executable = None
+    runner._full_program_set = None
+    runner._delta_program_set = None
+    return runner
+
+
+def _bare_runner_for_preflight(
+    config: Qwen35Config, *, cache_capacity: int
+) -> Qwen35Runner:
+    runner = object.__new__(Qwen35Runner)
+    runner._closed = False
+    runner._poisoned = False
+    runner.config = config
+    runner.cache_capacity = cache_capacity
+    runner._position = 0
+    return runner
+
+
 def _reference_step(
     reference: Qwen3_5, cache: InferenceCache, token: int
 ) -> np.ndarray:
@@ -179,32 +206,36 @@ def test_runner_replay_profile_and_shared_alternating_arenas() -> None:
         runner.close()
 
 
-@pytest.mark.parametrize("role", ["embed", "linear", "full", "head"])
-def test_runner_graph_failures_preserve_all_state(role: str) -> None:
+def test_runner_graph_failures_preserve_all_state() -> None:
     model = Qwen35(_config(), cache_capacity=5)
     runner = Qwen35Runner(model, replay="off")
-    before = _snapshot(runner)
     try:
-        if role == "embed":
-            target: Any = runner.embed_executable
-        elif role == "linear":
-            target = runner.delta_executables[0]
-        elif role == "full":
-            target = runner.full_executables[0]
-        else:
-            target = runner.head_executable
-        assert target is not None
-        target_any = cast(Any, target)
-        original = target_any.run
-        target_any.run = lambda bindings: (_ for _ in ()).throw(RuntimeError(role))
-        with pytest.raises(RuntimeError, match=role):
-            runner.step(2)
-        target_any.run = original
-        assert runner.position == 0
-        after = _snapshot(runner)
-        for before_group, after_group in zip(before, after, strict=True):
-            for before_value, after_value in zip(before_group, after_group, strict=True):
-                np.testing.assert_array_equal(before_value, after_value)
+        for role in ("embed", "linear", "full", "head"):
+            before = _snapshot(runner)
+            before_position = runner.position
+            if role == "embed":
+                target: Any = runner.embed_executable
+            elif role == "linear":
+                target = runner.delta_executables[0]
+            elif role == "full":
+                target = runner.full_executables[0]
+            else:
+                target = runner.head_executable
+            assert target is not None
+            target_any = cast(Any, target)
+            original = target_any.run
+            target_any.run = lambda _bindings, failure=role: (
+                _ for _ in ()
+            ).throw(RuntimeError(failure))
+            try:
+                with pytest.raises(RuntimeError, match=role):
+                    runner.step(2)
+            finally:
+                target_any.run = original
+            assert runner.position == before_position
+            for before_group, after_group in zip(before, _snapshot(runner), strict=True):
+                for before_value, after_value in zip(before_group, after_group, strict=True):
+                    np.testing.assert_array_equal(before_value, after_value)
     finally:
         runner.close()
 
@@ -274,47 +305,35 @@ def test_runner_commit_failure_poisoned_after_partial_persistent_copy(
 
 
 def test_borrowed_runtime_close_never_calls_runtime_clear() -> None:
-    from backends.c import CBackend, CExecutionRuntime, COptions, discover_clang
+    class FakeRuntime:
+        clear_calls = 0
 
-    runtime = CExecutionRuntime()
-    backend = CBackend(COptions(clang_path=discover_clang(), replay="off"))
-    calls = 0
-    runtime_any = cast(Any, runtime)
-    original_clear = getattr(runtime_any, "clear", lambda: None)
+        def clear(self) -> None:
+            self.clear_calls += 1
 
-    def counted_clear() -> None:
-        nonlocal calls
-        calls += 1
-        original_clear()
-
-    runtime_any.clear = counted_clear
-    runner = Qwen35Runner(
-        Qwen35(_config(), cache_capacity=5),
-        backend=backend,
-        runtime=runtime,
-        replay="off",
-    )
+    runtime = FakeRuntime()
+    runner = _bare_runner_for_close(runtime, owns_runtime=False)
     runner.close()
-    assert calls == 0
+    assert runtime.clear_calls == 0
 
 
 def test_owned_runtime_close_reports_clear_failure() -> None:
-    runner = Qwen35Runner(Qwen35(_config(), cache_capacity=5), replay="off")
-    cast(Any, runner.runtime).clear = lambda: (_ for _ in ()).throw(
-        RuntimeError("owned close failure")
-    )
+    class FakeRuntime:
+        def clear(self) -> None:
+            raise RuntimeError("owned close failure")
+
+    runtime = FakeRuntime()
+    runner = _bare_runner_for_close(runtime, owns_runtime=True)
     with pytest.raises(RuntimeError, match="owned close failure"):
         runner.close()
+    assert runner._closed
 
 
-@pytest.mark.parametrize("bad_stop", [[1.5], ["1"], [True]])
-def test_runner_rejects_non_integer_stop_tokens(bad_stop: list[object]) -> None:
-    runner = Qwen35Runner(Qwen35(_config(), cache_capacity=5), replay="off")
-    try:
+def test_runner_rejects_non_integer_stop_tokens() -> None:
+    runner = object.__new__(Qwen35Runner)
+    for bad_stop in ([1.5], ["1"], [True]):
         with pytest.raises(TypeError, match="stop_tokens"):
             runner.generate([1], max_new_tokens=1, stop_tokens=cast(Any, bad_stop))
-    finally:
-        runner.close()
 
 
 @pytest.mark.parametrize(
@@ -473,35 +492,45 @@ def test_runner_reset_capacity_stop_token_and_lifecycle(monkeypatch: pytest.Monk
 
 def test_runner_from_pretrained_delegates_strict_loader(monkeypatch: pytest.MonkeyPatch) -> None:
     model = Qwen35(_config(), cache_capacity=5)
-    called: dict[str, object] = {}
+    loader_called: dict[str, object] = {}
+    constructor_called: dict[str, object] = {}
 
     def fake_loader(checkpoint: str, **kwargs: object) -> Qwen35:
-        called["checkpoint"] = checkpoint
-        called.update(kwargs)
+        loader_called["checkpoint"] = checkpoint
+        loader_called.update(kwargs)
         return model
 
+    def fake_init(self: Qwen35Runner, loaded_model: Qwen35, **kwargs: object) -> None:
+        constructor_called["model"] = loaded_model
+        constructor_called.update(kwargs)
+
     monkeypatch.setattr(qwen_runner, "load_qwen_pretrained", fake_loader)
+    monkeypatch.setattr(Qwen35Runner, "__init__", fake_init)
     runner = Qwen35Runner.from_pretrained("tiny-id", cache_capacity=5, replay="off")
-    try:
-        assert called == {
-            "checkpoint": "tiny-id",
-            "cache_capacity": 5,
-            "dtype": np.float32,
-            "device": "cpu",
-        }
-    finally:
-        runner.close()
+    assert isinstance(runner, Qwen35Runner)
+    assert loader_called == {
+        "checkpoint": "tiny-id",
+        "cache_capacity": 5,
+        "dtype": np.float32,
+        "device": "cpu",
+    }
+    assert constructor_called == {
+        "model": model,
+        "max_complexity": 100,
+        "replay": "off",
+        "device": "cpu",
+        "backend": None,
+        "runtime": None,
+        "triton_options": None,
+    }
 
 
 def test_runner_rejects_non_cpu_and_bad_inputs() -> None:
     model = Qwen35(_config(), cache_capacity=3)
     with pytest.raises(ValueError, match="device"):
         Qwen35Runner(model, device="gpu")
-    runner = Qwen35Runner(model, replay="off")
-    try:
-        with pytest.raises(ValueError, match="integer"):
-            runner.step(cast(Any, 1.5))
-        with pytest.raises(ValueError, match="capacity"):
-            runner.prefill([1, 2, 3, 4])
-    finally:
-        runner.close()
+    runner = _bare_runner_for_preflight(model.config, cache_capacity=3)
+    with pytest.raises(ValueError, match="integer"):
+        runner.step(cast(Any, 1.5))
+    with pytest.raises(ValueError, match="capacity"):
+        runner.prefill([1, 2, 3, 4])
