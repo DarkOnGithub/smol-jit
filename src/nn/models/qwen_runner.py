@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from numbers import Integral
@@ -38,6 +38,7 @@ from ._runner_core import (
     _replace_parameter_inputs,
     _sample_validated_logits,
     _validate_sampling_options,
+    _validate_token_callback,
     _validated_logits,
 )
 from ._runner_core import (
@@ -1667,7 +1668,9 @@ class Qwen35Runner:
         top_k: int | None = None,
         rng: np.random.Generator | None = None,
         stop_tokens: Sequence[int] | None = None,
+        on_token: Callable[[int], None] | None = None,
     ) -> np.ndarray:
+        on_token = _validate_token_callback(on_token)
         if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int):
             raise TypeError("max_new_tokens must be a non-negative integer")
         if max_new_tokens < 0:
@@ -1701,6 +1704,8 @@ class Qwen35Runner:
                     rng=rng_value,
                 )
                 generated.append(token)
+                if on_token is not None:
+                    on_token(token)
                 if token in stops:
                     break
                 logits = self.step(token)

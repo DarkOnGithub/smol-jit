@@ -386,6 +386,43 @@ def test_generate_preflights_total_capacity_and_steps_final_sample() -> None:
     runner.close()
 
 
+def test_generate_streams_each_sample_before_step_and_preserves_return() -> None:
+    runner = _fake_runner()
+    events: list[tuple[str, int, int]] = []
+    generated = runner.generate(
+        [1],
+        max_new_tokens=2,
+        on_token=lambda token: events.append(("callback", token, runner.position)),
+    )
+    assert generated.tolist() == [1, 31, 31]
+    assert events == [("callback", 31, 1), ("callback", 31, 2)]
+    assert runner.position == 3
+
+    runner.reset()
+    before = _runner_state(runner)
+    with pytest.raises(TypeError, match="on_token"):
+        runner.generate([1], max_new_tokens=1, on_token=cast(Any, object()))
+    _assert_runner_state_unchanged(runner, before)
+
+    callbacks: list[int] = []
+    generated = runner.generate([1], max_new_tokens=0, on_token=callbacks.append)
+    assert generated.tolist() == [1]
+    assert callbacks == []
+    runner.close()
+
+
+def test_generate_callback_errors_propagate_before_generated_step() -> None:
+    runner = _fake_runner()
+    with pytest.raises(RuntimeError, match="stream failed"):
+        runner.generate(
+            [1],
+            max_new_tokens=1,
+            on_token=lambda _token: (_ for _ in ()).throw(RuntimeError("stream failed")),
+        )
+    assert runner.position == 1
+    runner.close()
+
+
 def _reference_step(model: GPT, token: int, position: int, keys: list[np.ndarray], values: list[np.ndarray]) -> np.ndarray:
     state = model.state_dict()
 

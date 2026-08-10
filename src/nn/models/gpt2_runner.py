@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from numbers import Integral
@@ -36,6 +36,7 @@ from ._runner_core import (
     _sample_validated_logits,
     _torch_dtype_for_engine,
     _validate_sampling_options,
+    _validate_token_callback,
     _validated_logits,
     sample_logits,
 )
@@ -1127,7 +1128,9 @@ class GPT2Runner:
         temperature: float = 0.0,
         top_k: int | None = None,
         rng: np.random.Generator | None = None,
+        on_token: Callable[[int], None] | None = None,
     ) -> np.ndarray:
+        on_token = _validate_token_callback(on_token)
         if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int) or max_new_tokens < 0:
             raise ValueError("max_new_tokens must be a non-negative integer")
         temperature_value, top_k_value, rng_value = _validate_sampling_options(
@@ -1147,6 +1150,8 @@ class GPT2Runner:
                 rng=rng_value,
             )
             generated.append(token)
+            if on_token is not None:
+                on_token(token)
             logits = self.step(token)
             progress("gpt2.generation.decode", index, max_new_tokens)
         return np.concatenate((prompt, np.asarray(generated, dtype=np.int64)))
@@ -1159,6 +1164,7 @@ class GPT2Runner:
         temperature: float = 0.0,
         top_k: int | None = None,
         rng: np.random.Generator | None = None,
+        on_token: Callable[[int], None] | None = None,
     ) -> np.ndarray:
         with stage("gpt2.generation", max_new_tokens=max_new_tokens):
             return self._generate(
@@ -1167,6 +1173,7 @@ class GPT2Runner:
                 temperature=temperature,
                 top_k=top_k,
                 rng=rng,
+                on_token=on_token,
             )
 
     def close(self) -> None:

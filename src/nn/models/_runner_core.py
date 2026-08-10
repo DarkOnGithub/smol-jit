@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from numbers import Integral, Real
@@ -45,6 +45,14 @@ def _validate_sampling_options(
     if rng is not None and not isinstance(rng, np.random.Generator):
         raise TypeError("rng must be a NumPy Generator or None")
     return temperature_value, None if top_k is None else int(top_k), rng
+
+
+def _validate_token_callback(
+    on_token: Callable[[int], None] | None,
+) -> Callable[[int], None] | None:
+    if on_token is not None and not callable(on_token):
+        raise TypeError("on_token must be callable or None")
+    return on_token
 
 
 def _validated_logits(logits: np.ndarray) -> np.ndarray:

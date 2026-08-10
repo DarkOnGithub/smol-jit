@@ -476,12 +476,29 @@ def test_runner_reset_capacity_stop_token_and_lifecycle(monkeypatch: pytest.Monk
         second = runner.step(1)
         np.testing.assert_array_equal(first, second)
         runner.reset()
-        monkeypatch.setattr(qwen_runner, "_sample_validated_logits", lambda *args, **kwargs: 5)
-        generated = runner.generate([1], max_new_tokens=2, stop_tokens=[5])
-        assert generated.tolist() == [1, 5]
-        assert runner.position == 1
+        samples = iter((5, 6))
+        monkeypatch.setattr(
+            qwen_runner,
+            "_sample_validated_logits",
+            lambda *args, **kwargs: next(samples),
+        )
+        callbacks: list[tuple[int, int]] = []
+        generated = runner.generate(
+            [1],
+            max_new_tokens=2,
+            stop_tokens=[6],
+            on_token=lambda token: callbacks.append((token, runner.position)),
+        )
+        assert generated.tolist() == [1, 5, 6]
+        assert callbacks == [(5, 1), (6, 2)]
+        assert runner.position == 2
         with pytest.raises(ValueError, match="capacity"):
             runner.prefill([1, 2, 3])
+        runner.reset()
+        before = runner.position
+        with pytest.raises(TypeError, match="on_token"):
+            runner.generate([1], max_new_tokens=1, on_token=cast(Any, object()))
+        assert runner.position == before
         with pytest.raises(ValueError, match=r"\[0, 24\)"):
             runner.step(24)
     finally:

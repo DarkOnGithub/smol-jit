@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 from collections import UserDict
+from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
@@ -99,6 +100,9 @@ def test_qwen_dispatch_passes_runner_options_and_decodes_generated_ids(
         def generate(self, prompt_ids: np.ndarray, **kwargs: object) -> np.ndarray:
             calls["prompt"] = prompt_ids
             calls["generate"] = kwargs
+            callback = cast(Callable[[int], None], kwargs["on_token"])
+            assert callable(callback)
+            callback(12)
             return np.asarray([10, 11, 12], dtype=np.int64)
 
         def close(self) -> None:
@@ -151,10 +155,16 @@ def test_qwen_dispatch_passes_runner_options_and_decodes_generated_ids(
     assert generation["stop_tokens"] == [20, 21, 22]
     assert isinstance(generation["rng"], np.random.Generator)
     assert calls["closed"] is True
-    assert capsys.readouterr().out.splitlines()[0] == "answer"
+    output = capsys.readouterr().out
+    assert output.splitlines()[0] == "answer"
+    assert output.count("answer") == 1
+    assert output.index("answer") < output.index("Generated")
 
 
-def test_gpt2_dispatch_remains_the_existing_path(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_gpt2_dispatch_remains_the_existing_path(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from nn import models
 
     calls: dict[str, object] = {}
@@ -173,6 +183,9 @@ def test_gpt2_dispatch_remains_the_existing_path(monkeypatch: pytest.MonkeyPatch
 
         def generate(self, prompt_ids: list[int], **kwargs: object) -> np.ndarray:
             calls["generation"] = (prompt_ids, kwargs)
+            callback = cast(Callable[[int], None], kwargs["on_token"])
+            assert callable(callback)
+            callback(3)
             return np.asarray([1, 2, 3], dtype=np.int64)
 
         def close(self) -> None:
@@ -189,3 +202,72 @@ def test_gpt2_dispatch_remains_the_existing_path(monkeypatch: pytest.MonkeyPatch
     assert runner_call[1] == {"max_complexity": 100, "replay": "auto", "device": "cpu"}
     assert calls["decoded"] == [3]
     assert calls["closed"] is True
+    output = capsys.readouterr().out
+    assert output.count("gpt") == 1
+    assert output.index("gpt") < output.index("Compiled")
+
+
+def test_gpt_cli_prints_newline_for_zero_generated_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from nn import models
+
+    class Tokenizer:
+        def __call__(self, _prompt: str, **_kwargs: object) -> dict[str, list[int]]:
+            return {"input_ids": [1]}
+
+        def decode(self, values: list[int], **_kwargs: object) -> str:
+            assert values == []
+            return ""
+
+    class FakeRunner:
+        def __init__(self, _model: object, **_kwargs: object) -> None:
+            pass
+
+        def generate(self, prompt_ids: list[int], **kwargs: object) -> np.ndarray:
+            assert kwargs["max_new_tokens"] == 0
+            callback = kwargs["on_token"]
+            assert callable(callback)
+            return np.asarray(prompt_ids, dtype=np.int64)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(models, "load_gpt2_pretrained", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(models, "GPT2Runner", FakeRunner)
+    monkeypatch.setattr(cli, "load_tokenizer", lambda *_args, **_kwargs: Tokenizer())
+    args = build_parser().parse_args(["--max-new-tokens", "0", "--no-progress"])
+
+    assert cli.run(args) == 0
+    output = capsys.readouterr().out
+    assert output.startswith("\nCompiled 3 GPT-2 graph artifacts")
+
+
+def test_stream_token_callback_recovers_from_empty_decode_and_emits_suffixes(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class Tokenizer:
+        def __init__(self) -> None:
+            self.calls: list[tuple[list[int], dict[str, object]]] = []
+            self.fragments = ["", "visible", "visible text"]
+
+        def decode(self, values: list[int], **kwargs: object) -> str:
+            self.calls.append((values, kwargs))
+            return self.fragments[len(self.calls) - 1]
+
+    tokenizer = Tokenizer()
+    callback = cli._stream_token_callback(tokenizer)
+    callback(3)
+    callback(4)
+    callback(5)
+
+    assert capsys.readouterr().out == "visible text"
+    assert [values for values, _kwargs in tokenizer.calls] == [[3], [3, 4], [3, 4, 5]]
+    assert all(
+        kwargs == {
+            "skip_special_tokens": True,
+            "clean_up_tokenization_spaces": False,
+        }
+        for _values, kwargs in tokenizer.calls
+    )

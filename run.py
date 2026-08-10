@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from numbers import Integral
 from pathlib import Path
 from typing import Any
@@ -216,6 +216,27 @@ def qwen_stop_tokens(tokenizer: Any) -> list[int]:
     return stop_tokens
 
 
+def _stream_token_callback(tokenizer: Any) -> Callable[[int], None]:
+    generated_ids: list[int] = []
+    emitted = ""
+
+    def on_token(token_id: int) -> None:
+        nonlocal emitted
+        generated_ids.append(int(token_id))
+        decoded = tokenizer.decode(
+            generated_ids.copy(),
+            skip_special_tokens=True,
+            clean_up_tokenization_spaces=False,
+        )
+        if decoded.startswith(emitted):
+            suffix = decoded[len(emitted) :]
+            if suffix:
+                print(suffix, end="", flush=True)
+                emitted = decoded
+
+    return on_token
+
+
 def _run_qwen(args: argparse.Namespace, checkpoint: str, dtype: object) -> int:
     import numpy as np
 
@@ -234,6 +255,7 @@ def _run_qwen(args: argparse.Namespace, checkpoint: str, dtype: object) -> int:
         tokenizer = load_tokenizer(checkpoint, trust_remote_code=True)
         prompt_ids = encode_qwen_prompt(tokenizer, args.prompt)
         rng = np.random.default_rng(args.seed) if args.seed is not None else None
+        on_token = _stream_token_callback(tokenizer)
         generation_started = time.perf_counter()
         with stage("run.generation"):
             generated = runner.generate(
@@ -243,10 +265,11 @@ def _run_qwen(args: argparse.Namespace, checkpoint: str, dtype: object) -> int:
                 top_k=args.top_k,
                 rng=rng,
                 stop_tokens=qwen_stop_tokens(tokenizer),
+                on_token=on_token,
             )
         generation_seconds = time.perf_counter() - generation_started
         generated_ids = np.asarray(generated).reshape(-1)[len(prompt_ids) :]
-        print(tokenizer.decode(generated_ids.tolist(), skip_special_tokens=True))
+        print()
         generated_count = len(generated_ids)
         rate = generated_count / generation_seconds if generation_seconds else 0.0
         print(
@@ -294,6 +317,7 @@ def _run(args: argparse.Namespace) -> int:
         tokenizer = load_tokenizer(checkpoint)
         prompt_ids = encode_prompt(tokenizer, args.prompt)
         rng = np.random.default_rng(args.seed) if args.seed is not None else None
+        on_token = _stream_token_callback(tokenizer)
         generation_started = time.perf_counter()
         with stage("run.generation"):
             generated = runner.generate(
@@ -302,10 +326,11 @@ def _run(args: argparse.Namespace) -> int:
                 temperature=args.temperature,
                 top_k=args.top_k,
                 rng=rng,
+                on_token=on_token,
             )
         generation_seconds = time.perf_counter() - generation_started
         output_ids = generated[len(prompt_ids) :].tolist()
-        print(tokenizer.decode(output_ids, skip_special_tokens=True))
+        print()
         generated_count = len(output_ids)
         rate = generated_count / generation_seconds if generation_seconds else 0.0
         print(f"Compiled 3 GPT-2 graph artifacts in {compile_seconds:.2f}s")
