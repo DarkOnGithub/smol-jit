@@ -707,13 +707,19 @@ class TorchCudaExecutionRuntime:
         return config
 
     def allocate_replay_staging(self, dtype: object, nbytes: int) -> object:
-        """Allocate one stable flat input staging tensor outside capture."""
+        """Allocate a zeroed flat input staging tensor outside capture.
+
+        Replay construction warms every kernel before the first real input is
+        copied into these buffers.  Zero is a valid deterministic placeholder
+        for that warmup; uninitialized integer staging values can otherwise be
+        interpreted as token, position, or cache indices and fault the GPU.
+        """
         engine_dtype = np.dtype(dtype)
         if type(nbytes) is not int or nbytes < 0 or nbytes % engine_dtype.itemsize:
             raise ValueError("replay staging byte size is not aligned to its dtype")
         torch_dtype = _engine_dtype_to_torch(engine_dtype, self._torch)
         with self._owned_stream():
-            return self._torch.empty(
+            return self._torch.zeros(
                 (nbytes // engine_dtype.itemsize,),
                 dtype=torch_dtype,
                 device=CUDA_DEVICE,

@@ -62,6 +62,22 @@ def test_runtime_records_detected_device_identity() -> None:
 @pytest.mark.skipif(
     not __import__("torch").cuda.is_available(), reason="requires CUDA"
 )
+def test_replay_staging_is_zero_initialized_before_warmup() -> None:
+    import torch
+
+    runtime = TorchCudaExecutionRuntime(triton_module=object())
+    try:
+        integer_staging = runtime.allocate_replay_staging(np.dtype("int64"), 8)
+        float_staging = runtime.allocate_replay_staging(np.dtype("float16"), 16)
+        assert torch.count_nonzero(integer_staging).item() == 0
+        assert torch.count_nonzero(float_staging).item() == 0
+    finally:
+        runtime.clear()
+
+
+@pytest.mark.skipif(
+    not __import__("torch").cuda.is_available(), reason="requires CUDA"
+)
 def test_arena_typed_view_copy_and_alignment() -> None:
     import torch
 

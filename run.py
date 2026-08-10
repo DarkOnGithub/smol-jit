@@ -447,6 +447,16 @@ def _stream_token_callback(tokenizer: Any) -> Callable[[int], None]:
     return on_token
 
 
+def _close_runner(runner: object, primary_error: BaseException | None) -> None:
+    """Close a runner without replacing an active inference failure."""
+    try:
+        runner.close()  # type: ignore[attr-defined]
+    except Exception as cleanup_error:
+        if primary_error is None:
+            raise
+        primary_error.add_note(f"Runner cleanup also failed: {cleanup_error}")
+
+
 def _run_qwen(
     args: argparse.Namespace,
     checkpoint: str,
@@ -472,6 +482,7 @@ def _run_qwen(
         device=args.device,
     )
     compile_seconds = time.perf_counter() - compile_started
+    primary_error: BaseException | None = None
     try:
         tokenizer = load_tokenizer(checkpoint, trust_remote_code=True)
         prompt_ids = encode_qwen_prompt(tokenizer, args.prompt)
@@ -504,8 +515,11 @@ def _run_qwen(
             f"Generated {generated_count} tokens in {generation_seconds:.2f}s "
             f"({rate:.1f} tok/s)"
         )
+    except BaseException as error:
+        primary_error = error
+        raise
     finally:
-        runner.close()
+        _close_runner(runner, primary_error)
     return 0
 
 
@@ -541,6 +555,7 @@ def _run(args: argparse.Namespace, observer: StderrObserver) -> int:
         device=args.device,
     )
     compile_seconds = time.perf_counter() - compile_started
+    primary_error: BaseException | None = None
     try:
         tokenizer = load_tokenizer(checkpoint)
         prompt_ids = encode_prompt(tokenizer, args.prompt)
@@ -572,8 +587,11 @@ def _run(args: argparse.Namespace, observer: StderrObserver) -> int:
             f"Generated {generated_count} tokens in {generation_seconds:.2f}s "
             f"({rate:.1f} tok/s)"
         )
+    except BaseException as error:
+        primary_error = error
+        raise
     finally:
-        runner.close()
+        _close_runner(runner, primary_error)
     return 0
 
 
