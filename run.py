@@ -1,4 +1,4 @@
-"""Thin current-API command-line entrypoint for the C/Triton GPT-2 runner."""
+"""Thin current-API command-line entrypoint for the C/Triton model runners."""
 
 from __future__ import annotations
 
@@ -7,12 +7,30 @@ import json
 import sys
 import time
 from collections.abc import Sequence
+from numbers import Integral
 from pathlib import Path
+from typing import Any
 
 _ROOT = Path(__file__).resolve().parent
 if str(_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_ROOT / "src"))
-from observability import observer_scope, stage
+
+from observability import observer_scope, stage  # isort: skip
+
+
+DEFAULT_CHECKPOINTS = {
+    "gpt2": "gpt2",
+    "qwen35": "Qwen/Qwen3.5-0.8B",
+}
+
+# These are the IDs used by the reference Qwen3.5 tokenizer/model.  Keeping
+# them as fallbacks makes stopping deterministic when a tokenizer does not
+# expose all of its special-token vocabulary entries.
+QWEN_STOP_TOKEN_FALLBACKS = {
+    "<|im_end|>": 248046,
+    "<|im_start|>": 248045,
+    "<|endoftext|>": 248044,
+}
 
 
 class StderrObserver:
@@ -42,14 +60,14 @@ class StderrObserver:
             self._write(f"progress {name} {completed}/{total}")
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Run a prompt through the current GPT-2 runner.")
-    parser.add_argument("--model", choices=("gpt2",), default="gpt2", help="model family")
+    parser = argparse.ArgumentParser(description="Run a prompt through the current model runner.")
+    parser.add_argument("--model", choices=("gpt2", "qwen35"), default="gpt2", help="model family")
     parser.add_argument(
         "--checkpoint",
         "--model-id",
         dest="checkpoint",
-        default="gpt2",
-        help="local GPT-2 checkpoint directory or Hugging Face model ID",
+        default=None,
+        help="local checkpoint directory or Hugging Face model ID",
     )
     parser.add_argument("--prompt", default="Hello", help="plain text prompt")
     parser.add_argument("--max-new-tokens", type=int, default=32)
@@ -60,6 +78,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-complexity", type=int, default=100)
     parser.add_argument("--replay", choices=("auto", "off", "required"), default="auto")
     parser.add_argument("--device", choices=("cpu", "gpu"), default="cpu")
+    parser.add_argument("--cache-capacity", type=int, default=1024)
     parser.add_argument(
         "--no-progress",
         action="store_true",
@@ -68,7 +87,14 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _load_tokenizer(checkpoint: str):
+def resolve_checkpoint(model: str, checkpoint: str | None) -> str:
+    """Return an explicit checkpoint or the default for ``model``."""
+    if checkpoint is not None:
+        return checkpoint
+    return DEFAULT_CHECKPOINTS[model]
+
+
+def _load_tokenizer(checkpoint: str, *, trust_remote_code: bool = False):
     """Load the tokenizer only after CLI parsing and model selection."""
     try:
         from transformers import AutoTokenizer
@@ -77,17 +103,21 @@ def _load_tokenizer(checkpoint: str):
             "tokenization requires optional dependency 'transformers'"
         ) from error
     try:
+        if trust_remote_code:
+            return AutoTokenizer.from_pretrained(checkpoint, trust_remote_code=True)
         return AutoTokenizer.from_pretrained(checkpoint)
     except Exception as error:
         raise RuntimeError(f"could not load tokenizer {checkpoint!r}") from error
 
 
-def load_tokenizer(checkpoint: str):
+def load_tokenizer(checkpoint: str, *, trust_remote_code: bool = False):
     with stage("run.tokenizer_load"):
+        if trust_remote_code:
+            return _load_tokenizer(checkpoint, trust_remote_code=True)
         return _load_tokenizer(checkpoint)
 
 
-def encode_prompt(tokenizer: object, prompt: str) -> list[int]:
+def encode_prompt(tokenizer: Any, prompt: str) -> list[int]:
     try:
         encoded = tokenizer(prompt, add_special_tokens=False)  # type: ignore[operator]
         values = encoded["input_ids"]  # type: ignore[index]
@@ -103,10 +133,133 @@ def encode_prompt(tokenizer: object, prompt: str) -> list[int]:
     return result
 
 
-def _run(args: argparse.Namespace) -> int:
+def _normalize_qwen_prompt_ids(encoded: Any):
+    """Normalize chat-template output to one non-empty int64 sequence."""
     import numpy as np
 
-    from nn.models import GPT2Runner, load_gpt2_pretrained
+    if isinstance(encoded, dict):
+        try:
+            encoded = encoded["input_ids"]
+        except KeyError as error:
+            raise RuntimeError("Qwen chat template did not return input_ids") from error
+
+    # Avoid requiring torch just to handle a tensor returned by transformers.
+    detach = getattr(encoded, "detach", None)
+    if callable(detach):
+        encoded = detach()
+    cpu = getattr(encoded, "cpu", None)
+    if callable(cpu):
+        encoded = cpu()
+    as_numpy = getattr(encoded, "numpy", None)
+    if callable(as_numpy):
+        encoded = as_numpy()
+
+    try:
+        values = np.asarray(encoded, dtype=np.int64)
+    except (TypeError, ValueError) as error:
+        raise RuntimeError("Qwen chat template returned invalid input IDs") from error
+    if values.ndim == 2:
+        if values.shape[0] != 1:
+            raise ValueError("Qwen chat template must return one prompt sequence")
+        values = values[0]
+    if values.ndim != 1:
+        raise ValueError("Qwen chat template must return rank-1 input IDs")
+    if values.size == 0:
+        raise ValueError("prompt produced no token IDs")
+    return np.asarray(values, dtype=np.int64)
+
+
+def encode_qwen_prompt(tokenizer: Any, prompt: str):
+    """Encode a user message using the tokenizer's Qwen chat template."""
+    apply_chat_template = getattr(tokenizer, "apply_chat_template", None)
+    if not callable(apply_chat_template):
+        raise RuntimeError(  # noqa: TRY004 - surfaced as a CLI configuration error
+            "Qwen tokenizer does not provide apply_chat_template"
+        )
+    messages = [{"role": "user", "content": prompt}]
+    try:
+        encoded = apply_chat_template(
+            messages,
+            tokenize=True,
+            add_generation_prompt=True,
+            enable_thinking=False,
+            return_tensors="pt",
+        )
+    except TypeError:
+        encoded = apply_chat_template(
+            messages,
+            tokenize=True,
+            add_generation_prompt=True,
+            return_tensors="pt",
+        )
+    return _normalize_qwen_prompt_ids(encoded)
+
+
+def qwen_stop_tokens(tokenizer: Any) -> list[int]:
+    """Return Qwen3.5 stop IDs, including reference-compatible fallbacks."""
+    stop_tokens: list[int] = []
+    vocabulary = tokenizer.get_vocab() if hasattr(tokenizer, "get_vocab") else {}
+    for token, fallback in QWEN_STOP_TOKEN_FALLBACKS.items():
+        value = vocabulary.get(token, fallback)
+        if isinstance(value, bool) or not isinstance(value, Integral):
+            value = fallback
+        value = int(value)
+        if value < 0:
+            value = fallback
+        if value not in stop_tokens:
+            stop_tokens.append(value)
+    eos = getattr(tokenizer, "eos_token_id", None)
+    if isinstance(eos, Integral) and not isinstance(eos, bool):
+        eos = int(eos)
+        if eos >= 0 and eos not in stop_tokens:
+            stop_tokens.append(eos)
+    return stop_tokens
+
+
+def _run_qwen(args: argparse.Namespace, checkpoint: str, dtype: object) -> int:
+    import numpy as np
+
+    from nn.models import Qwen35Runner
+
+    with stage("run.model_load"):
+        runner = Qwen35Runner.from_pretrained(
+            checkpoint,
+            cache_capacity=args.cache_capacity,
+            dtype=dtype,
+            max_complexity=args.max_complexity,
+            replay=args.replay,
+            device=args.device,
+        )
+    try:
+        tokenizer = load_tokenizer(checkpoint, trust_remote_code=True)
+        prompt_ids = encode_qwen_prompt(tokenizer, args.prompt)
+        rng = np.random.default_rng(args.seed) if args.seed is not None else None
+        generation_started = time.perf_counter()
+        with stage("run.generation"):
+            generated = runner.generate(
+                prompt_ids,
+                max_new_tokens=args.max_new_tokens,
+                temperature=args.temperature,
+                top_k=args.top_k,
+                rng=rng,
+                stop_tokens=qwen_stop_tokens(tokenizer),
+            )
+        generation_seconds = time.perf_counter() - generation_started
+        generated_ids = np.asarray(generated).reshape(-1)[len(prompt_ids) :]
+        print(tokenizer.decode(generated_ids.tolist(), skip_special_tokens=True))
+        generated_count = len(generated_ids)
+        rate = generated_count / generation_seconds if generation_seconds else 0.0
+        print(
+            f"Generated {generated_count} tokens in {generation_seconds:.2f}s "
+            f"({rate:.1f} tok/s)"
+        )
+    finally:
+        runner.close()
+    return 0
+
+
+def _run(args: argparse.Namespace) -> int:
+    import numpy as np
 
     if args.max_new_tokens < 0:
         raise ValueError("--max-new-tokens must be non-negative")
@@ -118,7 +271,15 @@ def _run(args: argparse.Namespace) -> int:
         raise ValueError("--max-complexity must be positive")
 
     dtype = np.float16 if args.dtype == "float16" else np.float32
-    checkpoint = args.checkpoint
+    model_name = getattr(args, "model", "gpt2")
+    checkpoint = resolve_checkpoint(model_name, getattr(args, "checkpoint", None))
+    if model_name == "qwen35":
+        if args.cache_capacity <= 0:
+            raise ValueError("--cache-capacity must be positive")
+        return _run_qwen(args, checkpoint, dtype)
+
+    from nn.models import GPT2Runner, load_gpt2_pretrained
+
     with stage("run.model_load"):
         model = load_gpt2_pretrained(checkpoint, dtype=dtype, device=args.device)
     compile_started = time.perf_counter()
