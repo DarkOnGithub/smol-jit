@@ -107,18 +107,17 @@ The backends are intentionally small. They share the graph, fusion, IR, memory,
 and execution pipeline, and mainly differ in scheduling, rendering, and runtime
 dispatch.
 
-## GPT-2
+## Demos
 
-The GPT-2 path builds three reusable graph roles:
+Two models are currently implemented: GPT-2 and Qwen 3.5.
 
-- `embed` — token and position embeddings;
-- `block` — one transformer block step and its key/value cache rows;
-- `head` — final normalization and vocabulary projection.
+### GPT-2 — 113 tok/s
 
-These graphs are compiled once and reused across token steps. The block program
-is shared across transformer layers while the runner supplies each layer's
-parameters and persistent KV-cache state. `run.py` is the command-line entry
-point for this path.
+![GPT-2 running at 113 tok/s](ressources/gpt2.gif)
+
+### Qwen 3.5 — 40 tok/s
+
+![Qwen 3.5 running at 40 tok/s](ressources/qwen35.gif)
 
 ## Repository Layout
 
