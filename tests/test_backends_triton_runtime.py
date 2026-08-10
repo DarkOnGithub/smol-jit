@@ -13,7 +13,31 @@ from backends.triton.runtime import (
     TritonRuntimeUnavailable,
     torch_dtype_to_engine,
 )
+from core import Tensor
 from execution import LaunchError, NativeTiming, ProfilingUnavailable
+from schedule import MemoryConstraints, plan_memory
+from schedule.fusion import RangeKernel
+from schedule.ir import Schedule, SymbolicBuffer
+
+
+def _mixed_dtype_plan():
+    def owned(name: str, source_shape: tuple[int, ...], output_shape: tuple[int, ...], dtype: object):
+        source = Tensor.input(name, source_shape, dtype=dtype, device="gpu").node
+        return Tensor._wrap(source).reshape(output_shape).node
+
+    values = (
+        owned("triton_mixed_bool", (1, 25), (25,), np.bool_),
+        owned("triton_mixed_int8", (1, 17), (17,), np.int8),
+        owned("triton_mixed_float32", (1, 2), (2,), np.float32),
+        owned("triton_mixed_int64", (1, 1), (1,), np.int64),
+    )
+    schedule = Schedule(
+        (RangeKernel((), (), values, ()),),
+        ((),),
+        tuple(SymbolicBuffer(value, owner=0) for value in values),
+        (),
+    )
+    return plan_memory(schedule, constraints=MemoryConstraints(1))
 
 
 def test_torch_dtype_map_is_explicit_including_bfloat16() -> None:
@@ -79,6 +103,31 @@ def test_arena_typed_view_copy_and_alignment() -> None:
     runtime.free_arena(arena)
     runtime.clear()
     assert not runtime.zero_arena.freed
+
+
+@pytest.mark.skipif(
+    not __import__("torch").cuda.is_available(), reason="requires CUDA"
+)
+def test_triton_views_accept_generated_mixed_dtype_memory_plan() -> None:
+    runtime = TorchCudaExecutionRuntime(triton_module=object())
+    memory_plan = _mixed_dtype_plan()
+    arena = runtime.allocate_arena(memory_plan.arena)
+    lifetimes = {item.buffer_id: item for item in memory_plan.lifetimes}
+    try:
+        for placement in memory_plan.placements:
+            lifetime = lifetimes[placement.buffer_id]
+            view = runtime.view(
+                arena,
+                offset=placement.offset,
+                size_bytes=placement.size_bytes,
+                dtype=lifetime.dtype,
+                shape=lifetime.shape,
+            )
+            assert placement.offset % lifetime.dtype.itemsize == 0
+            assert view.nbytes == lifetime.size_bytes
+    finally:
+        runtime.free_arena(arena)
+        runtime.clear()
 
 
 @pytest.mark.skipif(

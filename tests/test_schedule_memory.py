@@ -70,6 +70,31 @@ def _chain(*, device: str = "cpu") -> Schedule:
     )
 
 
+def _owned_view_node(
+    name: str,
+    source_shape: tuple[int, ...],
+    output_shape: tuple[int, ...],
+    dtype: object,
+):
+    source = Tensor.input(name, source_shape, dtype=dtype).node
+    return Tensor._wrap(source).reshape(output_shape).node
+
+
+def _mixed_dtype_schedule() -> Schedule:
+    values = (
+        _owned_view_node("mixed_bool", (1, 25), (25,), np.bool_),
+        _owned_view_node("mixed_int8", (1, 17), (17,), np.int8),
+        _owned_view_node("mixed_float32", (1, 2), (2,), np.float32),
+        _owned_view_node("mixed_int64", (1, 1), (1,), np.int64),
+    )
+    return Schedule(
+        (RangeKernel((), (), values, ()),),
+        ((),),
+        tuple(SymbolicBuffer(value, owner=0) for value in values),
+        (),
+    )
+
+
 def test_external_only_schedule_splits_inputs_and_constants() -> None:
     source = Tensor.input("only_input", (2,), dtype="float32").node
     constant = Tensor.constant(np.ones((3,), dtype=np.float32)).node
@@ -135,7 +160,7 @@ def test_equal_end_and_birth_intervals_cannot_share_but_dead_values_can() -> Non
         (),
         (first, second, shared),
         (BufferPlacement(0, 0, 16), BufferPlacement(1, 16, 16), BufferPlacement(2, 0, 16)),
-        MemoryArena("cpu", 1, 32),
+        MemoryArena("cpu", 4, 32),
         48,
         32,
     )
@@ -213,6 +238,94 @@ def test_zero_size_owned_values_have_explicit_zero_placement_and_arena() -> None
     )
     assert plan.placements == (BufferPlacement(0, 0, 0),)
     assert plan.arena.size_bytes == 0
+
+
+def test_alignment_one_uses_dtype_lcm_and_pads_mixed_odd_sizes() -> None:
+    plan = plan_memory(_mixed_dtype_schedule(), constraints=MemoryConstraints(1))
+    lifetimes = {item.buffer_id: item for item in plan.lifetimes}
+    placements = {item.buffer_id: item for item in plan.placements}
+
+    assert [(buffer_id, placements[buffer_id].offset) for buffer_id in range(4)] == [
+        (0, 0),
+        (1, 25),
+        (2, 44),
+        (3, 56),
+    ]
+    assert lifetimes[0].alignment == 1
+    assert lifetimes[1].alignment == 1
+    assert lifetimes[2].alignment == 4
+    assert lifetimes[3].alignment == 8
+    assert all(
+        placement.offset % lifetime.dtype.itemsize == 0
+        for buffer_id, placement in placements.items()
+        if (lifetime := lifetimes[buffer_id]).size_bytes
+    )
+    assert plan.arena.alignment == 8
+    assert plan.arena.size_bytes == 64
+    assert plan.logical_bytes == 58
+
+
+def test_alignment_padding_skips_a_too_small_reusable_gap() -> None:
+    large_first = _owned_node("aligned_gap_first", (25,))
+    large_second = _owned_node("aligned_gap_second", (25,))
+    zero = _owned_node("aligned_gap_zero", (0,))
+    target = _owned_node("aligned_gap_target", (8,))
+    schedule = Schedule(
+        (
+            RangeKernel((), (), (large_first, large_second), ()),
+            RangeKernel((), (), (zero,), ()),
+            RangeKernel((), (large_first, large_second), (target,), ()),
+        ),
+        ((), (0,), (0,)),
+        (
+            SymbolicBuffer(large_first, owner=0),
+            SymbolicBuffer(large_second, owner=0),
+            SymbolicBuffer(zero, owner=1),
+            SymbolicBuffer(target, owner=2),
+        ),
+        (),
+    )
+
+    class GapPolicy:
+        def constraints_for(self, spec):
+            return MemoryConstraints(128 if spec.shape == (25,) else 1)
+
+    plan = plan_memory(schedule, constraints=GapPolicy())
+    assert [(item.buffer_id, item.offset) for item in plan.placements] == [
+        (0, 0),
+        (1, 128),
+        (2, 0),
+        (3, 228),
+    ]
+    assert plan.arena.alignment == 128
+    assert plan.arena.size_bytes == 384
+
+
+def test_effective_alignment_uses_lcm_and_configured_alignment_is_power_two() -> None:
+    lifetime = BufferLifetime(
+        0, 0, 0, 0, (1,), np.dtype(np.int64), "cpu", 4, 8
+    )
+    assert lifetime.alignment == 8
+    with pytest.raises(ValueError, match="power-of-two"):
+        MemoryConstraints(3)
+
+
+def test_memory_validation_rejects_forged_dtype_misaligned_placement() -> None:
+    lifetime = BufferLifetime(0, 0, 0, 0, (1,), np.dtype(np.float32), "cpu", 1, 4)
+    with pytest.raises(ValueError, match="maximum lifetime alignment|aligned"):
+        MemoryPlan(
+            1,
+            1,
+            "cpu",
+            (),
+            (),
+            (),
+            (lifetime,),
+            (BufferPlacement(0, 2, 4),),
+            MemoryArena("cpu", 4, 8),
+            4,
+            4,
+        )
 
 
 def test_zero_output_and_kernel_device_mismatches_are_rejected() -> None:

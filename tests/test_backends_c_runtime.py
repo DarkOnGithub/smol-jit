@@ -13,7 +13,9 @@ from backends.c import CBackend, CBufferMetadata, CKernelResource, COptions, com
 from backends.c.runtime import CExecutionRuntime, CHostBuffer
 from core import Tensor
 from execution import LaunchError, build_execution_plan, compile_schedule, prepare
-from schedule import create_schedule, plan_memory
+from schedule import MemoryConstraints, create_schedule, plan_memory
+from schedule.fusion import RangeKernel
+from schedule.ir import Schedule, SymbolicBuffer
 from schedule.memory import MemoryArena
 
 
@@ -73,6 +75,26 @@ def _run_real_schedule(
         return tuple(np.array(value, copy=True) for value in executable.run(inputs))
     finally:
         executable.clear()
+
+
+def _mixed_dtype_plan():
+    def owned(name: str, source_shape: tuple[int, ...], output_shape: tuple[int, ...], dtype: object):
+        source = Tensor.input(name, source_shape, dtype=dtype).node
+        return Tensor._wrap(source).reshape(output_shape).node
+
+    values = (
+        owned("c_mixed_bool", (1, 25), (25,), np.bool_),
+        owned("c_mixed_int8", (1, 17), (17,), np.int8),
+        owned("c_mixed_float32", (1, 2), (2,), np.float32),
+        owned("c_mixed_int64", (1, 1), (1,), np.int64),
+    )
+    schedule = Schedule(
+        (RangeKernel((), (), values, ()),),
+        ((),),
+        tuple(SymbolicBuffer(value, owner=0) for value in values),
+        (),
+    )
+    return schedule, plan_memory(schedule, constraints=MemoryConstraints(1))
 
 
 @dataclass
@@ -282,6 +304,27 @@ def test_arena_alignment_bounds_zero_copy_and_overlap_safe_copy() -> None:
     assert isinstance(empty, CHostBuffer)
     with pytest.raises(ValueError, match="nonzero"):
         runtime.view(zero, offset=0, size_bytes=4)
+
+
+def test_c_views_accept_generated_mixed_dtype_memory_plan() -> None:
+    _schedule, memory_plan = _mixed_dtype_plan()
+    runtime = CExecutionRuntime()
+    arena = runtime.allocate_arena(memory_plan.arena)
+    lifetimes = {item.buffer_id: item for item in memory_plan.lifetimes}
+    try:
+        for placement in memory_plan.placements:
+            lifetime = lifetimes[placement.buffer_id]
+            view = runtime.view(
+                arena,
+                offset=placement.offset,
+                size_bytes=placement.size_bytes,
+                dtype=lifetime.dtype,
+                shape=lifetime.shape,
+            )
+            assert placement.offset % lifetime.dtype.itemsize == 0
+            assert view.nbytes == lifetime.size_bytes
+    finally:
+        runtime.free_arena(arena)
 
 
 def test_synchronize_and_constant_binding_are_synchronous_noops() -> None:

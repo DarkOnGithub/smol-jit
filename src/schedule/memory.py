@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from math import lcm
 from typing import TYPE_CHECKING, Protocol, cast
 
 import numpy as np
@@ -58,6 +59,11 @@ def _value_size(shape: tuple[int, ...], dtype: np.dtype) -> int:
     return numel(shape) * dtype.itemsize
 
 
+def _effective_alignment(alignment: int, dtype: np.dtype) -> int:
+    """Combine configured alignment with the dtype's byte-view alignment."""
+    return lcm(alignment, dtype.itemsize)
+
+
 def _align_up(value: int, alignment: int) -> int:
     if value == 0:
         return 0
@@ -77,7 +83,13 @@ def _ranges_overlap(left: BufferPlacement, right: BufferPlacement) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class MemoryConstraints:
-    """Per-value requirements supplied to the static planner."""
+    """Per-value requirements supplied to the static planner.
+
+    Configured alignments are intentionally restricted to positive powers of
+    two.  Owned lifetimes still combine that requirement with their dtype
+    itemsize using an explicit LCM, rather than relying on that restriction
+    when deriving the effective byte-view alignment.
+    """
 
     alignment: int = 1
 
@@ -129,7 +141,12 @@ class BufferLifetime:
             raise ValueError("dtype must be a valid numeric dtype") from error
         object.__setattr__(self, "dtype", normalized_dtype)
         object.__setattr__(self, "device", _device(self.device))
-        object.__setattr__(self, "alignment", _alignment(self.alignment))
+        configured_alignment = _alignment(self.alignment)
+        object.__setattr__(
+            self,
+            "alignment",
+            _effective_alignment(configured_alignment, normalized_dtype),
+        )
         size = _integer(self.size_bytes, "size_bytes")
         expected = _value_size(normalized_shape, normalized_dtype)
         if size != expected:
