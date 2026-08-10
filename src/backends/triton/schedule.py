@@ -3,8 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from numbers import Integral
+from typing import Literal
 
-from schedule.fusion.ir import Expr, ExprOp, Load, Range, RangeKernel, Reduce, ReduceOp
+from schedule.fusion.ir import (
+    BoundsPolicy,
+    Expr,
+    ExprOp,
+    Load,
+    Range,
+    RangeKernel,
+    Reduce,
+    ReduceOp,
+)
 from schedule.kernel.scheduled import (
     AxisBinding,
     AxisPlan,
@@ -13,6 +24,9 @@ from schedule.kernel.scheduled import (
     ScheduledAxis,
     SerialSchedulePolicy,
 )
+
+_MAX_MAP_PROGRAM_RANK = 3
+_MIN_PROFITABLE_MAP_EXTENT = 128
 
 
 def _axis_range_ids(expression: Expr, result: set[int]) -> None:
@@ -70,6 +84,214 @@ def _output_range_ids(kernel: RangeKernel) -> tuple[int, ...]:
         for index in store.indices:
             _axis_range_ids(index, referenced)
     return tuple(range_.id for range_ in kernel.loop_ranges if range_.id in referenced)
+
+
+def _output_store_indices_are_identity(kernel: RangeKernel) -> bool:
+    """Require direct logical output coordinates for exact once-only stores."""
+    for store in kernel.stores:
+        for index in store.indices:
+            if index.op is ExprOp.AXIS:
+                continue
+            if (
+                index.op is ExprOp.CONST
+                and index.dtype.kind in {"i", "u"}
+                and index.arg == 0
+            ):
+                continue
+            return False
+    return True
+
+
+def _positive_integer_constant(value: Expr) -> bool:
+    """Whether ``value`` is a statically representable positive integer."""
+    if value.op is not ExprOp.CONST or value.dtype.kind not in {"i", "u"}:
+        return False
+    return isinstance(value.arg, Integral) and int(value.arg) > 0
+
+
+def _map_expression_is_status_safe(
+    root: Expr,
+    *,
+    role: Literal["value", "index"] = "value",
+    roles: dict[int, set[str]] | None = None,
+) -> bool:
+    """Prove that a map expression has no order-sensitive error publication.
+
+    Load metadata is the source of truth for role provenance: load indices and
+    bounds-check indices are address expressions, while load predicates are
+    values.  ``roles`` is shared across kernel roots so a hash-consed DIV/MOD
+    reached from both a store index and a store value is rejected by the value
+    traversal.  Triton's floor DIV/MOD helpers publish only for a zero divisor;
+    a direct positive integer divisor therefore proves both no publication and
+    no signed-overflow case in their quotient/remainder sequence.
+    """
+    seen_roles = {} if roles is None else roles
+
+    def visit(value: Expr, current_role: Literal["value", "index"]) -> bool:
+        identity = id(value)
+        value_roles = seen_roles.setdefault(identity, set())
+        if current_role in value_roles:
+            return True
+        value_roles.add(current_role)
+
+        if value.op in {ExprOp.CAST, ExprOp.REDUCE, ExprOp.ARG_REDUCE}:
+            return False
+        if value.op in {ExprOp.DIV, ExprOp.MOD} and (
+            current_role != "index"
+            or len(value.inputs) != 2
+            or value.dtype.kind not in {"i", "u"}
+            or value.inputs[0].dtype.kind not in {"i", "u"}
+            or not _positive_integer_constant(value.inputs[1])
+        ):
+            return False
+        if value.op is ExprOp.LOAD and isinstance(value.arg, Load):
+            if any(check.policy is BoundsPolicy.ERROR for check in value.arg.bounds_checks):
+                return False
+            if not all(visit(index, "index") for index in value.arg.indices):
+                return False
+            if value.arg.predicate is not None and not visit(
+                value.arg.predicate, "value"
+            ):
+                return False
+            return all(
+                visit(check.index, "index") for check in value.arg.bounds_checks
+            )
+        return all(visit(child, current_role) for child in value.inputs)
+
+    return visit(root, role)
+
+
+def _reduction_free_map_plan(
+    kernel: RangeKernel,
+    baseline: AxisPlan,
+    block_size: int,
+) -> AxisPlan | None:
+    """Build the bounded multidimensional program plan for a pure map."""
+    if len(kernel.stores) != 1 or len(kernel.outputs) != 1:
+        return None
+    store = kernel.stores[0]
+    if store.output is not kernel.outputs[0] or _reduction_values(kernel):
+        return None
+    if (
+        not kernel.loop_ranges
+        or any(range_.extent <= 0 for range_ in kernel.loop_ranges)
+        or any(dim <= 0 for dim in kernel.outputs[0].shape)
+    ):
+        return None
+    roles: dict[int, set[str]] = {}
+    for root in (*kernel.values, store.value):
+        if not _map_expression_is_status_safe(root, roles=roles):
+            return None
+    for root in store.indices:
+        if not _map_expression_is_status_safe(root, role="index", roles=roles):
+            return None
+    if not _output_store_indices_are_identity(kernel):
+        return None
+
+    logical_ids = tuple(range_.id for range_ in kernel.loop_ranges)
+    indexed_ids: list[int] = []
+    for index in store.indices:
+        referenced: set[int] = set()
+        _axis_range_ids(index, referenced)
+        if len(referenced) > 1:
+            return None
+        indexed_ids.extend(sorted(referenced))
+    if tuple(indexed_ids) != logical_ids:
+        return None
+
+    baseline_bindings = {binding.range_id: binding for binding in baseline.bindings}
+    baseline_axes = {axis.id: axis for axis in baseline.axes}
+    range_axes: dict[int, int] = {}
+    for range_id in logical_ids:
+        binding = baseline_bindings.get(range_id)
+        if binding is None or len(binding.axis_ids) != 1:
+            return None
+        if binding.offset != 0 or binding.strides != (1,):
+            return None
+        range_axes[range_id] = binding.axis_ids[0]
+        if range_axes[range_id] not in baseline_axes:
+            return None
+
+    output_ids = _output_range_ids(kernel)
+    if output_ids != logical_ids:
+        return None
+    candidate_ranges = tuple(
+        range_
+        for range_ in kernel.loop_ranges
+        if range_.extent >= max(block_size, _MIN_PROFITABLE_MAP_EXTENT)
+    )
+    if not candidate_ranges:
+        return None
+    # max() is stable for ties, so the later logical range wins and preserves
+    # the historical preference for the innermost output dimension.
+    target = max(
+        enumerate(candidate_ranges), key=lambda item: (item[1].extent, item[0])
+    )[1]
+    target_program_extent = (target.extent + block_size - 1) // block_size
+    promoted_ranges = tuple(
+        range_
+        for range_ in kernel.loop_ranges
+        if range_.extent > 1
+        and (range_.id != target.id or target_program_extent > 1)
+    )
+    if len(promoted_ranges) > _MAX_MAP_PROGRAM_RANK:
+        return None
+
+    target_binding = baseline_bindings[target.id]
+    if target_binding.offset != 0 or target_binding.strides != (1,):
+        return None
+    if baseline_axes[target_binding.axis_ids[0]].binding is not AxisBinding.SERIAL:
+        return None
+
+    axis_id_by_range: dict[int, tuple[int, ...]] = {}
+    axes: list[ScheduledAxis] = []
+    for range_ in kernel.loop_ranges:
+        if range_.extent <= 1:
+            old_axis = baseline_axes[range_axes[range_.id]]
+            axis_id = len(axes)
+            axes.append(ScheduledAxis(axis_id, old_axis.extent, AxisBinding.SERIAL))
+            axis_id_by_range[range_.id] = (axis_id,)
+    for range_ in promoted_ranges:
+        axis_id = len(axes)
+        extent = target_program_extent if range_.id == target.id else range_.extent
+        axes.append(ScheduledAxis(axis_id, extent, AxisBinding.PROGRAM))
+        axis_id_by_range[range_.id] = (axis_id,)
+    lane_id = len(axes)
+    axes.append(ScheduledAxis(lane_id, block_size, AxisBinding.LANE))
+    target_program_axes = axis_id_by_range.get(target.id, ())
+    axis_id_by_range[target.id] = (*target_program_axes, lane_id)
+
+    bindings: list[RangeBinding] = []
+    for binding in baseline.bindings:
+        mapped_axes = axis_id_by_range.get(binding.range_id)
+        if mapped_axes is None:
+            return None
+        if binding.range_id == target.id:
+            target_strides = (block_size, 1) if target_program_axes else (1,)
+            bindings.append(
+                RangeBinding(
+                    range_id=binding.range_id,
+                    axis_ids=mapped_axes,
+                    strides=target_strides,
+                    offset=binding.offset,
+                    extent=binding.extent,
+                    needs_mask=(binding.extent % block_size) != 0,
+                )
+            )
+        else:
+            if len(mapped_axes) != len(binding.axis_ids):
+                return None
+            bindings.append(
+                RangeBinding(
+                    range_id=binding.range_id,
+                    axis_ids=mapped_axes,
+                    strides=binding.strides,
+                    offset=binding.offset,
+                    extent=binding.extent,
+                    needs_mask=binding.needs_mask,
+                )
+            )
+    return AxisPlan(tuple(axes), tuple(bindings))
 
 
 def _structural_update_shapes_supported(expression: Expr, lane_range_id: int) -> bool:
@@ -226,10 +448,12 @@ def _target_has_unrepresentable_reduction_shape(
 
 @dataclass(frozen=True, slots=True)
 class TritonSchedulePolicy:
-    """Bounded structural-contraction policy with exhaustive fallback.
+    """Bounded map/contraction policy with exhaustive fallback.
 
-    Eligible contractions map output coordinates to PROGRAM axes and their
-    single reduction range to one padded LANE axis.  Other kernels retain the
+    Eligible reduction-free maps promote independent output ranges to PROGRAM
+    axes and block one large range with one padded LANE axis.  Eligible
+    contractions map output coordinates to PROGRAM axes and their single
+    reduction range to one padded LANE axis.  Other kernels retain the
     historical innermost-output blocking policy.  Program and lane axes are
     descriptive Scheduled IR bindings; they are not Triton launch or source
     constructs.
@@ -330,6 +554,10 @@ class TritonSchedulePolicy:
                             )
                         )
                 return AxisPlan(tuple(axes), tuple(bindings))
+
+        map_plan = _reduction_free_map_plan(kernel, baseline, self.block_size)
+        if map_plan is not None:
+            return map_plan
 
         target_range_id = _eligible_output_range(kernel)
 

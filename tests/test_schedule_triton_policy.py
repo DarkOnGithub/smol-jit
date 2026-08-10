@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -9,17 +11,83 @@ import pytest
 from _schedule_kernel_helpers import schedule_one, scheduled, single_kernel
 
 from core import Tensor
+from nn.models._runner_core import _replace_parameter_inputs
 from nn.models.gpt2 import Block, GPTConfig
+from nn.models.qwen import Qwen35Config, _Qwen35LinearBlock
 from schedule import create_schedule
-from schedule.fusion.ir import Expr, ExprOp, Range, RangeKernel, RangeKind, Reduce
+from schedule.fusion.ir import (
+    BoundsCheck,
+    BoundsPolicy,
+    Expr,
+    ExprFactory,
+    ExprOp,
+    Range,
+    RangeKernel,
+    RangeKind,
+    Reduce,
+    Store,
+)
+from schedule.ir import KernelLimits
 from schedule.kernel.linear import LinearOp, ReduceAxisAttrs, ReduceInitAttrs, linearize
 
 triton_schedule = pytest.importorskip("backends.triton.schedule")
 TritonSchedulePolicy = triton_schedule.TritonSchedulePolicy
+render_triton_kernel = pytest.importorskip("backends.triton.render").render_triton_kernel
 
 
 def _binding_for(ir, range_id):
     return next(binding for binding in ir.bindings if binding.range_id == range_id)
+
+
+def _synthetic_index_mod_kernel(
+    divisor: str | float,
+    *,
+    shared_index_value: bool = False,
+    value_only: bool = False,
+    error_bounds: bool = False,
+) -> RangeKernel:
+    factory = ExprFactory()
+    source = Tensor.input(f"phase3a_index_source_{divisor}", (256,), dtype="int64")
+    output = Tensor.input(f"phase3a_index_output_{divisor}", (256,), dtype="int64")
+    divisor_inputs = (source.node,)
+    if divisor == "dynamic":
+        dynamic = Tensor.input("phase3a_index_divisor", (1,), dtype="int64")
+        rhs = factory.load(dynamic.node, (factory.constant(0),), dtype=np.int64)
+        divisor_inputs += (dynamic.node,)
+    else:
+        dtype = np.int64 if isinstance(divisor, int) else np.float32
+        rhs = factory.constant(divisor, dtype=dtype)
+    loop = Range(0, 256, RangeKind.LOOP)
+    axis = factory.axis(loop)
+    indexed = factory.mod(axis, rhs)
+    checks = (
+        (BoundsCheck(indexed, 256, BoundsPolicy.ERROR),)
+        if error_bounds
+        else ()
+    )
+    loaded = factory.load(
+        source.node,
+        (indexed,),
+        dtype=np.int64,
+        bounds_checks=checks,
+    )
+    if shared_index_value:
+        value = factory.add(loaded, indexed)
+    else:
+        value = indexed if value_only else loaded
+    kernel = RangeKernel(
+        (loop,),
+        divisor_inputs,
+        (output.node,),
+        (Store(output.node, (axis,), value),),
+    )
+    kernel.validate()
+    return kernel
+
+
+def _phase3a_map_plan(kernel: RangeKernel):
+    baseline = scheduled.SerialSchedulePolicy().plan_axes(kernel)
+    return triton_schedule._reduction_free_map_plan(kernel, baseline, 128)
 
 
 def test_triton_policy_splits_innermost_output_into_program_and_lane_axes() -> None:
@@ -53,6 +121,70 @@ def test_triton_policy_requires_tail_mask_for_non_divisible_extent() -> None:
     assert tuple(axis.extent for axis in ir.axes[-2:]) == (3, 4)
     assert binding.strides == (4, 1)
     assert binding.needs_mask is True
+
+
+@pytest.mark.parametrize(
+    ("shape", "expected_grid", "expected_bindings"),
+    [
+        ((1, 6144, 3), (48, 3), ((0, 2), (1,))),
+        ((1, 16, 128, 128), (16, 128), ((0,), (1,), (2,))),
+        ((2, 257, 3), (2, 3, 3), ((0,), (1, 3), (2,))),
+    ],
+)
+def test_reduction_free_map_promotes_output_ranges_and_lanes_one_target(
+    shape: tuple[int, ...],
+    expected_grid: tuple[int, ...],
+    expected_bindings: tuple[tuple[int, ...], ...],
+) -> None:
+    source = Tensor.input(f"triton_phase3a_{shape}", shape, dtype="float32")
+    kernel = single_kernel(source + 1)
+    policy = TritonSchedulePolicy(block_size=128)
+    ir = schedule_one(kernel, policy)
+    scheduled.validate_scheduled_kernel(ir)
+    linear = linearize(ir)
+    rendered = render_triton_kernel(linear)
+
+    assert rendered.grid == expected_grid
+    assert linear.program_extents == expected_grid
+    assert [axis.binding for axis in ir.axes] == [
+        scheduled.AxisBinding.PROGRAM
+    ] * (len(expected_grid)) + [scheduled.AxisBinding.LANE]
+    assert [axis.extent for axis in ir.axes] == [
+        *expected_grid,
+        128,
+    ]
+    output_bindings = tuple(
+        _binding_for(ir, range_.id) for range_ in kernel.loop_ranges
+    )
+    assert tuple(binding.axis_ids for binding in output_bindings) == expected_bindings
+    assert sum(axis.binding is scheduled.AxisBinding.LANE for axis in ir.axes) == 1
+    assert not any(instruction.op is LinearOp.LOOP_BEGIN for instruction in linear.instructions)
+    assert "tl.program_id(0)" in rendered.source
+    if len(expected_grid) > 1:
+        assert "tl.program_id(1)" in rendered.source
+    if len(expected_grid) > 2:
+        assert "tl.program_id(2)" in rendered.source
+    if shape == (2, 257, 3):
+        assert _binding_for(ir, kernel.loop_ranges[1].id).needs_mask is True
+        assert "mask=" in rendered.source
+
+    # Enumerate physical program/lane coordinates and prove exact once-only
+    # logical coverage for the output ranges represented by the plan.
+    logical_extents = tuple(range_.extent for range_ in kernel.loop_ranges)
+    covered: set[tuple[int, ...]] = set()
+    for program in np.ndindex(expected_grid):
+        for lane in range(128):
+            coordinates: list[int] = []
+            for range_, binding in zip(kernel.loop_ranges, output_bindings, strict=True):
+                value = binding.offset
+                for axis_id, stride in zip(binding.axis_ids, binding.strides, strict=True):
+                    axis = ir.axes[axis_id]
+                    coordinate = lane if axis.binding is scheduled.AxisBinding.LANE else program[axis_id]
+                    value += coordinate * stride
+                coordinates.append(value)
+            if all(value < extent for value, extent in zip(coordinates, logical_extents, strict=True)):
+                covered.add(tuple(coordinates))
+    assert len(covered) == math.prod(logical_extents)
 
 
 def test_triton_reduction_program_axis_covers_odd_output_extent_exactly() -> None:
@@ -98,6 +230,174 @@ def test_triton_multiple_reductions_keep_all_reduction_axes_serial() -> None:
     assert ir.axes[0].extent == 2
     assert ir.axes[1].binding is scheduled.AxisBinding.LANE
     assert all(axis.binding is scheduled.AxisBinding.SERIAL for axis in ir.axes[2:])
+
+
+def test_phase3a_scalar_tiny_and_excessive_rank_keep_historical_fallback() -> None:
+    scalar = single_kernel(Tensor.scalar(3, dtype="float32") + 1)
+    scalar_ir = schedule_one(scalar, TritonSchedulePolicy(block_size=128))
+    assert all(axis.binding is scheduled.AxisBinding.SERIAL for axis in scalar_ir.axes)
+
+    tiny = single_kernel(
+        Tensor.input("triton_phase3a_tiny", (2, 10), dtype="float32") + 1
+    )
+    tiny_ir = schedule_one(tiny, TritonSchedulePolicy(block_size=128))
+    assert [axis.binding for axis in tiny_ir.axes] == [
+        scheduled.AxisBinding.SERIAL,
+        scheduled.AxisBinding.PROGRAM,
+        scheduled.AxisBinding.LANE,
+    ]
+
+    excessive = single_kernel(
+        Tensor.input("triton_phase3a_rank", (2, 2, 2, 2, 128), dtype="float32") + 1
+    )
+    excessive_ir = schedule_one(excessive, TritonSchedulePolicy(block_size=128))
+    assert sum(
+        axis.binding is scheduled.AxisBinding.PROGRAM for axis in excessive_ir.axes
+    ) == 1
+    assert sum(
+        axis.binding is scheduled.AxisBinding.LANE for axis in excessive_ir.axes
+    ) == 1
+    assert sum(
+        axis.binding is scheduled.AxisBinding.SERIAL for axis in excessive_ir.axes
+    ) == 4
+
+
+def test_phase3a_reduction_multi_output_and_status_maps_fallback() -> None:
+    reduction = single_kernel(
+        Tensor.input("triton_phase3a_reduction", (2, 128), dtype="float32").sum(1)
+    )
+    reduction_ir = schedule_one(reduction, TritonSchedulePolicy(block_size=128))
+    assert triton_schedule._structural_contraction(reduction) is not None
+    assert any(
+        axis.binding is scheduled.AxisBinding.LANE for axis in reduction_ir.axes
+    )
+
+    multi_source = Tensor.input("triton_phase3a_multi", (1, 128), dtype="float32")
+    multi_schedule = create_schedule(
+        (multi_source + 1, multi_source * 2), use_cache=False
+    )
+    assert len(multi_schedule.kernels) == 1
+    multi_ir = schedule_one(
+        multi_schedule.kernels[0], TritonSchedulePolicy(block_size=128)
+    )
+    assert len(multi_ir.output_buffer_ids) == 2
+    assert sum(
+        axis.binding is scheduled.AxisBinding.PROGRAM for axis in multi_ir.axes
+    ) == 1
+
+    status_source = Tensor.input(
+        "triton_phase3a_status", (2, 128), dtype="float32"
+    )
+    status_kernel = single_kernel(status_source.cast("int32") + 1)
+    status_ir = schedule_one(status_kernel, TritonSchedulePolicy(block_size=128))
+    assert status_ir.axes[0].binding is scheduled.AxisBinding.SERIAL
+    assert sum(
+        axis.binding is scheduled.AxisBinding.PROGRAM for axis in status_ir.axes
+    ) == 1
+    assert sum(
+        axis.binding is scheduled.AxisBinding.LANE for axis in status_ir.axes
+    ) == 1
+
+
+def test_phase3a_positive_index_mod_is_status_safe_and_plannable() -> None:
+    kernel = _synthetic_index_mod_kernel(128)
+    plan = _phase3a_map_plan(kernel)
+    assert plan is not None
+    assert [axis.binding for axis in plan.axes] == [
+        scheduled.AxisBinding.PROGRAM,
+        scheduled.AxisBinding.LANE,
+    ]
+    scheduled_ir = schedule_one(kernel, TritonSchedulePolicy(block_size=128))
+    rendered = render_triton_kernel(linearize(scheduled_ir))
+    assert rendered.grid == (2,)
+    assert "_smol_floor_mod" in rendered.source
+    assert "for v_" not in rendered.source
+
+
+@pytest.mark.parametrize("divisor", ["dynamic", 0, -3, 2.5])
+def test_phase3a_nonpositive_or_dynamic_index_divisors_fallback(divisor) -> None:
+    kernel = _synthetic_index_mod_kernel(divisor)
+    assert _phase3a_map_plan(kernel) is None
+
+
+def test_phase3a_value_and_shared_index_value_modulo_fallback() -> None:
+    value_kernel = _synthetic_index_mod_kernel(128, value_only=True)
+    assert _phase3a_map_plan(value_kernel) is None
+
+    shared_kernel = _synthetic_index_mod_kernel(128, shared_index_value=True)
+    assert _phase3a_map_plan(shared_kernel) is None
+
+
+def test_phase3a_error_bounds_and_cast_remain_fallback() -> None:
+    assert _phase3a_map_plan(_synthetic_index_mod_kernel(128, error_bounds=True)) is None
+    cast_kernel = single_kernel(
+        Tensor.input("phase3a_cast", (2, 128), dtype="float32").cast("int32")
+    )
+    assert _phase3a_map_plan(cast_kernel) is None
+
+
+def test_phase3a_actual_qwen_delta_targets_use_structural_identity_not_ids() -> None:
+    config = Qwen35Config.from_config_file(
+        Path(__file__).parent / "fixtures" / "qwen35_0.8b_config.json"
+    )
+    block = _Qwen35LinearBlock(config, dtype=np.float16, device="gpu")
+    _replace_parameter_inputs(block, np.dtype(np.float16), "gpu", model_name="Qwen")
+    hidden = Tensor.input("hidden", (1, config.hidden_size), dtype=np.float16, device="gpu")
+    state = Tensor.input(
+        "state", config.delta_state_shape_for(), dtype=np.float32, device="gpu"
+    )
+    history = Tensor.input(
+        "history", config.conv_history_shape_for(), dtype=np.float16, device="gpu"
+    )
+    outputs = block.forward_step(hidden, state, history)
+    graph = create_schedule(
+        outputs,
+        limits=KernelLimits(max_complexity=100),
+        use_cache=False,
+    )
+    assert len(graph.kernels) == 77
+
+    def matches(shape: tuple[int, ...], op_name: str):
+        return tuple(
+            (index, kernel)
+            for index, kernel in enumerate(graph.kernels)
+            if len(kernel.outputs) == 1
+            and tuple(kernel.outputs[0].shape) == shape
+            and kernel.stores[0].value.op.name == op_name
+        )
+
+    history_matches = matches((1, 6144, 3), "SELECT")
+    decay_matches = matches((1, 16, 128, 128), "MUL")
+    update_matches = matches((1, 16, 128, 128), "ADD")
+    assert len(history_matches) == len(decay_matches) == len(update_matches) == 1
+    targets = {
+        "history": history_matches[0],
+        "decay": decay_matches[0],
+        "update": update_matches[0],
+    }
+    assert targets["history"][0] == 27
+    assert targets["decay"][0] == 49
+    assert targets["update"][0] == 58
+    assert targets["history"][1].outputs[0].op.name == "SLICE"
+    assert targets["decay"][1].outputs[0].op.name == "MUL"
+    assert targets["update"][1].outputs[0].op.name == "ADD"
+
+    history_ir = schedule_one(targets["history"][1], TritonSchedulePolicy(block_size=128))
+    decay_ir = schedule_one(targets["decay"][1], TritonSchedulePolicy(block_size=128))
+    update_ir = schedule_one(targets["update"][1], TritonSchedulePolicy(block_size=128))
+    history_source = render_triton_kernel(linearize(history_ir))
+    decay_source = render_triton_kernel(linearize(decay_ir))
+    update_source = render_triton_kernel(linearize(update_ir))
+
+    assert history_source.grid == (48, 3)
+    assert decay_source.grid == (16, 128)
+    assert "for v_" not in history_source.source
+    assert "for v_" not in decay_source.source
+    assert update_source.grid == (1,)
+    assert "range(0, 16" in update_source.source
+    assert "range(0, 128" in update_source.source
+    assert "_smol_floor_div" in update_source.source
+    assert "_smol_checked_cast" in update_source.source
 
 
 def test_tiny_gpu_gpt2_block_schedules_and_linearizes_all_kernels() -> None:

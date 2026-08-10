@@ -178,6 +178,151 @@ def test_real_movement_fanout_recomputation_matches_sm86() -> None:
 
 
 @pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+def test_real_phase3a_history_select_copy_uses_multidimensional_grid() -> None:
+    import torch
+
+    history = Tensor.input(
+        "triton_phase3a_history", (1, 6144, 3), dtype="float32", device="gpu"
+    )
+    condition = Tensor.input(
+        "triton_phase3a_history_condition",
+        (1, 6144, 3),
+        dtype="bool",
+        device="gpu",
+    )
+    output = where(condition, history, history + 1)
+    schedule = create_schedule(output, use_cache=False)
+    assert len(schedule.kernels) == 1
+    memory_plan = plan_memory(schedule)
+    backend = TritonBackend(TritonOptions(replay="off"))
+    compiled = compile_schedule(schedule, backend=backend)
+    resource = compiled[0].resource
+    assert resource.grid == (48, 3)
+    assert "for v_" not in resource.source
+    assert "tl.program_id(0)" in resource.source
+    assert "tl.program_id(1)" in resource.source
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    runtime = TorchCudaExecutionRuntime(resource_type=type(resource))
+    executable = prepare(
+        plan,
+        schedule=schedule,
+        runtime=runtime,
+        memory_plan=memory_plan,
+        compiled=compiled,
+        backend=backend,
+        constants=(),
+    )
+    history_values = torch.arange(
+        1 * 6144 * 3, device="cuda:0", dtype=torch.float32
+    ).reshape(1, 6144, 3)
+    condition_values = (
+        torch.arange(1 * 6144 * 3, device="cuda:0") % 3 == 0
+    ).reshape(1, 6144, 3)
+    values = {history.node: history_values, condition.node: condition_values}
+    inputs = tuple(
+        runtime.adapt_buffer(values[schedule.buffers[index].node], writable=False)
+        for index in memory_plan.external_input_buffer_ids
+    )
+    try:
+        actual = executable.run(inputs)[0].tensor
+        torch.testing.assert_close(
+            actual, torch.where(condition_values, history_values, history_values + 1)
+        )
+    finally:
+        executable.clear()
+        runtime.clear()
+
+
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+def test_real_phase3a_padded_state_broadcast_matches_torch() -> None:
+    import torch
+
+    state = Tensor.input(
+        "triton_phase3a_state", (2, 257, 3), dtype="float32", device="gpu"
+    )
+    gate = Tensor.input(
+        "triton_phase3a_state_gate", (1, 257, 1), dtype="float32", device="gpu"
+    )
+    output = state + gate * 2
+    schedule = create_schedule(output, use_cache=False)
+    assert len(schedule.kernels) == 1
+    memory_plan = plan_memory(schedule)
+    backend = TritonBackend(TritonOptions(replay="off"))
+    compiled = compile_schedule(schedule, backend=backend)
+    resource = compiled[0].resource
+    assert resource.grid == (2, 3, 3)
+    assert "for v_" not in resource.source
+    assert "mask=" in resource.source
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    runtime = TorchCudaExecutionRuntime(resource_type=type(resource))
+    executable = prepare(
+        plan,
+        schedule=schedule,
+        runtime=runtime,
+        memory_plan=memory_plan,
+        compiled=compiled,
+        backend=backend,
+        constants=(),
+    )
+    state_values = torch.linspace(-1, 1, 2 * 257 * 3, device="cuda:0").reshape(
+        2, 257, 3
+    )
+    gate_values = torch.linspace(-0.5, 0.5, 257, device="cuda:0").reshape(1, 257, 1)
+    values = {state.node: state_values, gate.node: gate_values}
+    inputs = tuple(
+        runtime.adapt_buffer(values[schedule.buffers[index].node], writable=False)
+        for index in memory_plan.external_input_buffer_ids
+    )
+    try:
+        actual = executable.run(inputs)[0].tensor
+        torch.testing.assert_close(actual, state_values + gate_values * 2)
+    finally:
+        executable.clear()
+        runtime.clear()
+
+
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+def test_real_phase3a_positive_index_mod_reshape_matches_torch() -> None:
+    import torch
+
+    source = Tensor.input(
+        "triton_phase3a_index_source", (256,), dtype="int64", device="gpu"
+    )
+    output = source.reshape((2, 128))
+    schedule = create_schedule(output, use_cache=False)
+    assert len(schedule.kernels) == 1
+    memory_plan = plan_memory(schedule)
+    backend = TritonBackend(TritonOptions(replay="off"))
+    compiled = compile_schedule(schedule, backend=backend)
+    resource = compiled[0].resource
+    assert resource.grid == (2,)
+    assert "_smol_floor_mod" in resource.source
+    assert "for v_" not in resource.source
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    runtime = TorchCudaExecutionRuntime(resource_type=type(resource))
+    executable = prepare(
+        plan,
+        schedule=schedule,
+        runtime=runtime,
+        memory_plan=memory_plan,
+        compiled=compiled,
+        backend=backend,
+        constants=(),
+    )
+    source_values = torch.arange(256, device="cuda:0", dtype=torch.int64)
+    inputs = tuple(
+        runtime.adapt_buffer(source_values, writable=False)
+        for _ in memory_plan.external_input_buffer_ids
+    )
+    try:
+        actual = executable.run(inputs)[0].tensor
+        torch.testing.assert_close(actual, source_values.reshape(2, 128))
+    finally:
+        executable.clear()
+        runtime.clear()
+
+
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
 def test_real_launch_waits_for_non_owned_producer_stream() -> None:
     import torch
 
