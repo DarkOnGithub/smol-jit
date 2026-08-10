@@ -47,6 +47,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--prompt", default="Hello", help="plain text prompt")
     parser.add_argument("--max-new-tokens", type=int, default=32)
     parser.add_argument(
+        "--compile",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="compile the reference model before generation (default: enabled)",
+    )
+    parser.add_argument(
         "--device", default="auto", help="torch device, or auto (default: auto)"
     )
     parser.add_argument(
@@ -146,6 +152,35 @@ def load_reference_model(model_name: str, checkpoint: str, device: torch.device)
     return GPT.from_pretrained(checkpoint).to(device).eval()
 
 
+def _build_generation_stream(model, input_ids: torch.Tensor, args, tokenizer, max_new_tokens: int):
+    generation_args = {
+        "max_new_tokens": max_new_tokens,
+        "temperature": args.temperature,
+        "top_k": args.top_k,
+    }
+    if args.model == "qwen35":
+        generation_args["stop_tokens"] = qwen_stop_tokens(tokenizer)
+    return model.generate_stream(input_ids, **generation_args)
+
+
+def _warm_up_generation(model, input_ids: torch.Tensor, args, tokenizer) -> None:
+    cpu_rng_state = torch.get_rng_state()
+    cuda_rng_state = torch.cuda.get_rng_state_all() if input_ids.is_cuda else None
+    try:
+        with torch.inference_mode():
+            # Generate at least one token so the decode path is compiled even
+            # when the requested generation is empty.
+            stream = _build_generation_stream(
+                model, input_ids, args, tokenizer, 1
+            )
+            for _ in stream:
+                pass
+    finally:
+        torch.set_rng_state(cpu_rng_state)
+        if cuda_rng_state is not None:
+            torch.cuda.set_rng_state_all(cuda_rng_state)
+
+
 def run(args: argparse.Namespace) -> int:
     if args.max_new_tokens < 0:
         raise ValueError("--max-new-tokens must be non-negative")
@@ -158,32 +193,32 @@ def run(args: argparse.Namespace) -> int:
     device = resolve_device(args.device)
     tokenizer_checkpoint = checkpoint
     model = load_reference_model(args.model, checkpoint, device)
+    if args.compile:
+        setattr(model, "forward", torch.compile(model.forward, dynamic=True))
     tokenizer = load_tokenizer(tokenizer_checkpoint)
     input_ids = encode_prompt(tokenizer, args.prompt, args.model).to(device)
+    if args.compile:
+        _warm_up_generation(model, input_ids, args, tokenizer)
 
     generation_start = time.perf_counter()
+    generated_count = 0
+    decoded = ""
     with torch.inference_mode():
-        if args.model == "qwen35":
-            generated = model.generate(
-                input_ids,
-                max_new_tokens=args.max_new_tokens,
-                stop_tokens=qwen_stop_tokens(tokenizer),
-                temperature=args.temperature,
-                top_k=args.top_k,
-            )
-        else:
-            generated = model.generate(
-                input_ids,
-                max_new_tokens=args.max_new_tokens,
-                temperature=args.temperature,
-                top_k=args.top_k,
-            )
+        stream = _build_generation_stream(
+            model, input_ids, args, tokenizer, args.max_new_tokens
+        )
+        for _, generated in stream:
+            generated_count += 1
+            output_ids = generated[0, input_ids.shape[1]:]
+            current = tokenizer.decode(output_ids.tolist(), skip_special_tokens=True)
+            if current.startswith(decoded):
+                new_text = current[len(decoded):]
+                if new_text:
+                    print(new_text, end="", flush=True)
+                decoded = current
     elapsed = time.perf_counter() - generation_start
 
-    generated_count = max(0, generated.shape[1] - input_ids.shape[1])
-    output_ids = generated[0, input_ids.shape[1]:]
-    output = tokenizer.decode(output_ids.tolist(), skip_special_tokens=True)
-    print(output)
+    print()
     rate = generated_count / elapsed if elapsed > 0 else 0.0
     print(f"Generated {generated_count} tokens in {elapsed:.2f}s ({rate:.1f} tok/s)")
     return 0

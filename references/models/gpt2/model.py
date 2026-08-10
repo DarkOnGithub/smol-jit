@@ -272,6 +272,24 @@ class GPT(nn.Module):
         top_k: Optional[int] = None,
     ) -> torch.Tensor:
         """Greedily (by default) or randomly generate tokens from token IDs."""
+        generated = input_ids
+        for _, generated in self.generate_stream(
+            input_ids, max_new_tokens, temperature, top_k
+        ):
+            pass
+        if generated.ndim == 1:
+            generated = generated.unsqueeze(0)
+        return generated
+
+    @torch.inference_mode()
+    def generate_stream(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int,
+        temperature: float = 0.0,
+        top_k: Optional[int] = None,
+    ):
+        """Yield each generated token and the complete sequence so far."""
         if not isinstance(max_new_tokens, int) or max_new_tokens < 0:
             raise ValueError("max_new_tokens must be a non-negative integer")
         if temperature < 0:
@@ -298,8 +316,8 @@ class GPT(nn.Module):
             generated = torch.cat((generated, next_token), dim=1)
             if generated.shape[1] > self.config.context_length:
                 raise ValueError("generation would exceed block_size")
+            yield int(next_token[0, 0]), generated
             logits, cache = self(next_token, past_key_values=cache, use_cache=True)
-        return generated
 
     @classmethod
     def from_pretrained(cls, model_type: str = "gpt2") -> "GPT":
