@@ -24,6 +24,7 @@ from execution import (
 from graph.ops import GraphOp
 from observability import stage
 from schedule import KernelLimits, create_schedule, plan_memory
+from schedule.memory import MemoryConstraints
 
 
 def _validate_sampling_options(
@@ -300,10 +301,15 @@ def _build_graph_spec(
     stable_input_nodes: tuple[object, ...] = (),
     stage_prefix: str = "gpt2",
     error_prefix: str = "GPT-2",
+    memory_constraints: MemoryConstraints | None = None,
 ) -> _GraphSpec:
     with stage(f"{stage_prefix}.graph.{name}"):
         schedule = create_schedule(outputs, limits=limits, use_cache=False)
-        memory_plan = plan_memory(schedule)
+        memory_plan = (
+            plan_memory(schedule, constraints=memory_constraints)
+            if memory_constraints is not None
+            else plan_memory(schedule)
+        )
         stable_ids: set[int] = set()
         for stable_node in stable_input_nodes:
             matches = [

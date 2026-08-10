@@ -1038,6 +1038,38 @@ class _Qwen35SelfAttention(Module):
         """Apply partial 1D RoPE while passing the remaining head dimensions through."""
         if query.shape[-1] != self.head_dim or key.shape[-1] != self.head_dim:
             raise ValueError("Qwen attention heads have the wrong head_dim")
+        if self.device == "gpu":
+            pass_dim = self.head_dim - self.rotary_dim
+            if pass_dim:
+                ones = Tensor.full(
+                    (1, pass_dim), 1.0, dtype=np.float32, device=self.device
+                )
+                zeros = Tensor.full(
+                    (1, pass_dim), 0.0, dtype=np.float32, device=self.device
+                )
+                cos = Tensor.concat((cos, ones), axis=-1)
+                sin = Tensor.concat((sin, zeros), axis=-1)
+            half = self.rotary_dim // 2
+            rotation = np.zeros((self.head_dim, self.head_dim), dtype=np.float32)
+            for index in range(half):
+                rotation[half + index, index] = -1.0
+                rotation[index, half + index] = 1.0
+            rotation_tensor = Tensor.tensor(
+                # The rotation is a model operation, not a RoPE constant.  In
+                # particular, keeping this matrix in fp32 makes the GPU
+                # matmul promote fp16 query/key tensors and consequently
+                # changes the proposal ABI.  cos/sin remain fp32, but the
+                # actual rotation must use the query/model dtype.
+                rotation, dtype=self.dtype, device=self.device
+            )
+            cos = cos.unsqueeze(1)
+            sin = sin.unsqueeze(1)
+            return (
+                query * cos.cast(query.dtype)
+                + query.matmul(rotation_tensor) * sin.cast(query.dtype),
+                key * cos.cast(key.dtype)
+                + key.matmul(rotation_tensor) * sin.cast(key.dtype),
+            )
         cos = cos.unsqueeze(1)
         sin = sin.unsqueeze(1)
         q_rot, q_pass = query[..., : self.rotary_dim], query[..., self.rotary_dim :]
@@ -1141,13 +1173,17 @@ class _Qwen35SelfAttention(Module):
         key_heads = self._expand_kv(updated_key, batch).cast(np.float32)
         value_heads = self._expand_kv(updated_value, batch).cast(np.float32)
         scores = query_heads.matmul(key_heads.transpose(-2, -1)) / np.sqrt(self.head_dim)
-        valid = cache_positions.le(position_vector).reshape((1, 1, 1, self.cache_capacity))
+        valid = cache_positions.le(position_vector).reshape(
+            (1, 1, 1, self.cache_capacity)
+        ).expand((batch, self.num_heads, 1, self.cache_capacity))
         scores = where(valid, scores, -np.finfo(np.float32).max)
         attended = scores.softmax(axis=-1).matmul(value_heads).cast(self.dtype)
         attended = attended.transpose(1, 2).reshape(
             (batch, self.num_heads * self.head_dim)
         )
-        attended = attended * gate.reshape((batch, self.num_heads * self.head_dim)).sigmoid()
+        attended = attended * _qwen_sigmoid(
+            gate.reshape((batch, self.num_heads * self.head_dim))
+        )
         return self.o_proj(attended), new_key, new_value
 
     def forward(self, *args: Any, **kwargs: Any) -> tuple[Tensor, Tensor, Tensor]:
@@ -1181,7 +1217,21 @@ class _Qwen35MLP(Module):
         )
 
     def forward(self, x: Tensor) -> Tensor:
-        return self.down_proj(self.gate_proj(x).silu() * self.up_proj(x))
+        return self.down_proj(_qwen_silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+def _qwen_silu(input: Tensor) -> Tensor:
+    """Evaluate GPU fp16 SiLU in fp32 while preserving the model ABI."""
+    if input.device == "gpu" and input.dtype != np.dtype(np.float32):
+        return input.cast(np.float32).silu().cast(input.dtype)
+    return input.silu()
+
+
+def _qwen_sigmoid(input: Tensor) -> Tensor:
+    """Evaluate GPU fp16 sigmoid in fp32 while preserving the model ABI."""
+    if input.device == "gpu" and input.dtype != np.dtype(np.float32):
+        return input.cast(np.float32).sigmoid().cast(input.dtype)
+    return input.sigmoid()
 
 
 def _stable_softplus(input: Tensor) -> Tensor:
@@ -1249,7 +1299,7 @@ class _Qwen35DepthwiseConv1D(Module):
             if self.kernel_size > 1
             else combined[:, :, :0]
         )
-        return output.silu(), proposed_history
+        return _qwen_silu(output), proposed_history
 
 
 class _Qwen35GatedDeltaNet(Module):
@@ -1372,7 +1422,7 @@ class _Qwen35GatedDeltaNet(Module):
         k = self._repeat_key_heads(k.reshape((batch, self.key_heads, self.key_head_dim)), batch)
         v = v.reshape((batch, self.value_heads, self.value_head_dim))
         z = self.in_proj_z(x).reshape((batch, self.value_heads, self.value_head_dim))
-        beta = self.in_proj_b(x).sigmoid().cast(np.float32)
+        beta = _qwen_sigmoid(self.in_proj_b(x)).cast(np.float32)
         a = self.in_proj_a(x).cast(np.float32) + self.dt_bias.cast(np.float32)
         decay_log = -self.A_log.cast(np.float32).exp() * _stable_softplus(a)
 
