@@ -48,7 +48,7 @@ def test_same_shape_outputs_split_around_requested_different_shape_boundary() ->
     assert schedule.dependencies == ((), (0,), (1,))
 
 
-def test_nonrequested_retained_intermediate_splits_same_shape_group() -> None:
+def test_nonrequested_movement_intermediate_recomputes_across_shape_groups() -> None:
     source = _source((4,))
     x = source + 1
     intermediate = x.reshape(2, 2)
@@ -58,17 +58,97 @@ def test_nonrequested_retained_intermediate_splits_same_shape_group() -> None:
     schedule = create_schedule((x, out, reduction))
     schedule.validate()
 
-    assert len(schedule.kernels) == 4
+    assert len(schedule.kernels) == 2
     assert all(
         dependency < kernel_index
         for kernel_index, dependencies in enumerate(schedule.dependencies)
         for dependency in dependencies
     )
+    assert schedule.kernels[0].outputs == (x.node, out.node)
+    assert schedule.kernels[1].outputs == (reduction.node,)
+    assert not any(
+        boundary.node is intermediate.node
+        for boundary in schedule.boundaries
+    )
+    assert not any(buffer.node is intermediate.node for buffer in schedule.buffers)
+
+
+def test_concat_and_slice_fanout_recomputes_unrequested_movement_ancestry() -> None:
+    history_source = _source((2, 3))
+    current_source = Tensor.input("fanout_current", (2, 1), dtype="float32")
+    concatenated = Tensor.concat((history_source, current_source), axis=1)
+    history = concatenated._slice((slice(None), slice(0, 3)))
+    proposal = concatenated._slice((slice(None), slice(3, 4)))
+    reduced = (proposal + 1).sum(1)
+
+    schedule = create_schedule((history, reduced))
+    schedule.validate()
+
+    assert len(schedule.kernels) == 2
+    assert all(
+        output in (history.node, reduced.node)
+        for kernel in schedule.kernels
+        for output in kernel.outputs
+    )
+    assert all(
+        buffer.node not in (concatenated.node, proposal.node)
+        for buffer in schedule.buffers
+    )
+    assert tuple(item.node for item in schedule.boundaries) == (
+        history.node,
+        reduced.node,
+    )
+    assert all(
+        item.reason is not MaterializationReason.INCOMPATIBLE_FANOUT
+        for item in schedule.boundaries
+    )
+
+
+def test_chained_reshape_permute_expand_recomputes_in_each_output_group() -> None:
+    source = _source((2, 3))
+    reshaped = source.reshape(3, 2)
+    permuted = reshaped.permute(1, 0)
+    expanded = permuted.expand(4, 2, 3)
+    left = expanded._slice((slice(0, 2), slice(None), slice(None)))
+    right = expanded.reshape(4, 6)
+
+    schedule = create_schedule((left, right))
+    schedule.validate()
+
+    assert len(schedule.kernels) == 2
+    assert all(
+        kernel.outputs in ((left.node,), (right.node,)) for kernel in schedule.kernels
+    )
+    movement_nodes = (reshaped.node, permuted.node, expanded.node)
+    assert all(
+        node not in {buffer.node for buffer in schedule.buffers}
+        for node in movement_nodes
+    )
+    assert all(
+        node not in {boundary.node for boundary in schedule.boundaries}
+        for node in movement_nodes
+    )
+
+
+def test_gather_remains_a_materialized_fanout_boundary() -> None:
+    data = _source((2, 3))
+    indices = Tensor.input("fanout_indices", (2, 3), dtype="int64")
+    gathered = data.gather(1, indices)
+    reshaped = gathered.reshape(3, 2)
+    reduced = gathered.sum(1)
+
+    schedule = create_schedule((reshaped, reduced))
+    schedule.validate()
+
     boundary = next(
-        item for item in schedule.boundaries if item.node is intermediate.node
+        item
+        for item in schedule.boundaries
+        if item.node is gathered.node
     )
     assert boundary.reason is MaterializationReason.INCOMPATIBLE_FANOUT
-    assert boundary.consumer is out.node
+    assert any(
+        gathered.node in kernel.outputs for kernel in schedule.kernels
+    )
 
 
 def test_direct_same_shape_requested_chain_stays_one_kernel() -> None:

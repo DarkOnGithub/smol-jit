@@ -15,7 +15,7 @@ from typing import cast
 
 from core.tensor.tensor import TensorNode
 from graph.canonicalize import canonicalize_graph_outputs
-from graph.ops import ELEMENTWISE_OPS, GraphOp
+from graph.ops import ELEMENTWISE_OPS, MOVEMENT_OPS, GraphOp
 from graph.traversal import compute_users_outputs, topological_order_outputs
 
 from ..ir import (
@@ -110,6 +110,26 @@ class _RangeAllocator:
         start = self.next_id
         self.next_id += count
         return start
+
+
+# Phase 2A deliberately keeps this allowlist separate from the broader graph
+# operation classifications.  In particular, GATHER is indexing rather than
+# movement, and reductions, WHERE, and generic elementwise operations must
+# continue to cross incompatible fanout as materialized boundaries.  The
+# existing narrow elementwise-to-reduction exception remains below.
+_RECOMPUTABLE_MOVEMENT_OPS = frozenset(
+    {
+        GraphOp.RESHAPE,
+        GraphOp.PERMUTE,
+        GraphOp.EXPAND,
+        GraphOp.SLICE,
+        GraphOp.CONCAT,
+    }
+)
+if _RECOMPUTABLE_MOVEMENT_OPS != MOVEMENT_OPS:
+    raise RuntimeError(
+        "movement recomputation allowlist must cover only pure movement ops"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -542,10 +562,14 @@ def _propagate_fixpoint(
             continue
         direct_users = _unique_identity(users_by_id.get(node, ()))
         if (
-            actual.op in ELEMENTWISE_OPS
-            and actual.op is not GraphOp.WHERE
-            and len(direct_users) == 1
-            and direct_users[0].op in {GraphOp.SUM, GraphOp.MAX, GraphOp.ARGMAX}
+            actual.op in _RECOMPUTABLE_MOVEMENT_OPS
+            or (
+                actual.op in ELEMENTWISE_OPS
+                and actual.op is not GraphOp.WHERE
+                and len(direct_users) == 1
+                and direct_users[0].op
+                in {GraphOp.SUM, GraphOp.MAX, GraphOp.ARGMAX}
+            )
         ):
             continue
         added.append(actual)

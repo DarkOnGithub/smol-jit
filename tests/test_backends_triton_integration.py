@@ -128,6 +128,56 @@ def test_real_renderer_common_schedule_prepare_run_replay_off() -> None:
 
 
 @pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+def test_real_movement_fanout_recomputation_matches_sm86() -> None:
+    import torch
+
+    history = Tensor.input(
+        "triton_runtime_fanout_history", (2, 3), dtype="float32", device="gpu"
+    )
+    current = Tensor.input(
+        "triton_runtime_fanout_current", (2, 1), dtype="float32", device="gpu"
+    )
+    concatenated = Tensor.concat((history, current), axis=1)
+    history_output = concatenated._slice((slice(None), slice(0, 3)))
+    proposal = concatenated._slice((slice(None), slice(3, 4)))
+    reduced = (proposal + 1).sum(1)
+    schedule = create_schedule((history_output, reduced), use_cache=False)
+    assert len(schedule.kernels) == 2
+
+    memory_plan = plan_memory(schedule)
+    backend = TritonBackend(TritonOptions(replay="off"))
+    compiled = compile_schedule(schedule, backend=backend)
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    runtime = TorchCudaExecutionRuntime(resource_type=type(compiled[0].resource))
+    executable = prepare(
+        plan,
+        schedule=schedule,
+        runtime=runtime,
+        memory_plan=memory_plan,
+        compiled=compiled,
+        backend=backend,
+        constants=(),
+    )
+    history_values = torch.arange(6, device="cuda:0", dtype=torch.float32).reshape(2, 3)
+    current_values = torch.tensor([[10.0], [20.0]], device="cuda:0", dtype=torch.float32)
+    values = {history.node: history_values, current.node: current_values}
+    inputs = tuple(
+        runtime.adapt_buffer(values[schedule.buffers[index].node], writable=False)
+        for index in memory_plan.external_input_buffer_ids
+    )
+    try:
+        actual_history, actual_reduced = executable.run(inputs)
+        torch.testing.assert_close(actual_history.tensor, history_values)
+        torch.testing.assert_close(
+            actual_reduced.tensor,
+            torch.tensor([11.0, 21.0], device="cuda:0", dtype=torch.float32),
+        )
+    finally:
+        executable.clear()
+        runtime.clear()
+
+
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
 def test_real_launch_waits_for_non_owned_producer_stream() -> None:
     import torch
 

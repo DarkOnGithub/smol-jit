@@ -346,6 +346,29 @@ def test_real_parallel_broadcast_permutation_and_multi_output_match_numpy() -> N
 
 
 @pytest.mark.skipif(shutil.which("clang") is None, reason="requires clang")
+def test_real_movement_fanout_recomputation_matches_numpy() -> None:
+    history = Tensor.input("runtime_fanout_history", (2, 3), dtype="float32")
+    current = Tensor.input("runtime_fanout_current", (2, 1), dtype="float32")
+    concatenated = Tensor.concat((history, current), axis=1)
+    history_output = concatenated._slice((slice(None), slice(0, 3)))
+    proposal = concatenated._slice((slice(None), slice(3, 4)))
+    reduced = (proposal + 1).sum(1)
+    history_values = np.arange(6, dtype=np.float32).reshape(2, 3)
+    current_values = np.asarray([[10.0], [20.0]], dtype=np.float32)
+
+    actual = _run_real_schedule(
+        (history_output, reduced), (history_values, current_values)
+    )
+    expected_concat = np.concatenate((history_values, current_values), axis=1)
+    expected = (
+        expected_concat[:, :3],
+        (expected_concat[:, 3:] + 1).sum(axis=1),
+    )
+    for result, wanted in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(result, wanted)
+
+
+@pytest.mark.skipif(shutil.which("clang") is None, reason="requires clang")
 def test_real_compile_rank_three_nested_attention_matches_numpy() -> None:
     from core import Tensor
 

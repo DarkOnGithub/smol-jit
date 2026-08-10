@@ -1024,7 +1024,7 @@ def test_gpt_block_program_28_select_and_float_div_are_status_free_native() -> N
     schedule = create_schedule(
         block.forward_step(hidden, position, key_cache, value_cache)[0], use_cache=False
     )
-    linear = linearize(schedule_one(schedule.kernels[27], CSchedulePolicy()))
+    linear = linearize(schedule_one(schedule.kernels[26], CSchedulePolicy()))
     facts = parallel_access_facts(linear)
     assert facts is not None
     assert sum(item.op is LinearOp.SELECT for item in linear.instructions) == 1

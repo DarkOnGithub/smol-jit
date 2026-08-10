@@ -170,7 +170,7 @@ def test_structural_preflight_closes_scalar_select_in_block_update() -> None:
         triton_schedule._structural_contraction(kernel) is not None
         for kernel in schedule.kernels
     )
-    assert (selected, len(schedule.kernels) - selected) == (7, 21)
+    assert (selected, len(schedule.kernels) - selected) == (7, 20)
 
     def contains_select(expression) -> bool:
         seen: set[int] = set()
