@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+from collections import UserDict
 from pathlib import Path
 from typing import cast
 
@@ -36,7 +37,12 @@ def test_model_defaults_and_checkpoint_resolution() -> None:
 
 @pytest.mark.parametrize(
     "encoded",
-    [np.asarray([3, 4], dtype=np.int64), {"input_ids": [[3, 4]]}, [[3, 4]]],
+    [
+        np.asarray([3, 4], dtype=np.int64),
+        {"input_ids": [[3, 4]]},
+        UserDict({"input_ids": [[3, 4]]}),
+        [[3, 4]],
+    ],
 )
 def test_qwen_chat_template_fallback_and_prompt_normalization(encoded: object) -> None:
     class Tokenizer:

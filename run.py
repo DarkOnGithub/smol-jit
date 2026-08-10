@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from numbers import Integral
 from pathlib import Path
 from typing import Any
@@ -137,7 +137,7 @@ def _normalize_qwen_prompt_ids(encoded: Any):
     """Normalize chat-template output to one non-empty int64 sequence."""
     import numpy as np
 
-    if isinstance(encoded, dict):
+    if isinstance(encoded, Mapping):
         try:
             encoded = encoded["input_ids"]
         except KeyError as error:
