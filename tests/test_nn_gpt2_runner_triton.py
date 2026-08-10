@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -107,21 +108,21 @@ def test_tiny_gpu_evidence_matches_all_paths_on_target() -> None:
         + graphs["head"]["replay_staging_bytes"]
     )
     assert diagnostics["replay_staging_bytes_per_step"] == expanded
-    assert diagnostics["replay_staging_bytes_per_step"] == 1152
+    assert diagnostics["replay_staging_bytes_per_step"] == 128
     assert diagnostics["block_executions_per_step"] == (1, 1)
     assert diagnostics["block_executable_count"] == record["config"]["num_layers"]
     assert diagnostics["block_program_set_shared"] is True
     assert graphs["block"]["executions_per_step"] == record["config"]["num_layers"]
-    assert graphs["block"]["replay_staging_bytes_per_step"] == 1104
-    assert [entry["replay_staging_bytes"] for entry in block_bytes] == [552, 552]
+    assert graphs["block"]["replay_staging_bytes_per_step"] == 80
+    assert [entry["replay_staging_bytes"] for entry in block_bytes] == [40, 40]
     assert graphs["embed"]["staged_input_count"] == 2
     assert graphs["embed"]["staged_input_bytes"] == 16
     assert graphs["embed"]["stable_input_count"] == 2
     assert graphs["embed"]["stable_input_bytes"] == 1280
-    assert all(entry["staged_input_count"] == 4 for entry in block_bytes)
-    assert all(entry["staged_input_bytes"] == 552 for entry in block_bytes)
-    assert all(entry["stable_input_count"] == 12 for entry in block_bytes)
-    assert all(entry["stable_input_bytes"] == 3488 for entry in block_bytes)
+    assert all(entry["staged_input_count"] == 2 for entry in block_bytes)
+    assert all(entry["staged_input_bytes"] == 40 for entry in block_bytes)
+    assert all(entry["stable_input_count"] == 14 for entry in block_bytes)
+    assert all(entry["stable_input_bytes"] == 4000 for entry in block_bytes)
     assert graphs["head"]["staged_input_count"] == 1
     assert graphs["head"]["staged_input_bytes"] == 32
     assert graphs["head"]["stable_input_count"] == 3
@@ -132,7 +133,7 @@ def test_tiny_gpu_evidence_matches_all_paths_on_target() -> None:
         + graphs["head"]["replay_staging_bytes"]
     )
     assert runs["triton_auto"]["staging_bytes"] == diagnostics["replay_staging_bytes_per_step"]
-    assert runs["triton_auto"]["replay_staging_bytes_per_step"] == 1152
+    assert runs["triton_auto"]["replay_staging_bytes_per_step"] == 128
     assert runs["triton_off"]["ordinary_compile_seconds"] >= 0
     assert isinstance(runs["triton_off"]["ordinary_first_step_jit_warmup_ms"], (int, float))
     assert isinstance(record["ordinary_first_step_jit_warmup_ms"], (int, float))
@@ -169,6 +170,7 @@ def test_required_replay_captures_one_stable_parameter_set_per_gpu_layer() -> No
     _require_target()
     state = _state(np.dtype(np.float32), seed=23)
     runner = GPT2Runner(_model(np.dtype(np.float32), "gpu", state), device="gpu", replay="required")
+    typed_runner = cast(Any, runner)
     try:
         assert runner.block_executables is not None
         assert len(runner.block_executables) == 2
@@ -176,11 +178,87 @@ def test_required_replay_captures_one_stable_parameter_set_per_gpu_layer() -> No
         assert all(executable.executable.replay_enabled for executable in runner.block_executables)
         first_stable = runner.block_executables[0].executable._stable_inputs
         second_stable = runner.block_executables[1].executable._stable_inputs
-        assert len(first_stable) == len(second_stable) == 12
+        assert len(first_stable) == len(second_stable) == 14
+        first_plan = runner.block_executables[0]
+        staged_names = {
+            name
+            for name, mode in zip(
+                first_plan.input_names,
+                first_plan.plan.input_binding_modes,
+                strict=True,
+            )
+            if mode.name == "STAGED"
+        }
+        assert staged_names == {"hidden", "position"}
+        assert any(value is typed_runner.key_cache[0] for value in first_stable)
+        assert any(value is typed_runner.value_cache[0] for value in first_stable)
+        assert any(value is typed_runner.key_cache[1] for value in second_stable)
+        assert any(value is typed_runner.value_cache[1] for value in second_stable)
         assert any(left is not right for left, right in zip(first_stable, second_stable, strict=True))
         assert runner.embed_executable is not None and runner.embed_executable.executable.replay_enabled
         assert runner.head_executable is not None and runner.head_executable.executable.replay_enabled
         logits = runner.step(1)
         assert logits.shape == (1, 32)
+    finally:
+        runner.close()
+
+
+def test_required_replay_rejects_cross_layer_and_same_shape_cache_rebinding() -> None:
+    _require_target()
+    import torch
+
+    state = _state(np.dtype(np.float32), seed=29)
+    runner = GPT2Runner(_model(np.dtype(np.float32), "gpu", state), device="gpu", replay="required")
+    typed_runner = cast(Any, runner)
+    try:
+        assert runner.block_executables is not None
+        executable = runner.block_executables[0].executable
+        stable_values = iter(executable._stable_inputs)
+        bindings: list[object] = []
+        key_input_index: int | None = None
+        for ref, mode in zip(executable._plan.inputs, executable._plan.input_binding_modes, strict=True):
+            if mode.name == "STABLE":
+                value = next(stable_values)
+                bindings.append(value)
+                if value is typed_runner.key_cache[0]:
+                    key_input_index = ref.input_index
+            else:
+                bindings.append(typed_runner._token_buffer)
+        assert key_input_index is not None
+
+        cross_layer = list(bindings)
+        cross_layer[key_input_index] = typed_runner.key_cache[1]
+        with pytest.raises(ValueError, match="STABLE binding is not the prepare-time adapter"):
+            executable._validate_stable_run_bindings(tuple(cross_layer))
+
+        replacement = runner._adapt_cuda_tensor(
+            torch.empty_like(typed_runner.key_cache[0].tensor), writable=True
+        )
+        same_shape = list(bindings)
+        same_shape[key_input_index] = replacement
+        with pytest.raises(ValueError, match="STABLE binding is not the prepare-time adapter"):
+            executable._validate_stable_run_bindings(tuple(same_shape))
+    finally:
+        runner.close()
+
+
+def test_required_replay_reset_preserves_cache_storage_and_zeroes_contents() -> None:
+    _require_target()
+    state = _state(np.dtype(np.float32), seed=31)
+    runner = GPT2Runner(_model(np.dtype(np.float32), "gpu", state), device="gpu", replay="required")
+    typed_runner = cast(Any, runner)
+    try:
+        runner.step(1)
+        cache_adapters = (*typed_runner.key_cache, *typed_runner.value_cache)
+        signatures = tuple(typed_runner.runtime.physical_signature(cache) for cache in cache_adapters)
+        runner.reset()
+        synchronize = getattr(runner.runtime, "synchronize", None)
+        if callable(synchronize):
+            synchronize()
+        assert cache_adapters == (*typed_runner.key_cache, *typed_runner.value_cache)
+        assert signatures == tuple(typed_runner.runtime.physical_signature(cache) for cache in cache_adapters)
+        keys, values = _runner_cache(runner)
+        assert all(np.count_nonzero(cache) == 0 for cache in (*keys, *values))
+        assert runner.position == 0
     finally:
         runner.close()

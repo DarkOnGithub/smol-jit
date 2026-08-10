@@ -90,6 +90,7 @@ class GPT2Runner:
         self.head_executable: GraphExecutable | None = None
         self._block_parameter_names: tuple[str, ...] = ()
         self._block_parameter_nodes: tuple[Tensor, ...] = ()
+        self._block_cache_nodes: tuple[object, ...] = ()
         self._layer_parameters: tuple[dict[str, np.ndarray], ...] = ()
         self._layer_parameter_bindings: tuple[dict[str, object], ...] = ()
         self._parameter_buffers: dict[str, object] = {}
@@ -514,6 +515,7 @@ class GPT2Runner:
         block_hidden, block_key, block_value = template.forward_step(
             hidden, position, key_cache, value_cache
         )
+        self._block_cache_nodes = (key_cache.node, value_cache.node)
         layer_parameters: list[dict[str, np.ndarray]] = []
         for index, layer in enumerate(configured_layers(self.model)):
             current = tuple(layer.named_parameters())
@@ -543,6 +545,7 @@ class GPT2Runner:
                 name="block",
                 stable_input_nodes=(
                     tuple(parameter.node for parameter in self._block_parameter_nodes)
+                    + self._block_cache_nodes
                     if self.device == "gpu"
                     else ()
                 ),
@@ -664,6 +667,10 @@ class GPT2Runner:
                                     self._block_parameter_nodes,
                                     strict=True,
                                 )
+                            )
+                            + (
+                                (self._block_cache_nodes[0], self.key_cache[layer]),
+                                (self._block_cache_nodes[1], self.value_cache[layer]),
                             ),
                         )
                         if self.device == "gpu"
