@@ -374,6 +374,40 @@ def test_every_alu_form_emits_a_triton_source_case(op: ALUOp) -> None:
     assert "v_2" in rendered.source
 
 
+@pytest.mark.parametrize(
+    ("dtype", "operand_cast", "result_token"),
+    [
+        (np.dtype("float16"), "(v_0).to(tl.float32)", "tl.float16"),
+        (np.dtype(ml_dtypes.bfloat16), "(v_0).to(tl.float32)", "tl.bfloat16"),
+        (np.dtype("float32"), "v_0", "tl.float32"),
+    ],
+)
+@pytest.mark.parametrize(
+    "op", [ALUOp.EXP, ALUOp.LOG, ALUOp.RSQRT, ALUOp.SIN, ALUOp.COS]
+)
+def test_low_precision_unary_intrinsics_widen_only_the_operand(
+    dtype: np.dtype,
+    operand_cast: str,
+    result_token: str,
+    op: ALUOp,
+) -> None:
+    value_type = ValueType(dtype)
+    rendered = render_triton_kernel(
+        LinearKernelIR(
+            (),
+            (),
+            0,
+            (
+                LinearInstr(0, LinearOp.CONST, Result(0, value_type), (), ConstAttrs(1.0)),
+                LinearInstr(1, LinearOp.ALU, Result(1, value_type), (0,), ALUAttrs(op)),
+            ),
+        )
+    )
+
+    intrinsic = f"tl.{op.name.lower()}"
+    assert f"v_1 = ({intrinsic}({operand_cast})).to({result_token})" in rendered.source
+
+
 @pytest.mark.parametrize("op", tuple(CompareOp))
 def test_every_compare_form_emits_a_triton_source_case(op: CompareOp) -> None:
     value_type = ValueType(np.dtype("int32"))

@@ -98,6 +98,53 @@ def test_real_renderer_backend_runtime_scalar_tail_and_multidimensional(
 
 
 @pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
+def test_real_low_precision_unary_intrinsics_share_one_compile() -> None:
+    import torch
+
+    for dtype, torch_dtype in (("float16", torch.float16), ("bfloat16", torch.bfloat16)):
+        source = Tensor.input(
+            f"triton_bounded_unary_{dtype}", (257,), dtype=dtype, device="gpu"
+        )
+        expression = source.exp() + source.log() + source.rsqrt() + source.sin() + source.cos()
+        schedule = create_schedule(expression, use_cache=False)
+        assert len(schedule.kernels) == 1
+        memory_plan = plan_memory(schedule)
+        backend = TritonBackend(TritonOptions(replay="off"))
+        compiled = compile_schedule(schedule, backend=backend)
+        resource = compiled[0].resource
+        assert all(
+            f"tl.{name}((" in resource.source
+            for name in ("exp", "log", "rsqrt", "sin", "cos")
+        )
+        plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+        runtime = TorchCudaExecutionRuntime(resource_type=type(resource))
+        executable = prepare(
+            plan,
+            schedule=schedule,
+            runtime=runtime,
+            memory_plan=memory_plan,
+            compiled=compiled,
+            backend=backend,
+            constants=(),
+        )
+        values = torch.linspace(0.25, 2.0, 257, device="cuda:0", dtype=torch_dtype)
+        reference = (
+            values.float().exp().to(torch_dtype)
+            + values.float().log().to(torch_dtype)
+            + values.float().rsqrt().to(torch_dtype)
+            + values.float().sin().to(torch_dtype)
+            + values.float().cos().to(torch_dtype)
+        )
+        try:
+            actual = executable.run((runtime.adapt_buffer(values, writable=False),))[0].tensor
+            assert bool(torch.isfinite(actual).all())
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        finally:
+            executable.clear()
+            runtime.clear()
+
+
+@pytest.mark.skipif(not _target_cuda_available(), reason="requires the target cuda:0 SM86 GPU")
 def test_real_renderer_common_schedule_prepare_run_replay_off() -> None:
     import torch
 

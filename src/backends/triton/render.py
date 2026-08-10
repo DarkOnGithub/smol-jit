@@ -844,7 +844,16 @@ class _Renderer:
             if is_integer_dtype(dtype) and dtype.itemsize < 8:
                 wide = "tl.int64" if dtype.kind == "i" else "tl.uint64"
                 operand = f"({operand}).to({wide})"
-            if is_bfloat16_dtype(dtype):
+            if is_bfloat16_dtype(dtype) or (
+                dtype == np.dtype("float16")
+                and attrs.op in {
+                    ALUOp.EXP,
+                    ALUOp.LOG,
+                    ALUOp.RSQRT,
+                    ALUOp.SIN,
+                    ALUOp.COS,
+                }
+            ):
                 operand = f"({operand}).to(tl.float32)"
             operation = {
                 ALUOp.NEG: f"-({operand})",
