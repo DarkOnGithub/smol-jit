@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import argparse
-import json
+import os
+import resource
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from numbers import Integral
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
+
+# Keep Hugging Face snapshot/Xet transfer bars out of the CLI's timed progress.
+os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
 
 _ROOT = Path(__file__).resolve().parent
 if str(_ROOT / "src") not in sys.path:
@@ -33,31 +38,236 @@ QWEN_STOP_TOKEN_FALLBACKS = {
 }
 
 
-class StderrObserver:
-    """Plain deterministic observer suitable for terminals and redirected logs."""
+@dataclass(frozen=True)
+class _GraphTimingSnapshot:
+    kernels: int
+    scheduling: float
+    memory_planning: float
+    native_compile: float
 
-    def __init__(self) -> None:
-        self._last: dict[str, int] = {}
+
+class StderrObserver:
+    """Compact stage timer suitable for terminals and redirected logs."""
+
+    _COMPILE_STAGES: ClassVar[tuple[str, ...]] = (
+        "gpt2.runner.compile",
+        "qwen.runner.compile",
+    )
+    _SCHEDULING_STAGES: ClassVar[tuple[str, ...]] = (
+        "scheduler.canonicalization",
+        "scheduler.rangeification",
+        "scheduler.lowering",
+        "scheduler.schedule_build",
+        "execution.global_scheduling",
+        "execution.linearization",
+    )
+    _PREPARATION_STAGES: ClassVar[tuple[str, ...]] = (
+        "runtime.program_preparation",
+        "runtime.prepare",
+    )
+    _GRAPH_LABELS: ClassVar[dict[str, str]] = {
+        "embed": "Embedding graph",
+        "embed_rope": "Embedding/RoPE graph",
+        "block": "Transformer block graph",
+        "full_block": "Full-attention graph",
+        "delta_block": "Linear-attention graph",
+        "head": "Output head graph",
+    }
+    _LABELS: ClassVar[dict[str, str]] = {
+        "run.model_load": "Model loaded",
+        "gpt2.runner.compile": "Kernels compiled",
+        "qwen.runner.compile": "Kernels compiled",
+        "run.tokenizer_load": "Tokenizer loaded",
+    }
+
+    def __init__(self, *, enabled: bool = True) -> None:
+        self.enabled = enabled
+        self._started: dict[str, list[float]] = {}
+        self._elapsed: dict[str, list[float]] = {}
+        self._compiled_kernels = 0
+        self._graph_snapshots: dict[str, list[_GraphTimingSnapshot]] = {}
 
     @staticmethod
     def _write(line: str) -> None:
         print(line, file=sys.stderr, flush=True)
 
     def on_stage_start(self, name: str, **_context: object) -> None:
-        self._write(f"progress start {name}")
+        self._started.setdefault(name, []).append(time.perf_counter())
+        if self._is_graph_stage(name):
+            self._graph_snapshots.setdefault(name, []).append(self._graph_snapshot())
 
     def on_stage_end(self, name: str, **context: object) -> None:
-        suffix = context.get("error")
-        self._write(f"progress {'failed' if suffix else 'done'} {name}")
+        starts = self._started.get(name)
+        elapsed = 0.0
+        if starts:
+            elapsed = time.perf_counter() - starts.pop()
+            self._elapsed.setdefault(name, []).append(elapsed)
+        if name == "execution.kernel_compilation":
+            total = context.get("total")
+            if isinstance(total, Integral) and not isinstance(total, bool):
+                self._compiled_kernels += int(total)
+        if not self.enabled:
+            return
+        error = context.get("error")
+        status = "failed" if error else "done"
+        if self._is_graph_stage(name):
+            self._write_graph_completion(name, elapsed, status=status)
+            return
+        label = self._LABELS.get(name)
+        if label is None:
+            return
+        if name in self._COMPILE_STAGES and not error:
+            preparation = self.elapsed(*self._PREPARATION_STAGES) or 0.0
+            self._write(f"[done] Runtime prepared ({preparation:.2f}s)")
+        self._write(f"[{status}] {label} ({elapsed:.2f}s)")
 
     def on_progress(
         self, name: str, completed: int, total: int, **_context: object
     ) -> None:
-        previous = self._last.get(name, -1)
-        stride = max(1, total // 10) if total else 1
-        if completed == total or (total > 10 and completed - previous >= stride):
-            self._last[name] = completed
-            self._write(f"progress {name} {completed}/{total}")
+        # Per-item updates are intentionally omitted. The enclosing stage emits
+        # one useful, timed completion line instead of a stream of counters.
+        del name, completed, total
+
+    def elapsed(self, *names: str) -> float | None:
+        """Return the total recorded time for the requested stage names."""
+        durations = [value for name in names for value in self._elapsed.get(name, ())]
+        return sum(durations) if durations else None
+
+    @staticmethod
+    def _is_graph_stage(name: str) -> bool:
+        return name.startswith(("gpt2.graph.", "qwen.graph."))
+
+    def _graph_snapshot(self) -> _GraphTimingSnapshot:
+        return _GraphTimingSnapshot(
+            kernels=self._compiled_kernels,
+            scheduling=self.elapsed(*self._SCHEDULING_STAGES) or 0.0,
+            memory_planning=self.elapsed("memory.planning") or 0.0,
+            native_compile=self.elapsed("execution.kernel_compilation") or 0.0,
+        )
+
+    def _write_graph_completion(
+        self,
+        name: str,
+        elapsed: float,
+        *,
+        status: str,
+    ) -> None:
+        snapshots = self._graph_snapshots.get(name)
+        before = snapshots.pop() if snapshots else _GraphTimingSnapshot(0, 0.0, 0.0, 0.0)
+        after = self._graph_snapshot()
+        graph_name = name.rsplit(".", 1)[-1]
+        label = self._GRAPH_LABELS.get(graph_name, graph_name.replace("_", " ").title())
+        kernel_count = after.kernels - before.kernels
+        self._write(
+            f"[{status}] {label} ({elapsed:.2f}s, {kernel_count} kernels)"
+        )
+        self._write(
+            "       "
+            f"scheduling {after.scheduling - before.scheduling:.2f}s, "
+            f"memory planning {after.memory_planning - before.memory_planning:.2f}s, "
+            f"native compile {after.native_compile - before.native_compile:.2f}s"
+        )
+
+
+def _format_bytes(size: int | None) -> str:
+    if size is None:
+        return "unknown"
+    value = float(size)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024.0 or unit == "TiB":
+            if unit in {"B", "KiB"}:
+                return f"{value:.0f} {unit}"
+            return f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{value:.1f} TiB"
+
+
+def _process_rss_bytes() -> int | None:
+    """Return current resident memory on Linux, with a portable peak fallback."""
+    try:
+        with open("/proc/self/statm", encoding="ascii") as statm:
+            resident_pages = int(statm.read().split()[1])
+        return resident_pages * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, IndexError):
+        try:
+            peak = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        except (OSError, ValueError):
+            return None
+        # Linux reports KiB; macOS and the BSDs report bytes.
+        return peak * 1024 if sys.platform.startswith("linux") else peak
+
+
+def _runner_summary(runner: Any) -> tuple[str | None, bool | None]:
+    """Extract the backend and replay state without dumping full diagnostics."""
+    try:
+        diagnostics = runner.diagnostics
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return None, None
+    if not isinstance(diagnostics, Mapping):
+        return None, None
+    backend = diagnostics.get("backend")
+    replay = diagnostics.get("replay_enabled_for_step")
+    return (
+        str(backend) if backend is not None else None,
+        replay if isinstance(replay, bool) else None,
+    )
+
+
+def _memory_summary(runner: object, *, device: str) -> str:
+    parts = [f"{_format_bytes(_process_rss_bytes())} RSS"]
+    if device != "gpu":
+        return " | ".join(parts)
+
+    torch_module = getattr(runner, "_torch", None)
+    cuda = getattr(torch_module, "cuda", None)
+    allocated = getattr(cuda, "memory_allocated", None)
+    reserved = getattr(cuda, "memory_reserved", None)
+    if not callable(allocated) or not callable(reserved):
+        return " | ".join(parts)
+    try:
+        allocated_bytes = int(allocated())
+        reserved_bytes = int(reserved())
+    except (RuntimeError, TypeError, ValueError):
+        return " | ".join(parts)
+    parts.append(
+        f"{_format_bytes(allocated_bytes)} GPU allocated"
+        f" ({_format_bytes(reserved_bytes)} reserved)"
+    )
+    return " | ".join(parts)
+
+
+def _print_generation_header(
+    args: argparse.Namespace,
+    runner: object,
+    *,
+    prompt_tokens: int,
+    compile_seconds: float,
+) -> None:
+    """Print a compact runtime summary immediately before token streaming."""
+    kernels = getattr(runner, "compiled_kernel_count", None)
+    kernel_text = str(kernels) if isinstance(kernels, Integral) else "unknown"
+    backend, replay = _runner_summary(runner)
+    runtime = f"{args.model} | {args.device} | {args.dtype}"
+    if backend:
+        runtime += f" | {backend}"
+    replay_text = ""
+    if replay is not None:
+        replay_text = f" | replay {'on' if replay else 'off'}"
+    sampling = "greedy" if args.temperature == 0 else f"temperature {args.temperature:g}"
+    if args.top_k is not None:
+        sampling += f" | top-k {args.top_k}"
+
+    print(f"Ready: {runtime}{replay_text}")
+    print(
+        f"Compile: {kernel_text} kernels in {compile_seconds:.2f}s"
+        f" | memory {_memory_summary(runner, device=args.device)}"
+    )
+    print(
+        f"Prompt: {prompt_tokens} tokens | max new {args.max_new_tokens}"
+        f" | {sampling}"
+    )
+    print("Output:")
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run a prompt through the current model runner.")
@@ -237,25 +447,43 @@ def _stream_token_callback(tokenizer: Any) -> Callable[[int], None]:
     return on_token
 
 
-def _run_qwen(args: argparse.Namespace, checkpoint: str, dtype: object) -> int:
+def _run_qwen(
+    args: argparse.Namespace,
+    checkpoint: str,
+    dtype: object,
+    observer: StderrObserver,
+) -> int:
     import numpy as np
 
-    from nn.models import Qwen35Runner
+    from nn.models import Qwen35Runner, load_qwen_pretrained
 
     with stage("run.model_load"):
-        runner = Qwen35Runner.from_pretrained(
+        model = load_qwen_pretrained(
             checkpoint,
             cache_capacity=args.cache_capacity,
             dtype=dtype,
-            max_complexity=args.max_complexity,
-            replay=args.replay,
             device=args.device,
         )
+    compile_started = time.perf_counter()
+    runner = Qwen35Runner(
+        model,
+        max_complexity=args.max_complexity,
+        replay=args.replay,
+        device=args.device,
+    )
+    compile_seconds = time.perf_counter() - compile_started
     try:
         tokenizer = load_tokenizer(checkpoint, trust_remote_code=True)
         prompt_ids = encode_qwen_prompt(tokenizer, args.prompt)
         rng = np.random.default_rng(args.seed) if args.seed is not None else None
         on_token = _stream_token_callback(tokenizer)
+        compile_seconds = observer.elapsed("qwen.runner.compile") or compile_seconds
+        _print_generation_header(
+            args,
+            runner,
+            prompt_tokens=len(prompt_ids),
+            compile_seconds=compile_seconds,
+        )
         generation_started = time.perf_counter()
         with stage("run.generation"):
             generated = runner.generate(
@@ -281,7 +509,7 @@ def _run_qwen(args: argparse.Namespace, checkpoint: str, dtype: object) -> int:
     return 0
 
 
-def _run(args: argparse.Namespace) -> int:
+def _run(args: argparse.Namespace, observer: StderrObserver) -> int:
     import numpy as np
 
     if args.max_new_tokens < 0:
@@ -299,7 +527,7 @@ def _run(args: argparse.Namespace) -> int:
     if model_name == "qwen35":
         if args.cache_capacity <= 0:
             raise ValueError("--cache-capacity must be positive")
-        return _run_qwen(args, checkpoint, dtype)
+        return _run_qwen(args, checkpoint, dtype, observer)
 
     from nn.models import GPT2Runner, load_gpt2_pretrained
 
@@ -318,6 +546,13 @@ def _run(args: argparse.Namespace) -> int:
         prompt_ids = encode_prompt(tokenizer, args.prompt)
         rng = np.random.default_rng(args.seed) if args.seed is not None else None
         on_token = _stream_token_callback(tokenizer)
+        compile_seconds = observer.elapsed("gpt2.runner.compile") or compile_seconds
+        _print_generation_header(
+            args,
+            runner,
+            prompt_tokens=len(prompt_ids),
+            compile_seconds=compile_seconds,
+        )
         generation_started = time.perf_counter()
         with stage("run.generation"):
             generated = runner.generate(
@@ -333,23 +568,19 @@ def _run(args: argparse.Namespace) -> int:
         print()
         generated_count = len(output_ids)
         rate = generated_count / generation_seconds if generation_seconds else 0.0
-        print(f"Compiled 3 GPT-2 graph artifacts in {compile_seconds:.2f}s")
         print(
             f"Generated {generated_count} tokens in {generation_seconds:.2f}s "
             f"({rate:.1f} tok/s)"
         )
-        if args.device == "gpu":
-            print("GPU diagnostics:")
-            print(json.dumps(runner.diagnostics, sort_keys=True))
     finally:
         runner.close()
     return 0
 
 
 def run(args: argparse.Namespace) -> int:
-    observer = None if getattr(args, "no_progress", False) else StderrObserver()
+    observer = StderrObserver(enabled=not getattr(args, "no_progress", False))
     with observer_scope(observer):
-        return _run(args)
+        return _run(args, observer)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
