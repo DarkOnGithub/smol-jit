@@ -4,6 +4,8 @@ import ast
 import sys
 from pathlib import Path
 
+import torch
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
@@ -76,3 +78,12 @@ def test_reference_package_exports_are_importable() -> None:
     for package in (gpt2, qwen35):
         for name in package.__all__:
             assert hasattr(package, name)
+
+
+def test_qwen35_gemma_rms_norm_preserves_input_dtype() -> None:
+    norm = qwen35.GemmaRMSNorm(4)
+
+    for dtype in (torch.float16, torch.bfloat16, torch.float32):
+        output = norm(torch.ones((2, 4), dtype=dtype))
+
+        assert output.dtype == dtype

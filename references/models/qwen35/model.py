@@ -406,7 +406,7 @@ class GemmaRMSNorm(nn.Module):
         dtype = x.dtype
         x = x.float()
         x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.variance_epsilon)
-        return (1.0 + self.weight.float()) * x.to(dtype)
+        return ((1.0 + self.weight.float()) * x).to(dtype)
 
 
 class RMSNormGated(nn.Module):
