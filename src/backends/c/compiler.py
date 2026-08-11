@@ -14,22 +14,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
-import numpy as np
-from schedule.kernel.linear import LinearKernelIR
-
 from backends._shared import IDENTITY as _IDENTITY
 from backends._shared import SYMBOL as _SYMBOL
 from backends._shared import TARGET as _TARGET
 from backends._shared import json_identity
+from schedule.kernel.linear import LinearKernelIR
 
-from .render import (
-    CBufferMetadata as RenderBufferMetadata,
-    CCapabilityError as RenderCapabilityError,
-    RenderedCKernel as CanonicalRenderedKernel,
-    render_c_kernel,
-)
+from .render import ABI_VERSION as C_ABI_VERSION
+from .render import CBufferMetadata, RenderedCKernel, render_c_kernel
+from .render import CCapabilityError as RenderCapabilityError
 
-C_ABI_VERSION = "smol-c-scalar-v1"
 _OPTIMIZATIONS = frozenset({"O0", "O1", "O2", "O3", "Os", "Oz"})
 _OPT_FLAGS = frozenset({"-fvectorize", "-fno-vectorize", "-fslp-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops"})
 _DIAGNOSTIC_FLAGS = frozenset({"-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Werror", "-Rpass=loop-vectorize", "-Rpass=slp-vectorize", "-Rpass-missed=loop-vectorize"})
@@ -70,7 +64,7 @@ class CResourceError(CBackendError):
     """A loaded C resource does not satisfy the fixed ABI."""
 
 
-@dataclass(frozen=True, slots=True, init=False)
+@dataclass(frozen=True, slots=True)
 class COptions:
     clang_path: str | None = None
     target: str | None = None
@@ -80,34 +74,6 @@ class COptions:
     diagnostic_flags: tuple[str, ...] = ()
     timeout: float = 30.0
     replay: str = "auto"
-
-    def __init__(
-        self,
-        clang_path: str | None = None,
-        target: str | None = None,
-        fast_math: bool = True,
-        optimization: str = "O3",
-        optimization_flags: tuple[str, ...] = (),
-        diagnostic_flags: tuple[str, ...] = (),
-        timeout: float = 30.0,
-        replay: str = "auto",
-        **unknown: object,
-    ) -> None:
-        if unknown:
-            raise TypeError(f"unknown C option(s): {', '.join(sorted(unknown))}")
-        values = (
-            ("clang_path", clang_path),
-            ("target", target),
-            ("fast_math", fast_math),
-            ("optimization", optimization),
-            ("optimization_flags", optimization_flags),
-            ("diagnostic_flags", diagnostic_flags),
-            ("timeout", timeout),
-            ("replay", replay),
-        )
-        for name, value in values:
-            object.__setattr__(self, name, value)
-        self.__post_init__()
 
     def __post_init__(self) -> None:
         if self.clang_path is not None and (
@@ -139,48 +105,6 @@ class COptions:
         object.__setattr__(self, "optimization_flags", optimization_flags)
         object.__setattr__(self, "diagnostic_flags", tuple(dict.fromkeys(diagnostics)))
         object.__setattr__(self, "timeout", float(self.timeout))
-
-@dataclass(frozen=True, slots=True)
-class CBufferMetadata:
-    buffer_id: int
-    dtype: np.dtype | None = None
-    shape: tuple[int, ...] = ()
-    nbytes: int | None = None
-    extent: int | None = None
-
-    def __post_init__(self) -> None:
-        if type(self.buffer_id) is not int or self.buffer_id < 0:
-            raise TypeError("buffer metadata id must be a non-negative integer")
-        if self.dtype is not None:
-            dtype = np.dtype(self.dtype)
-            if not dtype.isnative:
-                raise ValueError(f"non-native-endian C storage dtype: {dtype}")
-            if dtype.kind not in {"b", "i", "u", "f"} or dtype.itemsize not in {1, 2, 4, 8}:
-                raise ValueError(f"unsupported C storage dtype: {dtype}")
-            object.__setattr__(self, "dtype", dtype)
-        shape = tuple(self.shape)
-        if any(type(dim) is not int or dim <= 0 for dim in shape):
-            raise ValueError("buffer metadata shape must contain positive integers")
-        if self.extent is not None and (type(self.extent) is not int or self.extent < 0):
-            raise ValueError("buffer metadata extent must be a non-negative integer")
-        if self.nbytes is not None and (type(self.nbytes) is not int or self.nbytes < 0):
-            raise ValueError("buffer metadata nbytes must be non-negative")
-        if self.dtype is not None and self.extent is not None:
-            expected = self.dtype.itemsize * self.extent
-            if self.nbytes is not None and self.nbytes != expected:
-                raise ValueError("buffer metadata nbytes disagrees with dtype and extent")
-            object.__setattr__(self, "nbytes", expected)
-        object.__setattr__(self, "shape", shape)
-
-@dataclass(frozen=True, slots=True)
-class CRenderedKernel:
-    source: str
-    symbol: str
-    abi_version: str = C_ABI_VERSION
-    input_buffers: tuple[CBufferMetadata, ...] = ()
-    output_buffers: tuple[CBufferMetadata, ...] = ()
-    parallelized: bool = False
-
 
 @dataclass(frozen=True, slots=True)
 class ClangProbe:
@@ -218,8 +142,7 @@ def _run(
             cwd=cwd,
             input=input_text,
             text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             timeout=timeout,
         )
     except subprocess.TimeoutExpired as error:
@@ -250,8 +173,8 @@ def probe_clang(
     return ClangProbe(clang, version_result.stdout.splitlines()[0].strip(), target or machine)
 
 
-def _rendered(result: object, kernel: LinearKernelIR) -> CRenderedKernel:
-    if type(result) is not CanonicalRenderedKernel:
+def _rendered(result: object, kernel: LinearKernelIR) -> RenderedCKernel:
+    if type(result) is not RenderedCKernel:
         raise CCapabilityError("C renderer returned a non-canonical rendered kernel")
     source = result.source
     symbol = result.symbol
@@ -262,34 +185,38 @@ def _rendered(result: object, kernel: LinearKernelIR) -> CRenderedKernel:
         raise CCapabilityError("C renderer returned a reserved backend-prefixed token")
     if abi != C_ABI_VERSION:
         raise CCapabilityError(f"unsupported C ABI version: {abi!r}")
+    if (
+        not _IDENTITY.fullmatch(result.source_identity)
+        or f"source_identity={result.source_identity}" not in source
+    ):
+        raise CCapabilityError("C renderer returned an invalid source identity")
     input_ids = tuple(kernel.input_buffer_ids)
     output_ids = tuple(kernel.output_buffer_ids)
-    if len(result.input_buffers) != len(input_ids):
+    if type(result.input_buffers) is not tuple or len(result.input_buffers) != len(input_ids):
         raise CCapabilityError("C renderer input metadata count does not match the kernel")
-    if len(result.output_buffers) != len(output_ids):
+    if type(result.output_buffers) is not tuple or len(result.output_buffers) != len(output_ids):
         raise CCapabilityError("C renderer output metadata count does not match the kernel")
-    if any(type(item) is not RenderBufferMetadata for item in (*result.input_buffers, *result.output_buffers)):
-        raise CCapabilityError("C renderer returned non-canonical buffer metadata")
-    inputs = tuple(CBufferMetadata(item.buffer_id, item.dtype, extent=item.extent) for item in result.input_buffers)
-    outputs = tuple(CBufferMetadata(item.buffer_id, item.dtype, extent=item.extent) for item in result.output_buffers)
-    if tuple(item.buffer_id for item in inputs) != input_ids or tuple(item.buffer_id for item in outputs) != output_ids:
+    if any(
+        type(item) is not CBufferMetadata or item.dtype is None
+        for item in (*result.input_buffers, *result.output_buffers)
+    ):
+        raise CCapabilityError("C renderer returned incomplete buffer metadata")
+    if (
+        tuple(item.buffer_id for item in result.input_buffers) != input_ids
+        or tuple(item.buffer_id for item in result.output_buffers) != output_ids
+    ):
         raise CCapabilityError("C renderer buffer metadata is not in kernel order")
-    if {item.buffer_id for item in inputs} & {item.buffer_id for item in outputs}:
+    if {item.buffer_id for item in result.input_buffers} & {
+        item.buffer_id for item in result.output_buffers
+    }:
         raise CCapabilityError("C renderer reuses a buffer ID across input/output groups")
     parallelized = result.parallelized
     if type(parallelized) is not bool or ("#pragma omp parallel for" in source) != parallelized:
         raise CCapabilityError("C renderer parallelized metadata disagrees with its source")
-    return CRenderedKernel(
-        source,
-        symbol,
-        abi,
-        inputs,
-        outputs,
-        parallelized,
-    )
+    return result
 
 
-def _render(kernel: LinearKernelIR) -> CRenderedKernel:
+def _render(kernel: LinearKernelIR) -> RenderedCKernel:
     try:
         return _rendered(render_c_kernel(kernel), kernel)
     except RenderCapabilityError as error:
@@ -327,7 +254,7 @@ def _argv(
     return args
 
 
-def _identity(rendered: CRenderedKernel, options: COptions, probe: ClangProbe) -> str:
+def _identity(rendered: RenderedCKernel, options: COptions, probe: ClangProbe) -> str:
     source_payload = rendered.source.replace(rendered.symbol, "<symbol>")
     payload = (
         source_payload,
@@ -459,16 +386,12 @@ def compile_c_kernel(kernel: object, options: COptions | None = None) -> CKernel
     validate = getattr(kernel, "validate", None)
     if not callable(validate):
         raise TypeError("kernel must provide LinearKernelIR.validate()")
-    validate()
+    rendered = _render(cast(LinearKernelIR, kernel))
     probe = probe_clang(
         selected.clang_path,
         target=selected.target,
         timeout=selected.timeout,
     )
-    rendered = _render(cast(LinearKernelIR, kernel))
-    dtypes = tuple(item.dtype for item in rendered.input_buffers + rendered.output_buffers)
-    if any(dtype is None for dtype in dtypes):
-        raise CCapabilityError("renderer did not provide dtype metadata for every C buffer")
     directory = tempfile.mkdtemp(prefix="smol-c-")
     resource: CKernelResource | None = None
     try:
@@ -536,17 +459,17 @@ def build_clang_argv(
 __all__ = [
     "C_ABI_VERSION",
     "CBackendError",
+    "CBufferMetadata",
     "CCapabilityError",
     "CCompilationError",
-    "COptions",
-    "CBufferMetadata",
-    "CRenderedKernel",
     "CKernelResource",
+    "COptions",
     "CResourceError",
     "CToolchainError",
     "ClangProbe",
-    "compile_c_kernel",
+    "RenderedCKernel",
     "build_clang_argv",
+    "compile_c_kernel",
     "discover_clang",
     "probe_clang",
 ]

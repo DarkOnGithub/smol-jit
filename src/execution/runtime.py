@@ -24,6 +24,7 @@ from .ir import (
     CompiledProgram,
     ConstantRef,
     ExecutionPlan,
+    ExecutionStep,
     InputBindingMode,
     InputRef,
     KernelCall,
@@ -85,8 +86,11 @@ class ExecutionRuntime(Protocol):
         *,
         offset: int,
         size_bytes: int,
+        dtype: object,
+        shape: tuple[int, ...],
+        writable: bool,
     ) -> PhysicalBuffer:
-        """Return a view; runtimes may additionally accept typed-view kwargs."""
+        """Return an exact typed view into ``arena``."""
         ...
 
     def free_arena(self, arena: PhysicalArena) -> None:
@@ -121,10 +125,12 @@ def _required_callable(runtime: object, name: str) -> Callable[..., object]:
     return cast(Callable[..., object], method)
 
 
-def _contextual_launch_error(
-    error: LaunchError, *, step: int | None, program: int | None, operation: str
-) -> LaunchError:
-    return error.with_context(step=step, program=program, operation=operation)
+def _step_operation(step: ExecutionStep) -> str:
+    if type(step) is KernelCall:
+        return "launch"
+    if type(step) is BufferCopy:
+        return "copy"
+    return "synchronize"
 
 
 def _typed_view(
@@ -136,21 +142,14 @@ def _typed_view(
     dtype: object,
     shape: tuple[int, ...],
 ) -> object:
-    """Use typed views when supported, retaining compatibility with old fakes."""
-    view = _required_callable(runtime, "view")
-    try:
-        return view(
-            arena,
-            offset=offset,
-            size_bytes=size_bytes,
-            dtype=dtype,
-            shape=shape,
-            writable=True,
-        )
-    except TypeError as error:
-        if "unexpected keyword" not in str(error) and "keyword argument" not in str(error):
-            raise
-        return view(arena, offset=offset, size_bytes=size_bytes)
+    return _required_callable(runtime, "view")(
+        arena,
+        offset=offset,
+        size_bytes=size_bytes,
+        dtype=dtype,
+        shape=shape,
+        writable=True,
+    )
 
 
 def _expected_nbytes(spec: TensorSpec) -> int:
@@ -165,10 +164,9 @@ def _expected_nbytes(spec: TensorSpec) -> int:
 def _buffer_metadata(buffer: object, name: str) -> tuple[tuple[int, ...], np.dtype, object, int]:
     if isinstance(buffer, np.ndarray):
         return tuple(buffer.shape), buffer.dtype, "cpu", int(buffer.nbytes)
-    spec = getattr(buffer, "spec", None)
-    shape_value = getattr(buffer, "shape", getattr(spec, "shape", None))
-    dtype_value = getattr(buffer, "dtype", getattr(spec, "dtype", None))
-    device = getattr(buffer, "device", getattr(spec, "device", None))
+    shape_value = getattr(buffer, "shape", None)
+    dtype_value = getattr(buffer, "dtype", None)
+    device = getattr(buffer, "device", None)
     if shape_value is None or dtype_value is None or device is None:
         raise TypeError(f"{name} must expose shape, dtype, and device metadata")
     try:
@@ -176,13 +174,7 @@ def _buffer_metadata(buffer: object, name: str) -> tuple[tuple[int, ...], np.dty
         dtype = np.dtype(dtype_value)
     except (TypeError, ValueError) as error:
         raise TypeError(f"{name} has invalid shape or dtype metadata") from error
-    size_value = next(
-        (
-            getattr(buffer, field, None)
-            for field in ("nbytes", "size_bytes", "byte_size")
-            if getattr(buffer, field, None) is not None
-        ),
-    )
+    size_value = getattr(buffer, "nbytes", None)
     if not isinstance(size_value, int) or isinstance(size_value, bool) or size_value < 0:
         raise TypeError(f"{name} must expose a non-negative integer nbytes")
     return shape, dtype, device, size_value
@@ -454,102 +446,6 @@ def _clear_replay(backend: object, resource: object) -> None:
         _required_callable(resource, "clear")()
 
 
-def _signature_value(value: object) -> object:
-    """Return a stable, value-only description for compatibility checks."""
-    if isinstance(value, np.dtype):
-        return ("dtype", value.str)
-    if isinstance(value, (str, int, float, bool, type(None))):
-        return value
-    if isinstance(value, tuple):
-        return tuple(_signature_value(item) for item in value)
-    if isinstance(value, list):
-        return ("list", tuple(_signature_value(item) for item in value))
-    if isinstance(value, dict):
-        return (
-            "dict",
-            tuple(sorted((str(key), _signature_value(item)) for key, item in value.items())),
-        )
-    dataclass_fields = getattr(type(value), "__dataclass_fields__", None)
-    if dataclass_fields is not None:
-        return (
-            type(value).__module__,
-            type(value).__qualname__,
-            tuple(
-                (name, _signature_value(getattr(value, name)))
-                for name in dataclass_fields
-            ),
-        )
-    return (type(value).__module__, type(value).__qualname__, repr(value))
-
-
-def _backend_signature(backend: object) -> object:
-    custom = getattr(backend, "compatibility_signature", None)
-    if callable(custom):
-        return (type(backend), _signature_value(custom()))
-    options = getattr(backend, "options", None)
-    policy = getattr(backend, "schedule_policy", None)
-    return (
-        type(backend),
-        _signature_value(getattr(backend, "device", None)),
-        _signature_value(getattr(backend, "backend_name", None)),
-        _signature_value(getattr(backend, "capabilities", None)),
-        _signature_value(getattr(policy, "name", None)),
-        _signature_value(getattr(backend, "supports_parallel_compile", None)),
-        _signature_value(options) if options is not None else None,
-        _signature_value(getattr(backend, "configuration", None)),
-    )
-
-
-def _memory_signature(memory_plan: MemoryPlan) -> object:
-    return (
-        memory_plan.kernel_count,
-        memory_plan.buffer_count,
-        memory_plan.device,
-        memory_plan.external_input_buffer_ids,
-        memory_plan.external_constant_buffer_ids,
-        memory_plan.requested_output_buffer_ids,
-        tuple(
-            (
-                item.buffer_id,
-                item.owner,
-                item.first_use,
-                item.last_use,
-                item.shape,
-                np.dtype(item.dtype).str,
-                item.device,
-                item.alignment,
-                item.size_bytes,
-            )
-            for item in memory_plan.lifetimes
-        ),
-        tuple((item.buffer_id, item.offset, item.size_bytes) for item in memory_plan.placements),
-        (
-            memory_plan.arena.device,
-            memory_plan.arena.alignment,
-            memory_plan.arena.size_bytes,
-        ),
-        memory_plan.logical_bytes,
-        memory_plan.peak_live_bytes,
-    )
-
-
-def _plan_signature(plan: ExecutionPlan) -> object:
-    return (
-        tuple((ref.logical_buffer_id, ref.input_index) for ref in plan.inputs),
-        tuple(mode.value for mode in plan.input_binding_modes),
-        tuple((ref.logical_buffer_id, ref.constant_index) for ref in plan.constants),
-        tuple((ref.logical_buffer_id, ref.offset) for ref in plan.outputs),
-        tuple(
-            (item.program_id, item.input_buffer_ids, item.output_buffer_ids)
-            for item in plan.compiled_programs
-        ),
-        tuple(
-            (type(step).__name__, repr(step))
-            for step in plan.steps
-        ),
-    )
-
-
 def _schedule_signature(schedule: Schedule) -> object:
     buffers = []
     for buffer in schedule.buffers:
@@ -571,6 +467,19 @@ def _schedule_signature(schedule: Schedule) -> object:
             (boundary.reason.value, boundary.details)
             for boundary in schedule.boundaries
         ),
+    )
+
+
+def _backend_compatibility_signature(backend: object) -> object:
+    signature = getattr(backend, "compatibility_signature", None)
+    if callable(signature):
+        return signature()
+    return (
+        type(backend),
+        getattr(backend, "backend_name", None),
+        getattr(backend, "device", None),
+        repr(getattr(backend, "options", None)),
+        repr(getattr(backend, "configuration", None)),
     )
 
 
@@ -622,14 +531,6 @@ class PreparedProgramSet:
         return self._replay_reason
 
     @property
-    def replay_enabled(self) -> bool:
-        return self._replay_resource is not None
-
-    @property
-    def compatibility_signature(self) -> object:
-        return self._compatibility_signature
-
-    @property
     def reference_count(self) -> int:
         with self._condition:
             return self._references
@@ -676,8 +577,6 @@ class PreparedProgramSet:
                 return
             self._creator_open = False
         self._release_reference()
-
-    release = close
 
     def _release_reference(self) -> None:
         with self._condition:
@@ -726,11 +625,10 @@ def _program_set_signature(
     backend: object,
 ) -> object:
     return (
-        _plan_signature(plan),
+        plan,
         _schedule_signature(schedule),
-        _memory_signature(memory_plan),
-        _backend_signature(backend),
-        _signature_value(getattr(getattr(backend, "options", None), "replay", None)),
+        memory_plan,
+        _backend_compatibility_signature(backend),
     )
 
 
@@ -760,10 +658,6 @@ class Executable:
         self._memory_plan = memory_plan
         self._runtime = runtime
         self._program_set = program_set
-        # These aliases retain the old inspection surface; cleanup ownership
-        # remains exclusively in PreparedProgramSet.
-        self._backend = program_set.backend
-        self._compiled = program_set.compiled
         self._arena = arena
         self._arena_allocated = arena_allocated
         self._views = views
@@ -773,7 +667,6 @@ class Executable:
         self._stable_signatures = stable_signatures
         self._replay_arena_base = replay_arena_base
         self._local_replay_resource = local_replay_resource
-        self._local_replay_reason = local_replay_reason
         self._replay_resource = (
             local_replay_resource
             if local_replay_resource is not None
@@ -844,6 +737,46 @@ class Executable:
                     f"inputs[{ref.input_index}] STABLE physical binding changed"
                 )
 
+    def _resolve_buffer(self, ref: BufferRef, inputs: tuple[object, ...]) -> object:
+        if type(ref) is InputRef:
+            return inputs[ref.input_index]
+        if type(ref) is ConstantRef:
+            return self._constants[ref.constant_index]
+        if type(ref) is ArenaBufferRef:
+            return self._views[ref.logical_buffer_id]
+        raise TypeError("execution plan contains an unknown BufferRef")
+
+    def _dispatch_non_kernel(
+        self,
+        step: ExecutionStep,
+        inputs: tuple[object, ...],
+        input_sizes: tuple[int, ...],
+    ) -> None:
+        if type(step) is Synchronize:
+            _required_callable(self._runtime, "synchronize")()
+            return
+        if type(step) is not BufferCopy:
+            raise TypeError("execution plan contains an unknown step")
+
+        source = self._resolve_buffer(step.source, inputs)
+        destination = self._resolve_buffer(step.destination, inputs)
+        if type(step.source) is InputRef:
+            source_size = input_sizes[step.source.input_index]
+        elif type(step.source) is ConstantRef:
+            source_size = self._constant_sizes[step.source.constant_index]
+        else:
+            arena_source = cast(ArenaBufferRef, step.source)
+            source_size = self._placement_sizes[arena_source.logical_buffer_id]
+        if step.source_offset + step.nbytes > source_size:
+            raise ValueError("copy source range exceeds source binding")
+        _required_callable(self._runtime, "copy")(
+            source,
+            destination,
+            source_offset=step.source_offset,
+            destination_offset=step.destination_offset,
+            nbytes=step.nbytes,
+        )
+
     def _run_impl(self, inputs: tuple[ExternalBuffer, ...]) -> tuple[PhysicalBuffer, ...]:
         if type(inputs) is not tuple:
             raise TypeError("inputs must be an exact tuple of external buffers")
@@ -861,107 +794,55 @@ class Executable:
                 try:
                     _required_callable(self._runtime, "launch")(
                         self._local_replay_resource,
-                        tuple(inputs) + self._constants + (self._replay_arena_base,),
+                        inputs + self._constants + (self._replay_arena_base,),
                     )
                 except LaunchError as error:
-                    raise _contextual_launch_error(
-                        error, step=None, program=None, operation="replay"
+                    raise error.with_context(
+                        step=None, program=None, operation="replay"
                     ) from error
-            return tuple(self._views[ref.logical_buffer_id] for ref in self._plan.outputs)
+            return tuple(
+                self._views[ref.logical_buffer_id] for ref in self._plan.outputs
+            )
 
-        if self._program_set.replay_resource is not None:
+        replay = self._program_set.replay_resource
+        if replay is not None:
             with self._program_set.replay_dispatch():
                 try:
                     _required_callable(self._runtime, "launch")(
-                        self._program_set.replay_resource,
-                        tuple(inputs) + self._constants + (self._replay_arena_base,),
+                        replay,
+                        inputs + self._constants + (self._replay_arena_base,),
                     )
                 except LaunchError as error:
-                    raise _contextual_launch_error(
-                        error, step=None, program=None, operation="replay"
+                    raise error.with_context(
+                        step=None, program=None, operation="replay"
                     ) from error
-            return tuple(self._views[ref.logical_buffer_id] for ref in self._plan.outputs)
-
-        def resolve(ref: BufferRef) -> object:
-            if type(ref) is InputRef:
-                return inputs[ref.input_index]
-            if type(ref) is ConstantRef:
-                return self._constants[ref.constant_index]
-            if type(ref) is ArenaBufferRef:
-                return self._views[ref.logical_buffer_id]
-            raise TypeError("execution plan contains an unknown BufferRef")
-
-        input_sizes = {
-            ref.logical_buffer_id: size
-            for ref, size in zip(
-                self._plan.inputs,
-                input_size_values,
+            return tuple(
+                self._views[ref.logical_buffer_id] for ref in self._plan.outputs
             )
-        }
-        constant_sizes = {
-            ref.logical_buffer_id: self._constant_sizes[ref.constant_index]
-            for ref in self._plan.constants
-        }
+
         for step_index, step in enumerate(self._plan.steps):
             try:
                 if type(step) is KernelCall:
                     bundle = self._programs[step.program_id]
                     _required_callable(self._runtime, "launch")(
                         bundle.resource,
-                        tuple(resolve(ref) for ref in step.args),
+                        tuple(self._resolve_buffer(ref, inputs) for ref in step.args),
                     )
-                elif type(step) is BufferCopy:
-                    source = resolve(step.source)
-                    destination = resolve(step.destination)
-                    source_ref = cast(InputRef | ConstantRef | ArenaBufferRef, step.source)
-                    if type(step.source) is InputRef:
-                        source_size = input_sizes[source_ref.logical_buffer_id]
-                    elif type(step.source) is ConstantRef:
-                        source_size = constant_sizes[source_ref.logical_buffer_id]
-                    else:
-                        source_size = self._placement_sizes[source_ref.logical_buffer_id]
-                    if step.source_offset + step.nbytes > source_size:
-                        raise ValueError("copy source range exceeds source binding")
-                    _required_callable(self._runtime, "copy")(
-                        source,
-                        destination,
-                        source_offset=step.source_offset,
-                        destination_offset=step.destination_offset,
-                        nbytes=step.nbytes,
-                    )
-                elif type(step) is Synchronize:
-                    _required_callable(self._runtime, "synchronize")()
-                else:  # pragma: no cover - local plan validation rejects this first.
-                    raise TypeError("execution plan contains an unknown step")
+                else:
+                    self._dispatch_non_kernel(step, inputs, input_size_values)
             except LaunchError as error:
-                raise _contextual_launch_error(
-                    error,
+                raise error.with_context(
                     step=step_index,
                     program=step.program_id if type(step) is KernelCall else None,
-                    operation="launch" if type(step) is KernelCall else "copy" if type(step) is BufferCopy else "synchronize",
+                    operation=_step_operation(step),
                 ) from error
-        return tuple(self._views[ref.logical_buffer_id] for ref in self._plan.outputs)
+        return tuple(
+            self._views[ref.logical_buffer_id] for ref in self._plan.outputs
+        )
 
     def _profile_ordinary(
         self, inputs: tuple[object, ...], input_size_values: tuple[int, ...]
     ) -> tuple[tuple[PhysicalBuffer, ...], tuple[KernelTiming, ...], int, int]:
-        def resolve(ref: BufferRef) -> object:
-            if type(ref) is InputRef:
-                return inputs[ref.input_index]
-            if type(ref) is ConstantRef:
-                return self._constants[ref.constant_index]
-            if type(ref) is ArenaBufferRef:
-                return self._views[ref.logical_buffer_id]
-            raise TypeError("execution plan contains an unknown BufferRef")
-
-        input_sizes = {
-            ref.logical_buffer_id: size
-            for ref, size in zip(self._plan.inputs, input_size_values)
-        }
-        constant_sizes = {
-            ref.logical_buffer_id: self._constant_sizes[ref.constant_index]
-            for ref in self._plan.constants
-        }
         timings: list[KernelTiming] = []
         dispatch_ns = 0
         launch_count = 0
@@ -970,7 +851,7 @@ class Executable:
             kernel_started: int | None = None
             try:
                 if type(step) is KernelCall:
-                    args = tuple(resolve(ref) for ref in step.args)
+                    args = tuple(self._resolve_buffer(ref, inputs) for ref in step.args)
                     launch_count += 1
                     kernel_started = time.perf_counter_ns()
                     program = self._programs[step.program_id].resource
@@ -993,29 +874,8 @@ class Executable:
                         _required_callable(self._runtime, "launch")(program, args)
                         duration_ns = time.perf_counter_ns() - kernel_started
                     timings.append(KernelTiming(step_index, step.program_id, duration_ns))
-                elif type(step) is BufferCopy:
-                    source = resolve(step.source)
-                    destination = resolve(step.destination)
-                    source_ref = cast(InputRef | ConstantRef | ArenaBufferRef, step.source)
-                    if type(step.source) is InputRef:
-                        source_size = input_sizes[source_ref.logical_buffer_id]
-                    elif type(step.source) is ConstantRef:
-                        source_size = constant_sizes[source_ref.logical_buffer_id]
-                    else:
-                        source_size = self._placement_sizes[source_ref.logical_buffer_id]
-                    if step.source_offset + step.nbytes > source_size:
-                        raise ValueError("copy source range exceeds source binding")
-                    _required_callable(self._runtime, "copy")(
-                        source,
-                        destination,
-                        source_offset=step.source_offset,
-                        destination_offset=step.destination_offset,
-                        nbytes=step.nbytes,
-                    )
-                elif type(step) is Synchronize:
-                    _required_callable(self._runtime, "synchronize")()
                 else:
-                    raise TypeError("execution plan contains an unknown step")
+                    self._dispatch_non_kernel(step, inputs, input_size_values)
             except LaunchError as error:
                 if type(step) is KernelCall and kernel_started is not None:
                     duration = time.perf_counter_ns() - kernel_started
@@ -1024,15 +884,16 @@ class Executable:
                 error.profile_dispatch_ns = dispatch_ns + time.perf_counter_ns() - dispatch_started
                 error.profile_launch_count = launch_count
                 error.profile_kernel_timings = tuple(timings)
-                raise _contextual_launch_error(
-                    error,
+                raise error.with_context(
                     step=step_index,
                     program=getattr(step, "program_id", None) if type(step) is KernelCall else None,
-                    operation="launch" if type(step) is KernelCall else "copy" if type(step) is BufferCopy else "synchronize",
+                    operation=_step_operation(step),
                 ) from error
             dispatch_ns += time.perf_counter_ns() - dispatch_started
         return (
-            tuple(self._views[ref.logical_buffer_id] for ref in self._plan.outputs),
+            tuple(
+                self._views[ref.logical_buffer_id] for ref in self._plan.outputs
+            ),
             tuple(timings),
             dispatch_ns,
             launch_count,
@@ -1110,8 +971,6 @@ class Executable:
             self.run(inputs)
         return tuple(self.run_profiled(inputs)[1] for _ in range(repetitions))
 
-    profile_repeated = run_profiled_repeated
-
     def clear(self) -> None:
         with self._condition:
             if self._cleared:
@@ -1131,7 +990,7 @@ class Executable:
                 and local_replay is not self._program_set.replay_resource
             ):
                 try:
-                    _clear_replay(self._backend, local_replay)
+                    _clear_replay(self._program_set.backend, local_replay)
                 except Exception as error:  # noqa: BLE001 - replay cleanup is opaque
                     first_error = error
         if self._arena_allocated:
@@ -1154,13 +1013,10 @@ class Executable:
             # Release executable-owned references only after native resources
             # and arena storage have had their chance to clean up.  The plan
             # itself remains immutable and inspectable after clear.
-            self._compiled = ()
             self._programs.clear()
             self._placement_sizes.clear()
             self._arena = None
-            self._backend = None
             self._replay_resource = None
-            self._local_replay_reason = None
             self._replay_arena_base = None
         if first_error is not None:
             raise first_error

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -125,8 +126,7 @@ def _synthetic_float_math_kernel(
 
 
 def _phase3a_map_plan(kernel: RangeKernel):
-    baseline = scheduled.SerialSchedulePolicy().plan_axes(kernel)
-    return triton_schedule._reduction_free_map_plan(kernel, baseline, 128)
+    return triton_schedule._reduction_free_map_plan(kernel, 128)
 
 
 def test_triton_policy_splits_innermost_output_into_program_and_lane_axes() -> None:
@@ -313,7 +313,7 @@ def test_phase3a_reduction_multi_output_and_status_maps_fallback() -> None:
 
     multi_source = Tensor.input("triton_phase3a_multi", (1, 128), dtype="float32")
     multi_schedule = create_schedule(
-        (multi_source + 1, multi_source * 2), use_cache=False
+        (multi_source + 1, multi_source * 2)
     )
     assert len(multi_schedule.kernels) == 1
     multi_ir = schedule_one(
@@ -427,6 +427,48 @@ def test_phase3a_error_bounds_and_cast_remain_fallback() -> None:
     assert _phase3a_map_plan(cast_kernel) is None
 
 
+def test_colliding_store_flat_offset_is_rejected_before_triton_planning() -> None:
+    factory = ExprFactory()
+    source = Tensor.input("triton_flat_proof", (256,), dtype="float32")
+    kernel = single_kernel(source + 1)
+    store = kernel.stores[0]
+    colliding = replace(
+        kernel,
+        stores=(replace(store, flat_offset=factory.constant(0, np.int64)),),
+    )
+    with pytest.raises(ValueError, match="canonical row-major"):
+        colliding.validate()
+    with pytest.raises(ValueError, match="canonical row-major"):
+        TritonSchedulePolicy().plan_axes(colliding)
+
+
+def test_load_flat_offset_is_an_index_and_lane_shape_input() -> None:
+    factory = ExprFactory()
+    source = Tensor.input("triton_load_flat", (256,), dtype="int64")
+    divisor = Tensor.input("triton_load_flat_divisor", (1,), dtype="int64")
+    loop = Range(0, 256, RangeKind.LOOP)
+    axis = factory.axis(loop)
+    dynamic = factory.load(divisor.node, (factory.constant(0),), dtype=np.int64)
+    unsafe_offset = factory.mod(axis, dynamic)
+    unsafe_load = factory.load(
+        source.node,
+        (axis,),
+        dtype=np.int64,
+        flat_offset=unsafe_offset,
+    )
+    assert not triton_schedule._map_expression_is_status_safe(unsafe_load)
+
+    predicate = factory.lt(axis, factory.constant(128))
+    lane_load = factory.load(
+        source.node,
+        (factory.constant(0),),
+        dtype=np.int64,
+        predicate=predicate,
+        flat_offset=axis,
+    )
+    assert triton_schedule._structural_update_shapes_supported(lane_load, loop.id)
+
+
 def test_phase3a_actual_qwen_delta_targets_use_structural_identity_not_ids() -> None:
     config = Qwen35Config.from_config_file(
         Path(__file__).parent / "fixtures" / "qwen35_0.8b_config.json"
@@ -444,7 +486,6 @@ def test_phase3a_actual_qwen_delta_targets_use_structural_identity_not_ids() -> 
     graph = create_schedule(
         outputs,
         limits=KernelLimits(max_complexity=100),
-        use_cache=False,
     )
     assert len(graph.kernels) == 77
 
@@ -505,7 +546,7 @@ def test_tiny_gpu_gpt2_block_schedules_and_linearizes_all_kernels() -> None:
     key_cache = Tensor.input("triton_gpt_key_cache", (1, 2, 8, 4), dtype="float32", device="gpu")
     value_cache = Tensor.input("triton_gpt_value_cache", (1, 2, 8, 4), dtype="float32", device="gpu")
     output = block.forward_step(hidden, position, key_cache, value_cache)[0]
-    schedule = create_schedule(output, use_cache=False)
+    schedule = create_schedule(output)
     schedule.validate()
 
     assert schedule.kernels
@@ -555,7 +596,7 @@ def test_structural_preflight_closes_scalar_select_in_block_update() -> None:
         "triton_full_block_value_cache", (1, 12, 1024, 64), dtype="float32", device="gpu"
     )
     schedule = create_schedule(
-        block.forward_step(hidden, position, key_cache, value_cache)[0], use_cache=False
+        block.forward_step(hidden, position, key_cache, value_cache)[0]
     )
     selected = sum(
         triton_schedule._structural_contraction(kernel) is not None

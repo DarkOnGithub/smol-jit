@@ -1312,11 +1312,7 @@ class _Renderer:
         return self.writer.render()
 
 
-def _emit_dot_body(
-    match: _DotMatch,
-    input_buffers: tuple[TritonBufferMetadata, ...],
-    output_buffers: tuple[TritonBufferMetadata, ...],
-) -> str:
+def _emit_dot_body(match: _DotMatch) -> str:
     assert (
         match.lhs_load is not None
         and match.rhs_load is not None
@@ -1415,7 +1411,7 @@ def render_triton_kernel(
     input_buffers, output_buffers = _ordered_buffers(kernel, value_types)
     match = _dot_match(kernel, value_types, options)
     if match.selected:
-        body = _emit_dot_body(match, input_buffers, output_buffers)
+        body = _emit_dot_body(match)
     else:
         renderer = _Renderer(kernel, input_buffers, output_buffers)
         body = renderer.emit()
@@ -1443,75 +1439,7 @@ def render_triton_kernel(
     )
 
 
-LINEAR_OP_RENDERERS: dict[LinearOp, str] = {
-    LinearOp.LOOP_BEGIN: "loop_begin",
-    LinearOp.LOOP_END: "loop_end",
-    LinearOp.PROGRAM_ID: "program_id",
-    LinearOp.IOTA: "iota",
-    LinearOp.CONST: "const",
-    LinearOp.BROADCAST: "broadcast",
-    LinearOp.ALU: "alu",
-    LinearOp.CAST: "cast",
-    LinearOp.COMPARE: "compare",
-    LinearOp.SELECT: "select",
-    LinearOp.LOAD: "load",
-    LinearOp.STORE: "store",
-    LinearOp.ASSERT: "assert",
-    LinearOp.REDUCE_INIT: "reduce_init",
-    LinearOp.REDUCE_UPDATE: "reduce_update",
-    LinearOp.REDUCE_FINAL: "reduce_final",
-    LinearOp.ARG_REDUCE_INIT: "arg_reduce_init",
-    LinearOp.ARG_REDUCE_UPDATE: "arg_reduce_update",
-    LinearOp.ARG_REDUCE_FINAL: "arg_reduce_final",
-    LinearOp.REDUCE_AXIS: "reduce_axis",
-    LinearOp.ARG_REDUCE_AXIS: "arg_reduce_axis",
-}
-
-ALU_RENDERERS: dict[ALUOp, str] = {
-    ALUOp.ADD: "add",
-    ALUOp.SUB: "sub",
-    ALUOp.MUL: "mul",
-    ALUOp.DIV: "div",
-    ALUOp.MOD: "mod",
-    ALUOp.NEG: "neg",
-    ALUOp.EXP: "exp",
-    ALUOp.LOG: "log",
-    ALUOp.RSQRT: "rsqrt",
-    ALUOp.SIN: "sin",
-    ALUOp.COS: "cos",
-    ALUOp.MAXIMUM: "maximum",
-    ALUOp.MINIMUM: "minimum",
-}
-
-COMPARE_RENDERERS: dict[CompareOp, str] = {
-    CompareOp.EQ: "eq",
-    CompareOp.LT: "lt",
-    CompareOp.LE: "le",
-    CompareOp.GT: "gt",
-    CompareOp.GE: "ge",
-}
-
-if set(LINEAR_OP_RENDERERS) != set(LinearOp):  # pragma: no cover - enum guard
-    raise RuntimeError("Triton LinearOp renderer table is incomplete")
-if set(ALU_RENDERERS) != set(ALUOp):  # pragma: no cover - enum guard
-    raise RuntimeError("Triton ALU renderer table is incomplete")
-if set(COMPARE_RENDERERS) != set(CompareOp):  # pragma: no cover - enum guard
-    raise RuntimeError("Triton compare renderer table is incomplete")
-
-# Descriptive aliases keep the dispatch contract easy to discover without
-# introducing another mutable source of truth.
-LINEAR_OP_DISPATCH = LINEAR_OP_RENDERERS
-ALU_DISPATCH = ALU_RENDERERS
-COMPARE_DISPATCH = COMPARE_RENDERERS
-
-
 __all__ = [
-    "ALU_DISPATCH",
-    "ALU_RENDERERS",
-    "COMPARE_DISPATCH",
-    "COMPARE_RENDERERS",
-    "LINEAR_OP_DISPATCH",
-    "LINEAR_OP_RENDERERS",
     "RenderedTritonKernel",
     "TritonBufferMetadata",
     "TritonCapabilityError",

@@ -93,19 +93,6 @@ def _reference_config() -> ModelConfig:
     )
 
 
-def _config() -> tuple[Qwen35, ModelConfig]:
-    """Compatibility helper returning the fixed float32 engine/reference pair."""
-    reference_config = _reference_config()
-    return (
-        Qwen35(
-            Qwen35Config.from_dict(CONFIG_VALUES),
-            cache_capacity=5,
-            device="cpu",
-        ),
-        reference_config,
-    )
-
-
 def _assign_weights(reference: Qwen3_5, seed: int) -> dict[str, np.ndarray]:
     """Assign every reference parameter from one deterministic NumPy stream."""
     rng = np.random.default_rng(seed)
@@ -117,15 +104,6 @@ def _assign_weights(reference: Qwen3_5, seed: int) -> dict[str, np.ndarray]:
             parameter.copy_(torch.from_numpy(values))
             state[name.removeprefix("model.language_model.")] = values
     return state
-
-
-def _transfer(model: Qwen35, reference: Qwen3_5) -> None:
-    """Copy reference parameters into an engine model with dtype conversion."""
-    state = {
-        name.removeprefix("model.language_model."): parameter.detach().cpu().numpy()
-        for name, parameter in cast(Any, reference).named_parameters()
-    }
-    model.load_state_dict(state)
 
 
 def _engine_model(
@@ -215,13 +193,6 @@ def _state_error(runner: Qwen35Runner, cache: InferenceCache) -> float:
             )
             linear_index += 1
     return error
-
-
-def _max_state_error(
-    runner: Qwen35Runner, cache: InferenceCache, _config: object = None
-) -> float:
-    """Compatibility alias for the original evidence helper."""
-    return _state_error(runner, cache)
 
 
 def _dtype_facts(runner: Qwen35Runner, logits: list[np.ndarray]) -> dict[str, object]:
@@ -387,6 +358,82 @@ def _run_summary(
     }
 
 
+_RUN_CONTRACTS = {
+    "cpu": ("off", False, False),
+    "gpu_replay_off": ("off", False, False),
+    "gpu_required": ("required", False, True),
+    "gpu_profiled": ("required", True, True),
+}
+_PROGRAM_SET_FACTS = {
+    "full_program_set_count": 1,
+    "delta_program_set_count": 1,
+    "full_program_set_shared": True,
+    "delta_program_set_shared": True,
+    "full_arenas": 2,
+    "delta_arenas": 2,
+    "full_executions_per_step": (1, 1),
+    "delta_executions_per_step": (1, 1),
+}
+_BINDING_KEYS = {
+    "inputs",
+    "staged_input_count",
+    "staged_input_bytes",
+    "stable_input_count",
+    "stable_input_bytes",
+    "direct_input_count",
+    "direct_input_bytes",
+    "replay_staging_bytes",
+}
+_COMPARISON_FIELDS = {
+    "cpu_vs_reference": {"max_error", "logits_max_error", "state_max_error"},
+    "gpu_replay_off_vs_reference": {
+        "max_error",
+        "logits_max_error",
+        "state_max_error",
+    },
+    "gpu_required_vs_reference": {
+        "max_error",
+        "logits_max_error",
+        "state_max_error",
+    },
+    "gpu_profiled_vs_reference": {
+        "max_error",
+        "logits_max_error",
+        "state_max_error",
+    },
+    "gpu_replay_off_vs_required": {"logits_max_error", "state_max_error"},
+    "gpu_required_vs_profiled": {"logits_max_error", "state_max_error"},
+}
+_PROFILE_GRAPHS = (
+    "embed_rope",
+    "delta_block_0",
+    "full_block_1",
+    "delta_block_2",
+    "full_block_3",
+    "head",
+)
+
+
+def _mapping(
+    value: object,
+    *,
+    path: str,
+    keys: set[str] | None = None,
+) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise ValueError(f"{path} is malformed")  # noqa: TRY004
+    result = cast(dict[str, object], value)
+    if keys is not None and set(result) != keys:
+        raise ValueError(f"{path} is malformed")
+    return result
+
+
+def _sequence(value: object, *, path: str) -> tuple[object, ...]:
+    if not isinstance(value, (tuple, list)):
+        raise ValueError(f"{path} is malformed")  # noqa: TRY004
+    return tuple(value)
+
+
 def _reject_object_ids(value: object, path: str = "record") -> None:
     if isinstance(value, dict):
         for key, child in value.items():
@@ -409,70 +456,43 @@ def _error_value(value: object, *, path: str, tolerance: float) -> float:
     return result
 
 
-def _validate_error_fields(
-    value: dict[str, object], *, path: str, tolerance: float
-) -> None:
-    for name, item in value.items():
-        if name == "max_error" or name.endswith("_max_error"):
-            _error_value(item, path=f"{path}.{name}", tolerance=tolerance)
-    per_step = value.get("state_errors_per_step")
-    if per_step is not None:
-        if not isinstance(per_step, (tuple, list)):
-            raise ValueError(f"{path}.state_errors_per_step is malformed")
-        for index, item in enumerate(per_step):
-            _error_value(
-                item,
-                path=f"{path}.state_errors_per_step[{index}]",
-                tolerance=tolerance,
+def _nonnegative_int(value: object, *, path: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{path} is not a non-negative integer")
+    return value
+
+
+def _validate_program_sets(diagnostics: dict[str, object], *, path: str) -> None:
+    for name, expected in _PROGRAM_SET_FACTS.items():
+        actual = diagnostics.get(name)
+        if isinstance(expected, tuple):
+            valid = (
+                isinstance(actual, (tuple, list))
+                and all(type(item) is int for item in actual)
+                and tuple(actual) == expected
             )
-
-
-def _validate_program_set_diagnostics(
-    diagnostics: dict[str, object], *, path: str
-) -> None:
-    expected = {
-        "full_program_set_count": 1,
-        "delta_program_set_count": 1,
-        "full_program_set_shared": True,
-        "delta_program_set_shared": True,
-        "full_arenas": 2,
-        "delta_arenas": 2,
-        "full_executions_per_step": (1, 1),
-        "delta_executions_per_step": (1, 1),
-    }
-    for name, expected_value in expected.items():
-        if name not in diagnostics:
-            raise ValueError(f"{path}.{name} is missing")
-        actual = diagnostics[name]
-        if isinstance(expected_value, tuple):
-            if not isinstance(actual, (tuple, list)) or any(
-                type(item) is not int for item in actual
-            ) or tuple(actual) != expected_value:
-                raise ValueError(f"{path}.{name} is not deterministic")
-        elif isinstance(expected_value, bool):
-            if type(actual) is not bool or actual is not expected_value:
-                raise ValueError(f"{path}.{name} is not deterministic")
-        elif type(actual) is not int or actual != expected_value:
+        else:
+            valid = type(actual) is type(expected) and actual == expected
+        if not valid:
             raise ValueError(f"{path}.{name} is not deterministic")
 
 
 def _validate_binding_graph(graph: dict[str, object], *, path: str) -> int:
-    names_value = graph.get("input_names")
-    modes_value = graph.get("input_binding_modes")
-    if not isinstance(names_value, (tuple, list)) or not isinstance(
-        modes_value, (tuple, list)
-    ):
-        raise ValueError(f"{path} binding names or modes are missing")  # noqa: TRY004
-    names = tuple(names_value)
-    modes = tuple(modes_value)
-    if not names or any(not isinstance(name, str) or not name for name in names):
-        raise ValueError(f"{path} input names are malformed")
-    if len(set(names)) != len(names) or any(
-        mode not in {"STABLE", "STAGED"} for mode in modes
+    names = _sequence(graph.get("input_names"), path=f"{path}.input_names")
+    modes = _sequence(
+        graph.get("input_binding_modes"), path=f"{path}.input_binding_modes"
+    )
+    if (
+        not names
+        or len(names) != len(modes)
+        or any(not isinstance(name, str) or not name for name in names)
+        or len(set(names)) != len(names)
+        or any(mode not in {"STABLE", "STAGED"} for mode in modes)
+        or "STABLE" not in modes
+        or "STAGED" not in modes
     ):
         raise ValueError(f"{path} input binding modes are malformed")
-    if len(names) != len(modes) or "STABLE" not in modes or "STAGED" not in modes:
-        raise ValueError(f"{path} does not expose both stable and staged inputs")
+
     stable_names = tuple(
         name for name, mode in zip(names, modes, strict=True) if mode == "STABLE"
     )
@@ -483,146 +503,159 @@ def _validate_binding_graph(graph: dict[str, object], *, path: str) -> int:
         raise ValueError(f"{path}.stable_input_names is not ordered")
     if tuple(cast(Any, graph.get("staged_input_names", ()))) != staged_names:
         raise ValueError(f"{path}.staged_input_names is not ordered")
-    if graph.get("input_binding_modes") not in (modes, list(modes)):
-        raise ValueError(f"{path}.input_binding_modes is malformed")
 
-    binding = graph.get("binding_diagnostics")
-    if not isinstance(binding, dict):
+    binding_value = graph.get("binding_diagnostics")
+    if not isinstance(binding_value, dict):
         raise ValueError(f"{path}.binding_diagnostics is missing")  # noqa: TRY004
-    binding = cast(dict[str, object], binding)
-    required_binding_keys = {
-        "inputs",
-        "staged_input_count",
-        "staged_input_bytes",
-        "stable_input_count",
-        "stable_input_bytes",
-        "direct_input_count",
-        "direct_input_bytes",
-        "replay_staging_bytes",
-    }
-    if set(binding) != required_binding_keys:
-        raise ValueError(f"{path}.binding_diagnostics is malformed")
-    inputs = binding["inputs"]
-    if not isinstance(inputs, (tuple, list)) or len(inputs) != len(names):
+    binding = _mapping(
+        binding_value,
+        path=f"{path}.binding_diagnostics",
+        keys=_BINDING_KEYS,
+    )
+    inputs = _sequence(
+        binding["inputs"], path=f"{path}.binding_diagnostics.inputs"
+    )
+    if len(inputs) != len(names):
         raise ValueError(f"{path}.binding_diagnostics.inputs is malformed")
+
     staged_bytes = 0
     stable_bytes = 0
-    for index, item in enumerate(inputs):
-        if not isinstance(item, dict) or set(item) != {"index", "mode", "nbytes", "staged"}:
-            raise ValueError(f"{path}.binding_diagnostics input is malformed")
-        if item["index"] != index or item["mode"] != modes[index]:
-            raise ValueError(f"{path}.binding_diagnostics input order is invalid")
-        if not isinstance(item["nbytes"], int) or isinstance(item["nbytes"], bool):
-            raise ValueError(  # noqa: TRY004
-                f"{path}.binding_diagnostics nbytes is invalid"
-            )
-        if item["nbytes"] <= 0 or not isinstance(item["staged"], bool):
+    for index, value in enumerate(inputs):
+        item = _mapping(
+            value,
+            path=f"{path}.binding_diagnostics.inputs[{index}]",
+            keys={"index", "mode", "nbytes", "staged"},
+        )
+        nbytes = item["nbytes"]
+        staged = item["staged"]
+        if (
+            item["index"] != index
+            or item["mode"] != modes[index]
+            or isinstance(nbytes, bool)
+            or not isinstance(nbytes, int)
+            or nbytes <= 0
+            or type(staged) is not bool
+            or staged is not (modes[index] == "STAGED")
+        ):
             raise ValueError(f"{path}.binding_diagnostics input facts are invalid")
-        if item["staged"] is not (modes[index] == "STAGED"):
-            raise ValueError(f"{path}.binding_diagnostics staged flag is invalid")
-        if item["staged"]:
-            staged_bytes += item["nbytes"]
+        if staged:
+            staged_bytes += nbytes
         else:
-            stable_bytes += item["nbytes"]
+            stable_bytes += nbytes
 
-    if (
-        binding["staged_input_count"] != len(staged_names)
-        or binding["stable_input_count"] != len(stable_names)
-        or binding["direct_input_count"] != len(stable_names)
-        or binding["staged_input_bytes"] != staged_bytes
-        or binding["stable_input_bytes"] != stable_bytes
-        or binding["direct_input_bytes"] != stable_bytes
-        or binding["replay_staging_bytes"] != staged_bytes
-    ):
-        raise ValueError(f"{path}.binding_diagnostics totals are inconsistent")
-
-    for name, expected in (
-        ("stable_input_count", len(stable_names)),
-        ("staged_input_count", len(staged_names)),
-        ("direct_input_count", len(stable_names)),
-        ("stable_input_bytes", stable_bytes),
-        ("staged_input_bytes", staged_bytes),
-        ("direct_input_bytes", stable_bytes),
-        ("planned_stable_input_bytes", stable_bytes),
-        ("planned_staged_input_bytes", staged_bytes),
-        ("planned_staged_bytes", staged_bytes),
-        ("replay_staging_bytes", staged_bytes),
-        ("actual_replay_staging_bytes", staged_bytes),
-    ):
-        if graph.get(name) != expected:
+    expected = {
+        "stable_input_count": len(stable_names),
+        "staged_input_count": len(staged_names),
+        "direct_input_count": len(stable_names),
+        "stable_input_bytes": stable_bytes,
+        "staged_input_bytes": staged_bytes,
+        "direct_input_bytes": stable_bytes,
+        "planned_stable_input_bytes": stable_bytes,
+        "planned_staged_input_bytes": staged_bytes,
+        "planned_staged_bytes": staged_bytes,
+        "replay_staging_bytes": staged_bytes,
+        "actual_replay_staging_bytes": staged_bytes,
+    }
+    for name, value in expected.items():
+        if graph.get(name) != value:
             raise ValueError(f"{path}.{name} is inconsistent")
+        if name in binding and binding[name] != value:
+            raise ValueError(f"{path}.binding_diagnostics totals are inconsistent")
     if graph.get("replay_enabled") is not True:
         raise ValueError(f"{path} replay did not survive")
     return staged_bytes
 
 
-def _validate_gpu_diagnostics(
-    diagnostics: dict[str, object], *, path: str, require_graphs: bool
+def _validate_diagnostics(
+    diagnostics: dict[str, object],
+    *,
+    path: str,
+    replay_enabled: bool,
 ) -> None:
-    _validate_program_set_diagnostics(diagnostics, path=path)
-    if require_graphs:
-        if diagnostics.get("replay_enabled_for_step") is not True:
-            raise ValueError(f"{path}.replay_enabled_for_step is false")
-        graphs = diagnostics.get("graphs")
-        if not isinstance(graphs, dict) or set(graphs) != {
-            "embed_rope",
-            "full_block",
-            "delta_block",
-            "head",
-        }:
-            raise ValueError(f"{path}.graphs are incomplete")
-        graphs = cast(dict[str, object], graphs)
-        embed = graphs["embed_rope"]
-        head = graphs["head"]
-        full = graphs["full_block"]
-        delta = graphs["delta_block"]
-        if not isinstance(embed, dict) or not isinstance(head, dict):
-            raise ValueError(f"{path} boundary graph diagnostics are malformed")
-        if not isinstance(full, (tuple, list)) or len(full) != 2:
-            raise ValueError(f"{path}.full_block diagnostics are malformed")
-        if not isinstance(delta, (tuple, list)) or len(delta) != 2:
-            raise ValueError(f"{path}.delta_block diagnostics are malformed")
-        graphs_to_check = (embed, *full, *delta, head)
-        if any(not isinstance(graph, dict) for graph in graphs_to_check):
-            raise ValueError(f"{path} physical graph diagnostics are malformed")
-        staged = sum(
-            _validate_binding_graph(cast(dict[str, object], graph), path=f"{path}.graphs[{index}]")
-            for index, graph in enumerate(graphs_to_check)
-        )
-        actual = diagnostics.get("actual_replay_staging_bytes_per_step")
-        planned = diagnostics.get("planned_staged_bytes_per_step")
-        if actual != staged or planned != staged or actual != planned:
-            raise ValueError(f"{path} replay staging is not actual=planned")
-        if diagnostics.get("replay_staging_bytes_per_step") != staged:
-            raise ValueError(f"{path}.replay_staging_bytes_per_step is inconsistent")
-        if diagnostics.get("planned_replay_staging_bytes_per_step") != staged:
-            raise ValueError(f"{path}.planned_replay_staging_bytes_per_step is inconsistent")
-    else:
-        if diagnostics.get("replay_enabled_for_step") is not False:
-            raise ValueError(f"{path}.replay_enabled_for_step is invalid")
-        if (
-            diagnostics.get("actual_replay_staging_bytes_per_step") != 0
-            or diagnostics.get("replay_staging_bytes_per_step") != 0
-        ):
+    _validate_program_sets(diagnostics, path=path)
+    if diagnostics.get("replay_enabled_for_step") is not replay_enabled:
+        raise ValueError(f"{path}.replay_enabled_for_step is invalid")
+
+    actual_staging_fields = (
+        "actual_replay_staging_bytes_per_step",
+        "replay_staging_bytes_per_step",
+    )
+    planned_staging_fields = (
+        "planned_staged_bytes_per_step",
+        "planned_replay_staging_bytes_per_step",
+    )
+    if not replay_enabled:
+        if any(diagnostics.get(name) != 0 for name in actual_staging_fields):
             raise ValueError(f"{path} replay-off evidence reports staging")
+        return
+
+    graphs = _mapping(
+        diagnostics.get("graphs"),
+        path=f"{path}.graphs",
+        keys={"embed_rope", "full_block", "delta_block", "head"},
+    )
+    full = _sequence(graphs["full_block"], path=f"{path}.graphs.full_block")
+    delta = _sequence(graphs["delta_block"], path=f"{path}.graphs.delta_block")
+    if len(full) != 2 or len(delta) != 2:
+        raise ValueError(f"{path} physical graph diagnostics are malformed")
+    values = (graphs["embed_rope"], *full, *delta, graphs["head"])
+    staged = sum(
+        _validate_binding_graph(
+            _mapping(graph, path=f"{path}.graphs[{index}]"),
+            path=f"{path}.graphs[{index}]",
+        )
+        for index, graph in enumerate(values)
+    )
+    if any(
+        diagnostics.get(name) != staged
+        for name in (*actual_staging_fields, *planned_staging_fields)
+    ):
+        raise ValueError(f"{path} replay staging is not actual=planned")
 
 
-def _nonnegative_int(value: object, *, path: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ValueError(f"{path} is not a non-negative integer")
-    return value
-
-
-def _validate_run_contract(
-    name: str, run: dict[str, object], *, tolerance: float
-) -> None:
-    contracts = {
-        "cpu": ("off", False, False),
-        "gpu_replay_off": ("off", False, False),
-        "gpu_required": ("required", False, True),
-        "gpu_profiled": ("required", True, True),
+def _expected_dtype_facts(dtype_name: str) -> dict[str, tuple[str, ...]]:
+    state_dtype = "float16" if dtype_name == "float16" else "float32"
+    return {
+        "logits": (state_dtype,),
+        "key_cache": (state_dtype,),
+        "value_cache": (state_dtype,),
+        "conv_history": (state_dtype,),
+        "recurrent_state": ("float32",),
+        "transaction_full": (state_dtype,),
+        "transaction_linear": tuple(sorted({state_dtype, "float32"})),
     }
-    replay_mode, profiled, replay_enabled = contracts[name]
+
+
+def _validate_profile_results(value: object) -> None:
+    if not isinstance(value, list) or len(value) != len(TOKENS) * len(_PROFILE_GRAPHS):
+        raise ValueError("profiled evidence does not contain every graph invocation")
+    required = {"graph", "mode", "completed", "launch_count"}
+    for index, raw in enumerate(value):
+        item = _mapping(raw, path="profiled evidence", keys=required)
+        launch_count = item["launch_count"]
+        if (
+            item["graph"] != _PROFILE_GRAPHS[index % len(_PROFILE_GRAPHS)]
+            or not isinstance(item["mode"], str)
+            or not item["mode"]
+            or item["completed"] is not True
+            or isinstance(launch_count, bool)
+            or not isinstance(launch_count, int)
+            or launch_count < 0
+        ):
+            raise ValueError("profiled evidence contains a malformed comparison")
+
+
+def _validate_run(
+    name: str,
+    value: object,
+    *,
+    dtype_name: str,
+    tolerance: float,
+) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise TypeError(f"invalid run {name}")
+    run = cast(dict[str, object], value)
+    replay_mode, profiled, replay_enabled = _RUN_CONTRACTS[name]
     if run.get("replay_mode") != replay_mode:
         raise ValueError(f"run {name} has the wrong replay mode")
     if run.get("profiled") is not profiled:
@@ -630,12 +663,23 @@ def _validate_run_contract(
     if run.get("replay_enabled") is not replay_enabled:
         raise ValueError(f"run {name} has the wrong replay state")
 
-    diagnostics = run.get("diagnostics")
-    if not isinstance(diagnostics, dict):
+    facts_value = run.get("dtype_facts")
+    if not isinstance(facts_value, dict):
+        raise TypeError(f"dtype facts are missing for {name}")
+    facts = cast(dict[str, object], facts_value)
+    for fact_name, expected in _expected_dtype_facts(dtype_name).items():
+        if tuple(cast(Any, facts.get(fact_name, ()))) != expected:
+            raise ValueError(f"dtype fact {fact_name} is invalid for {name}")
+
+    diagnostics_value = run.get("diagnostics")
+    if not isinstance(diagnostics_value, dict):
         raise TypeError(f"diagnostics are missing for {name}")
-    diagnostics = cast(dict[str, object], diagnostics)
-    if run.get("replay_enabled") is not diagnostics.get("replay_enabled_for_step"):
-        raise ValueError(f"run {name} replay summary disagrees with diagnostics")
+    diagnostics = cast(dict[str, object], diagnostics_value)
+    _validate_diagnostics(
+        diagnostics,
+        path=f"runs.{name}.diagnostics",
+        replay_enabled=replay_enabled,
+    )
 
     actual = _nonnegative_int(
         run.get("actual_replay_staging_bytes_per_step"),
@@ -645,39 +689,34 @@ def _validate_run_contract(
         run.get("planned_staged_bytes_per_step"),
         path=f"runs.{name}.planned_staged_bytes_per_step",
     )
-    diagnostic_actual = _nonnegative_int(
+    staging_values = (
         diagnostics.get("actual_replay_staging_bytes_per_step"),
-        path=f"runs.{name}.diagnostics.actual_replay_staging_bytes_per_step",
-    )
-    diagnostic_planned = _nonnegative_int(
+        diagnostics.get("replay_staging_bytes_per_step"),
         diagnostics.get("planned_staged_bytes_per_step"),
-        path=f"runs.{name}.diagnostics.planned_staged_bytes_per_step",
-    )
-    diagnostic_planned_replay = _nonnegative_int(
         diagnostics.get("planned_replay_staging_bytes_per_step"),
-        path=f"runs.{name}.diagnostics.planned_replay_staging_bytes_per_step",
     )
-    if (
-        actual != diagnostic_actual
-        or planned != diagnostic_planned
-        or planned != diagnostic_planned_replay
-        or actual != diagnostics.get("replay_staging_bytes_per_step")
-    ):
+    if any(value != expected for value, expected in zip(staging_values, (actual, actual, planned, planned), strict=True)):
         raise ValueError(f"run {name} staging summary disagrees with diagnostics")
-    if not replay_enabled and actual != 0:
+    if replay_enabled:
+        if actual <= 0 or actual != planned:
+            raise ValueError(f"required {name} replay staging did not survive")
+    elif actual != 0:
         raise ValueError(f"run {name} replay-off evidence reports staging")
 
-    state_errors = run.get("state_errors_per_step")
-    if not isinstance(state_errors, (tuple, list)) or len(state_errors) != len(TOKENS):
+    state_errors = _sequence(
+        run.get("state_errors_per_step"),
+        path=f"run {name} state error steps",
+    )
+    if len(state_errors) != len(TOKENS):
         raise ValueError(f"run {name} state error steps are incomplete")
     state_max = max(
         (
             _error_value(
-                item,
+                error,
                 path=f"runs.{name}.state_errors_per_step[{index}]",
                 tolerance=tolerance,
             )
-            for index, item in enumerate(state_errors)
+            for index, error in enumerate(state_errors)
         ),
         default=0.0,
     )
@@ -686,7 +725,7 @@ def _validate_run_contract(
         path=f"runs.{name}.logits_max_error",
         tolerance=tolerance,
     )
-    reported_state_max = _error_value(
+    reported_state = _error_value(
         run.get("state_max_error"),
         path=f"runs.{name}.state_max_error",
         tolerance=tolerance,
@@ -696,253 +735,56 @@ def _validate_run_contract(
         path=f"runs.{name}.max_error",
         tolerance=tolerance,
     )
-    if reported_state_max != state_max or reported_max != max(logits_max, state_max):
+    if reported_state != state_max or reported_max != max(logits_max, state_max):
         raise ValueError(f"run {name} max errors are inconsistent")
 
     profile_results = run.get("profile_results")
     if profiled:
-        if not isinstance(profile_results, list) or len(profile_results) != len(TOKENS) * (
-            len(LAYERS) + 2
-        ):
-            raise ValueError(f"run {name} profile results are incomplete")
+        _validate_profile_results(profile_results)
     elif profile_results != []:
         raise ValueError(f"run {name} unexpectedly contains profile results")
+    return run
 
 
-def validate_record(record: dict[str, object]) -> None:
-    """Validate the deterministic schema and the replay accounting facts."""
-    if not isinstance(record, dict):
-        raise TypeError("evidence record must be a dictionary")
-    required = {"schema", "seed", "environment", "config", "comparisons", "runs"}
-    missing = required - record.keys()
-    if missing:
-        raise ValueError(f"evidence record missing keys: {sorted(missing)}")
-    if record["schema"] != SCHEMA:
-        raise ValueError("unsupported evidence schema")
-    _reject_object_ids(record)
-    config_value = record["config"]
-    if not isinstance(config_value, dict):
-        raise ValueError(  # noqa: TRY004
-            "evidence config has the wrong layer schedule"
-        )
-    config = cast(dict[str, object], config_value)
-    if config.get("layer_types") != list(LAYERS):
-        raise ValueError("evidence config has the wrong layer schedule")
-    if config.get("vocab_size") != 24 or config.get("hidden_size") != 12:
-        raise ValueError("evidence config is not the fixed tiny Qwen config")
-    dtype_name = config.get("dtype")
-    if dtype_name not in TOLERANCE:
-        raise ValueError("evidence config has an unsupported dtype")
-    dtype_name = cast(str, dtype_name)
-    if record.get("tolerance") != TOLERANCE[dtype_name]:
-        raise ValueError("evidence tolerance does not match the dtype")
-    environment_value = record["environment"]
-    environment = (
-        cast(dict[str, object], environment_value)
-        if isinstance(environment_value, dict)
-        else None
+def _validate_comparisons(value: object, *, tolerance: float) -> None:
+    comparisons = _mapping(
+        value,
+        path="evidence comparisons",
+        keys=set(_COMPARISON_FIELDS),
     )
-    capability = environment.get("capability") if environment is not None else None
-    if (
-        not isinstance(capability, (tuple, list))
-        or len(capability) != 2
-        or any(not isinstance(item, int) for item in capability)
-    ):
-        raise ValueError("evidence environment has an invalid CUDA capability")
-    runs_value = record["runs"]
-    expected_runs = {"cpu", "gpu_replay_off", "gpu_required", "gpu_profiled"}
-    if not isinstance(runs_value, dict) or set(runs_value) != expected_runs:
-        raise ValueError("evidence runs are incomplete")
-    runs = cast(dict[str, object], runs_value)
-    tolerance = TOLERANCE[dtype_name]
-    for name, value in runs.items():
-        if not isinstance(value, dict):
-            raise TypeError(f"invalid run {name}")
-        run_value = cast(dict[str, object], value)
-        _validate_error_fields(run_value, path=f"runs.{name}", tolerance=tolerance)
-        if run_value.get("replay_mode") not in {"off", "required"}:
-            raise ValueError(f"invalid replay mode for {name}")
-        if not isinstance(run_value.get("profiled"), bool):
-            raise ValueError(f"invalid profiling flag for {name}")  # noqa: TRY004
-        facts = run_value.get("dtype_facts")
-        if not isinstance(facts, dict):
-            raise TypeError(f"dtype facts are missing for {name}")
-        facts = cast(dict[str, object], facts)
-        expected_state_dtype = "float16" if dtype_name == "float16" else "float32"
-        expected_facts = {
-            "logits": (expected_state_dtype,),
-            "key_cache": (expected_state_dtype,),
-            "value_cache": (expected_state_dtype,),
-            "conv_history": (expected_state_dtype,),
-            "recurrent_state": ("float32",),
-            "transaction_full": (expected_state_dtype,),
-            "transaction_linear": tuple(
-                sorted(
-                    {expected_state_dtype, "float32"}
-                )
-            ),
-        }
-        for fact_name, expected in expected_facts.items():
-            actual = tuple(cast(Any, facts.get(fact_name, ())))
-            if actual != expected:
-                raise ValueError(f"dtype fact {fact_name} is invalid for {name}")
-        diagnostics = run_value.get("diagnostics")
-        if not isinstance(diagnostics, dict):
-            raise TypeError(f"diagnostics are missing for {name}")
-        diagnostics = cast(dict[str, object], diagnostics)
-        _validate_gpu_diagnostics(
-            diagnostics,
-            path=f"runs.{name}.diagnostics",
-            require_graphs=name in {"gpu_required", "gpu_profiled"},
+    for name, fields in _COMPARISON_FIELDS.items():
+        comparison = _mapping(
+            comparisons[name],
+            path=f"comparison {name}",
+            keys=fields,
         )
-        _validate_run_contract(name, run_value, tolerance=tolerance)
-
-    comparisons_value = record["comparisons"]
-    expected_comparisons = {
-        "cpu_vs_reference": {"max_error", "logits_max_error", "state_max_error"},
-        "gpu_replay_off_vs_reference": {
-            "max_error",
-            "logits_max_error",
-            "state_max_error",
-        },
-        "gpu_required_vs_reference": {
-            "max_error",
-            "logits_max_error",
-            "state_max_error",
-        },
-        "gpu_profiled_vs_reference": {
-            "max_error",
-            "logits_max_error",
-            "state_max_error",
-        },
-        "gpu_replay_off_vs_required": {"logits_max_error", "state_max_error"},
-        "gpu_required_vs_profiled": {"logits_max_error", "state_max_error"},
-    }
-    if not isinstance(comparisons_value, dict) or set(comparisons_value) != set(
-        expected_comparisons
-    ):
-        raise ValueError("evidence comparisons are incomplete")
-    comparisons_value = cast(dict[str, object], comparisons_value)
-    for name, fields in expected_comparisons.items():
-        comparison = comparisons_value[name]
-        if not isinstance(comparison, dict) or set(comparison) != fields:
-            raise ValueError(f"comparison {name} is malformed")
-        comparison = cast(dict[str, object], comparison)
-        _validate_error_fields(
-            comparison,
-            path=f"comparisons.{name}",
-            tolerance=tolerance,
-        )
-        logits_error = _error_value(
+        logits = _error_value(
             comparison["logits_max_error"],
             path=f"comparisons.{name}.logits_max_error",
             tolerance=tolerance,
         )
-        state_error = _error_value(
+        state = _error_value(
             comparison["state_max_error"],
             path=f"comparisons.{name}.state_max_error",
             tolerance=tolerance,
         )
-        if "max_error" in comparison and _error_value(
-            comparison["max_error"],
-            path=f"comparisons.{name}.max_error",
-            tolerance=tolerance,
-        ) != max(logits_error, state_error):
-            raise ValueError(f"comparison {name} max errors are inconsistent")
-
-    off = cast(dict[str, object], runs["gpu_replay_off"])
-    required_run = cast(dict[str, object], runs["gpu_required"])
-    profiled = cast(dict[str, object], runs["gpu_profiled"])
-    off_planned = off.get("planned_staged_bytes_per_step")
-    if (
-        off["replay_enabled"] is not False
-        or off["actual_replay_staging_bytes_per_step"] != 0
-        or isinstance(off_planned, bool)
-        or not isinstance(off_planned, int)
-        or off_planned < 0
-        or off["actual_replay_staging_bytes_per_step"]
-        != cast(dict[str, object], off["diagnostics"])[
-            "actual_replay_staging_bytes_per_step"
-        ]
-    ):
-        raise ValueError("GPU replay-off evidence reports replay staging")
-    for name, run in (("gpu_required", required_run), ("gpu_profiled", profiled)):
-        if run["replay_enabled"] is not True:
-            raise ValueError(f"required {name} replay is not enabled")
-        actual = run.get("actual_replay_staging_bytes_per_step")
-        planned = run.get("planned_staged_bytes_per_step")
-        if (
-            isinstance(actual, bool)
-            or not isinstance(actual, int)
-            or actual <= 0
-            or actual != planned
-            or actual
-            != cast(dict[str, object], run["diagnostics"])[
-                "actual_replay_staging_bytes_per_step"
-            ]
-            or planned
-            != cast(dict[str, object], run["diagnostics"])[
-                "planned_staged_bytes_per_step"
-            ]
-        ):
-            raise ValueError(f"required {name} replay staging did not survive")
-    profile_results = profiled.get("profile_results")
-    if not isinstance(profile_results, list) or len(profile_results) != len(TOKENS) * (len(LAYERS) + 2):
-        raise ValueError("profiled evidence does not contain every graph invocation")
-    expected_profile_graphs = (
-        "embed_rope",
-        "delta_block_0",
-        "full_block_1",
-        "delta_block_2",
-        "full_block_3",
-        "head",
-    )
-    for index, item in enumerate(profile_results):
-        if not isinstance(item, dict) or set(item) != {
-            "graph",
-            "mode",
-            "completed",
-            "launch_count",
-        }:
-            raise ValueError("profiled evidence contains a malformed comparison")
-        item = cast(dict[str, object], item)
-        if item["graph"] != expected_profile_graphs[index % len(expected_profile_graphs)]:
-            raise ValueError("profiled evidence graph order is not deterministic")
-        if not isinstance(item["mode"], str) or not item["mode"]:
-            raise ValueError("profiled evidence mode is malformed")
-        if not isinstance(item["completed"], bool) or not item["completed"]:
-            raise ValueError("profiled evidence graph did not complete")
-        if (
-            not isinstance(item["launch_count"], int)
-            or isinstance(item["launch_count"], bool)
-            or item["launch_count"] < 0
-        ):
-            raise ValueError("profiled evidence launch count is malformed")
-
-    max_errors = record.get("max_errors")
-    if max_errors is not None:
-        if not isinstance(max_errors, dict):
-            raise TypeError("top-level max_errors is malformed")
-        max_errors = cast(dict[str, object], max_errors)
-        expected_aliases = {
-            "cpu_logits": "cpu",
-            "gpu_replay_off_logits": "gpu_replay_off",
-            "gpu_required_logits": "gpu_required",
-            "gpu_profiled_logits": "gpu_profiled",
-        }
-        if set(max_errors) != set(expected_aliases):
-            raise ValueError("top-level max_errors aliases are incomplete")
-        for alias, run_name in expected_aliases.items():
-            value = _error_value(
-                max_errors[alias],
-                path=f"max_errors.{alias}",
+        if "max_error" in fields:
+            maximum = _error_value(
+                comparison["max_error"],
+                path=f"comparisons.{name}.max_error",
                 tolerance=tolerance,
             )
-            expected_run = cast(dict[str, object], runs[run_name])
-            if value != expected_run["max_error"]:
-                raise ValueError(f"top-level max_errors.{alias} disagrees with its run")
+            if maximum != max(logits, state):
+                raise ValueError(f"comparison {name} max errors are inconsistent")
 
-    top_level_aliases = {
+
+def _validate_top_level_aliases(
+    record: dict[str, object],
+    runs: dict[str, dict[str, object]],
+    *,
+    tolerance: float,
+) -> None:
+    aliases = {
         "gpu_state_max_error": ("gpu_required", "state_max_error"),
         "replay_enabled": ("gpu_required", "replay_enabled"),
         "replay_staging_bytes_per_step": (
@@ -954,17 +796,86 @@ def validate_record(record: dict[str, object]) -> None:
             "planned_staged_bytes_per_step",
         ),
     }
-    for alias, (run_name, field) in top_level_aliases.items():
+    for alias, (run_name, field) in aliases.items():
         if alias not in record:
             continue
-        expected_run = cast(dict[str, object], runs[run_name])
-        expected = expected_run[field]
         if alias == "gpu_state_max_error":
             _error_value(record[alias], path=alias, tolerance=tolerance)
         if alias == "replay_enabled" and type(record[alias]) is not bool:
             raise ValueError("top-level replay_enabled is malformed")
-        if record[alias] != expected:
+        if record[alias] != runs[run_name][field]:
             raise ValueError(f"top-level {alias} disagrees with its run")
+
+    max_errors = record.get("max_errors")
+    if max_errors is None:
+        return
+    if not isinstance(max_errors, dict):
+        raise TypeError("top-level max_errors is malformed")
+    expected = {
+        "cpu_logits": "cpu",
+        "gpu_replay_off_logits": "gpu_replay_off",
+        "gpu_required_logits": "gpu_required",
+        "gpu_profiled_logits": "gpu_profiled",
+    }
+    values = _mapping(max_errors, path="top-level max_errors", keys=set(expected))
+    for alias, run_name in expected.items():
+        error = _error_value(
+            values[alias], path=f"max_errors.{alias}", tolerance=tolerance
+        )
+        if error != runs[run_name]["max_error"]:
+            raise ValueError(f"top-level max_errors.{alias} disagrees with its run")
+
+
+def validate_record(record: dict[str, object]) -> None:
+    """Validate the deterministic schema and replay-accounting facts."""
+    if not isinstance(record, dict):
+        raise TypeError("evidence record must be a dictionary")
+    required = {"schema", "seed", "environment", "config", "comparisons", "runs"}
+    missing = required - record.keys()
+    if missing:
+        raise ValueError(f"evidence record missing keys: {sorted(missing)}")
+    if record["schema"] != SCHEMA:
+        raise ValueError("unsupported evidence schema")
+    _reject_object_ids(record)
+
+    config = _mapping(record["config"], path="evidence config")
+    if (
+        config.get("layer_types") != list(LAYERS)
+        or config.get("vocab_size") != 24
+        or config.get("hidden_size") != 12
+    ):
+        raise ValueError("evidence config is not the fixed tiny Qwen config")
+    dtype_name = config.get("dtype")
+    if dtype_name not in TOLERANCE:
+        raise ValueError("evidence config has an unsupported dtype")
+    dtype_name = cast(str, dtype_name)
+    tolerance = TOLERANCE[dtype_name]
+    if record.get("tolerance") != tolerance:
+        raise ValueError("evidence tolerance does not match the dtype")
+
+    environment = _mapping(record["environment"], path="evidence environment")
+    capability = _sequence(
+        environment.get("capability"), path="evidence environment capability"
+    )
+    if len(capability) != 2 or any(not isinstance(item, int) for item in capability):
+        raise ValueError("evidence environment has an invalid CUDA capability")
+
+    runs_value = _mapping(
+        record["runs"],
+        path="evidence runs",
+        keys=set(_RUN_CONTRACTS),
+    )
+    runs = {
+        name: _validate_run(
+            name,
+            runs_value[name],
+            dtype_name=dtype_name,
+            tolerance=tolerance,
+        )
+        for name in _RUN_CONTRACTS
+    }
+    _validate_comparisons(record["comparisons"], tolerance=tolerance)
+    _validate_top_level_aliases(record, runs, tolerance=tolerance)
 
 
 def run_evidence(*, dtype: np.dtype | None = None, seed: int = SEED) -> dict[str, object]:

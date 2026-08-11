@@ -19,7 +19,6 @@ from backends.c.render import (
     C_STATUS_BOUNDS,
     C_STATUS_CAST,
     C_STATUS_DIVIDE_BY_ZERO,
-    LINEAR_OP_RENDERERS,
     CBufferMetadata,
     CCapabilityError,
     RenderedCKernel,
@@ -55,7 +54,6 @@ from schedule.kernel.linear import (
     TieBreak,
     ValueType,
     linearize,
-    memory_offset_normalizations,
     parallel_access_facts,
 )
 from schedule.kernel.linear.schema import LinearMemoryProof, MemoryProofKind
@@ -157,7 +155,9 @@ def test_render_is_byte_stable_and_has_ordered_immutable_metadata() -> None:
     assert first.symbol == second.symbol
     assert first.source_identity == second.source_identity
     assert first.abi_version == ABI_VERSION
-    assert first.output_buffers == (CBufferMetadata(8, np.dtype("float32"), 1),)
+    assert first.output_buffers == (
+        CBufferMetadata(8, np.dtype("float32"), extent=1),
+    )
     assert first.input_buffers == ()
     assert not hasattr(first, "input_buffer_ids")
     assert not hasattr(first, "output_buffer_ids")
@@ -260,7 +260,7 @@ def test_common_integer_and_loop_output_omits_identity_casts() -> None:
 def test_openmp_renderer_parallelizes_only_independently_proven_candidate() -> None:
     source = Tensor.input("render_openmp_candidate", (1_000_000,), dtype="float32")
     scheduled = schedule_global(
-        create_schedule(source + 1, use_cache=False),
+        create_schedule(source + 1),
         policy=CSchedulePolicy(),
     )[0]
     linear = linearize(scheduled)
@@ -299,14 +299,16 @@ def test_openmp_renderer_parallelizes_only_independently_proven_candidate() -> N
             type=ValueType(np.dtype("int32"), arithmetic_instruction.result.type.shape),
         ),
     )
+    checked_cast_kernel = replace(linear, instructions=tuple(checked_cast))
     with pytest.raises(ValueError, match="cast"):
-        replace(linear, instructions=tuple(checked_cast)).validate()
+        parallel_access_facts(checked_cast_kernel)
+    assert not render_c_kernel(checked_cast_kernel).parallelized
 
 
-def test_openmp_candidate_rejects_forged_offsets_proofs_and_scope() -> None:
+def test_openmp_proof_rejects_forged_offsets_proofs_and_scope() -> None:
     source = Tensor.input("render_openmp_adversarial", (1_000_000,), dtype="float32")
     scheduled = schedule_global(
-        create_schedule(source + 1, use_cache=False), policy=CSchedulePolicy()
+        create_schedule(source + 1), policy=CSchedulePolicy()
     )[0]
     linear = linearize(scheduled)
     store_position = next(
@@ -330,7 +332,7 @@ def test_openmp_candidate_rejects_forged_offsets_proofs_and_scope() -> None:
             LinearOp.CONST,
             Result(offset_value, ValueType(np.dtype("int64"))),
             (),
-            ConstAttrs(0),
+            ConstAttrs(store_proof.extent),
         ),
     )
     forged_offset[store_position + 1] = replace(
@@ -387,8 +389,12 @@ def test_openmp_candidate_rejects_forged_offsets_proofs_and_scope() -> None:
         ),
     )
     for bad in bad_cases:
-        with pytest.raises((ValueError, CCapabilityError)):
-            render_c_kernel(bad)
+        with pytest.raises(ValueError):
+            parallel_access_facts(bad)
+
+    guarded = render_c_kernel(bad_cases[0])
+    assert not guarded.parallelized
+    assert "return STATUS_BOUNDS" in guarded.source
 
 
 @pytest.mark.parametrize(
@@ -443,10 +449,6 @@ def test_c_defensively_rejects_shaped_reduction_accumulators(arg: bool) -> None:
         render_c_kernel(_kernel(instructions))
 
 
-def test_all_linear_op_matrix_keys_are_explicit() -> None:
-    assert set(LINEAR_OP_RENDERERS) == set(LinearOp)
-
-
 def test_raw_memory_access_without_producer_proof_is_rejected() -> None:
     i64 = ValueType(np.dtype("int64"))
     f32 = ValueType(np.dtype("float32"))
@@ -458,7 +460,7 @@ def test_raw_memory_access_without_producer_proof_is_rejected() -> None:
         ],
         outputs=(3,),
     )
-    with pytest.raises(CCapabilityError, match="STORE.*producer bounds proof"):
+    with pytest.raises(ValueError, match="memory proofs must cover"):
         render_c_kernel(kernel)
 
 
@@ -932,12 +934,16 @@ def test_linearizer_proofs_carry_scheduled_buffer_element_extents() -> None:
 
 
 @pytest.mark.skipif(CLANG is None, reason="requires clang")
-def test_positive_projection_offset_normalization_is_proof_backed_and_divide_free() -> None:
+def test_reshape_flat_offset_provenance_is_divide_free() -> None:
     source = Tensor.input("reshape_projection", (4, 6), dtype="float32")
     value = source.reshape((2, 3, 4))
     linear = linearize(schedule_one(single_kernel(value), CSchedulePolicy()))
-    facts = memory_offset_normalizations(linear)
-    assert facts
+    assert not any(
+        instruction.op is LinearOp.ALU
+        and isinstance(instruction.attrs, ALUAttrs)
+        and instruction.attrs.op in {ALUOp.DIV, ALUOp.MOD}
+        for instruction in linear.instructions
+    )
     assert parallel_access_facts(linear) is None
     rendered = render_c_kernel(linear)
     assert "floor_i64" not in rendered.source
@@ -972,9 +978,8 @@ def test_positive_projection_offset_normalization_is_proof_backed_and_divide_fre
         ),
     ],
 )
-def test_offset_normalization_rejects_int64_cancellation_and_factor_overflow(expression) -> None:
+def test_unproven_offset_arithmetic_keeps_the_checked_renderer_path(expression) -> None:
     kernel = _offset_chain_kernel(expression)
-    assert memory_offset_normalizations(kernel) == ()
     source = render_c_kernel(kernel).source
     assert "mod_i64_const" in source
 
@@ -984,7 +989,7 @@ def test_real_transposed_projection_is_parallel_divide_free_and_native_exact() -
     x = Tensor.input("projection_x", (1, 768), dtype="float32")
     weights = Tensor.input("projection_weights", (3072, 768), dtype="float32")
     scheduled = schedule_global(
-        create_schedule(x.matmul(weights.transpose(1, 0)), use_cache=False),
+        create_schedule(x.matmul(weights.transpose(1, 0))),
         policy=CSchedulePolicy(),
     )[0]
     linear = linearize(scheduled)
@@ -995,7 +1000,6 @@ def test_real_transposed_projection_is_parallel_divide_free_and_native_exact() -
     assert "floor_i64" not in rendered.source
     assert "mod_i64" not in rendered.source
     assert "idiv" not in rendered.source
-    assert "in_1[(((loop_0) * (INT64_C(768))) + loop_1)]" in rendered.source
     object_text = _compile_object_and_disassemble(rendered)
     assert "idiv" not in object_text.lower()
 
@@ -1005,6 +1009,34 @@ def test_real_transposed_projection_is_parallel_divide_free_and_native_exact() -
     output = np.zeros((1, 3072), dtype=np.float32)
     assert _compile_and_call(rendered, x_values, weight_values, output) == 0
     np.testing.assert_allclose(output, x_values @ weight_values.T, rtol=5e-5, atol=5e-5)
+
+
+def test_gpt_block_hot_address_projections_are_divide_free() -> None:
+    config = GPTConfig(
+        vocab_size=32,
+        context_length=1024,
+        num_layers=1,
+        embd_size=768,
+        num_heads=12,
+    )
+    block = Block(config)
+    hidden = Tensor.input("c_hot_hidden", (1, 768), dtype="float32")
+    position = Tensor.input("c_hot_position", (1,), dtype="int64")
+    key_cache = Tensor.input("c_hot_key_cache", (1, 12, 1024, 64), dtype="float32")
+    value_cache = Tensor.input("c_hot_value_cache", (1, 12, 1024, 64), dtype="float32")
+    schedule = create_schedule(
+        block.forward_step(hidden, position, key_cache, value_cache)
+    )
+    rendered = tuple(
+        render_c_kernel(linearize(kernel))
+        for kernel in schedule_global(schedule, policy=CSchedulePolicy())
+    )
+    source = "\n".join(kernel.source for kernel in rendered)
+
+    assert len(rendered) == 28
+    assert sum(kernel.parallelized for kernel in rendered) == 3
+    assert "floor_i64" not in source
+    assert "mod_i64" not in source
 
 
 @pytest.mark.skipif(CLANG is None, reason="requires clang")
@@ -1022,7 +1054,7 @@ def test_gpt_block_program_28_select_and_float_div_are_status_free_native() -> N
     key_cache = Tensor.input("c_program_28_key_cache", (1, 12, 1024, 64), dtype="float32")
     value_cache = Tensor.input("c_program_28_value_cache", (1, 12, 1024, 64), dtype="float32")
     schedule = create_schedule(
-        block.forward_step(hidden, position, key_cache, value_cache)[0], use_cache=False
+        block.forward_step(hidden, position, key_cache, value_cache)[0]
     )
     linear = linearize(schedule_one(schedule.kernels[26], CSchedulePolicy()))
     facts = parallel_access_facts(linear)
@@ -1093,6 +1125,77 @@ def test_compiler_work_threshold_controls_generated_pragma_boundary() -> None:
         schedule_one(single_kernel(large_reduction), CSchedulePolicy())
     )
     assert render_c_kernel(large_reduction_ir).parallelized
+
+
+def test_ineligible_parallel_hint_falls_back_to_compiled_serial_c() -> None:
+    source = Tensor.input(
+        "parallel_hint_cast_fallback", (C_OPENMP_MIN_WORK,), dtype="float32"
+    )
+    unmarked = linearize(
+        schedule_one(single_kernel(source.cast("int64")), CSchedulePolicy())
+    )
+    assert not any(
+        instruction.op is LinearOp.LOOP_BEGIN
+        and isinstance(instruction.attrs, LoopBeginAttrs)
+        and instruction.attrs.parallel_candidate
+        for instruction in unmarked.instructions
+    )
+    direct = render_c_kernel(unmarked)
+    assert "return STATUS_BOUNDS" not in direct.source
+
+    first_loop = next(
+        item for item in unmarked.instructions if item.op is LinearOp.LOOP_BEGIN
+    )
+    linear = replace(
+        unmarked,
+        instructions=tuple(
+            replace(
+                instruction,
+                attrs=replace(instruction.attrs, parallel_candidate=True),
+            )
+            if instruction.op is LinearOp.LOOP_BEGIN
+            and isinstance(instruction.attrs, LoopBeginAttrs)
+            and instruction is first_loop
+            else instruction
+            for instruction in unmarked.instructions
+        ),
+    )
+    with pytest.raises(ValueError, match="float-to-integer"):
+        parallel_access_facts(linear)
+
+    rendered = render_c_kernel(linear)
+    assert not rendered.parallelized
+    assert "#pragma omp parallel for" not in rendered.source
+
+    input_values = np.arange(C_OPENMP_MIN_WORK, dtype=np.float32)
+    output = np.zeros(C_OPENMP_MIN_WORK, dtype=np.int64)
+    assert _compile_and_call(rendered, input_values, output) == 0
+    assert np.array_equal(output, input_values.astype(np.int64))
+
+
+def test_unmarked_eligible_loop_remains_serial() -> None:
+    source = Tensor.input(
+        "unmarked_parallel_hint", (C_OPENMP_MIN_WORK,), dtype="float32"
+    )
+    marked = linearize(schedule_one(single_kernel(source + 1), CSchedulePolicy()))
+    unmarked = replace(
+        marked,
+        instructions=tuple(
+            replace(
+                instruction,
+                attrs=replace(instruction.attrs, parallel_candidate=False),
+            )
+            if instruction.op is LinearOp.LOOP_BEGIN
+            and isinstance(instruction.attrs, LoopBeginAttrs)
+            else instruction
+            for instruction in marked.instructions
+        ),
+    )
+    assert parallel_access_facts(unmarked) is None
+
+    rendered = render_c_kernel(unmarked)
+    assert not rendered.parallelized
+    assert "#pragma omp parallel for" not in rendered.source
 
 
 @pytest.mark.skipif(CLANG is None, reason="requires clang")

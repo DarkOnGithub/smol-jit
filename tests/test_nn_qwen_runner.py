@@ -6,7 +6,6 @@ from typing import Any, cast
 
 import numpy as np
 import pytest
-import torch
 
 from nn.models import Qwen35Runner, qwen_runner
 from nn.models.qwen import Qwen35, Qwen35Config
@@ -14,70 +13,20 @@ from nn.models.qwen import Qwen35, Qwen35Config
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from references.models.qwen35.model import InferenceCache, ModelConfig, Qwen3_5
+from _qwen_helpers import (
+    assert_qwen_state,
+    qwen_config,
+    qwen_reference,
+    reference_step,
+    transfer_runner_weights,
+)
+
+from references.models.qwen35.model import InferenceCache
 
 
 def _config(layer_types: list[str] | None = None) -> Qwen35Config:
     layers = ["linear_attention", "full_attention"] if layer_types is None else layer_types
-    return Qwen35Config.from_dict(
-        {
-            "architectures": ["Qwen3_5ForCausalLM"],
-            "model_type": "qwen3_5_text",
-            "hidden_size": 12,
-            "num_attention_heads": 3,
-            "num_key_value_heads": 1,
-            "num_hidden_layers": len(layers),
-            "intermediate_size": 20,
-            "vocab_size": 24,
-            "max_position_embeddings": 16,
-            "head_dim": 8,
-            "layer_types": layers,
-            "tie_word_embeddings": True,
-            "rope_theta": 1000.0,
-            "partial_rotary_factor": 0.5,
-            "rms_norm_eps": 1e-6,
-            "linear_num_key_heads": 2,
-            "linear_num_value_heads": 4,
-            "linear_key_head_dim": 3,
-            "linear_value_head_dim": 2,
-            "linear_conv_kernel_dim": 4,
-        }
-    )
-
-
-def _reference(config: Qwen35Config) -> Qwen3_5:
-    return Qwen3_5(
-        ModelConfig(
-            n_embed=config.hidden_size,
-            n_heads=config.num_attention_heads,
-            n_kv_heads=config.num_key_value_heads,
-            n_layer=config.num_hidden_layers,
-            n_mlp=config.intermediate_size,
-            n_vocab=config.vocab_size,
-            rope_theta=config.rope_theta,
-            rms_norm_eps=config.rms_norm_eps,
-            d_head=config.head_dim,
-            layer_types=list(config.layer_types),
-            partial_rotary_factor=config.partial_rotary_factor,
-            n_linear_k_heads=config.linear_num_key_heads,
-            n_linear_v_heads=config.linear_num_value_heads,
-            d_linear_k=config.linear_key_head_dim,
-            d_linear_v=config.linear_value_head_dim,
-            linear_conv_kernel=cast(int, config.linear_conv_kernel_dim),
-        )
-    )
-
-
-def _transfer(model: Qwen35, reference: Qwen3_5) -> None:
-    rng = np.random.default_rng(1201)
-    state: dict[str, np.ndarray] = {}
-    with torch.no_grad():
-        for name, parameter in reference.named_parameters():
-            values = rng.normal(0.0, 0.06, parameter.numel()).reshape(parameter.shape)
-            values = values.astype(np.float32)
-            parameter.copy_(torch.from_numpy(values))
-            state[name.removeprefix("model.language_model.")] = values
-    model.load_state_dict(state)
+    return qwen_config(layers)
 
 
 def _snapshot(runner: Qwen35Runner) -> tuple[tuple[np.ndarray, ...], ...]:
@@ -99,8 +48,6 @@ def _bare_runner_for_close(runtime: object, *, owns_runtime: bool) -> Qwen35Runn
     runner.full_executables = ()
     runner.delta_executables = ()
     runner.head_executable = None
-    runner._full_program_set = None
-    runner._delta_program_set = None
     return runner
 
 
@@ -116,63 +63,20 @@ def _bare_runner_for_preflight(
     return runner
 
 
-def _reference_step(
-    reference: Qwen3_5, cache: InferenceCache, token: int
-) -> np.ndarray:
-    with torch.no_grad():
-        return reference(torch.tensor([[token]], dtype=torch.int64), cache=cache)[:, -1].numpy()
-
-
-def _assert_reference_state(
-    runner: Qwen35Runner, reference_cache: InferenceCache, config: Qwen35Config
-) -> None:
-    full_index = 0
-    linear_index = 0
-    for physical, layer_type in enumerate(config.layer_types):
-        if layer_type == "full_attention":
-            item = cast(Any, reference_cache.kv_cache.cache[physical])
-            assert item is not None
-            key, value = item
-            np.testing.assert_allclose(
-                runner.key_cache[full_index][:, :, : runner.position],
-                key.numpy(),
-                rtol=4e-5,
-                atol=4e-5,
-            )
-            np.testing.assert_allclose(
-                runner.value_cache[full_index][:, :, : runner.position],
-                value.numpy(),
-                rtol=4e-5,
-                atol=4e-5,
-            )
-            full_index += 1
-        else:
-            state = cast(Any, reference_cache.delta_cache.cache[physical])
-            history = cast(Any, reference_cache.delta_cache.conv_cache[physical])
-            assert state is not None and history is not None
-            np.testing.assert_allclose(
-                runner.recurrent_state[linear_index], state.numpy(), rtol=4e-5, atol=4e-5
-            )
-            np.testing.assert_allclose(
-                runner.conv_history[linear_index], history.numpy(), rtol=4e-5, atol=4e-5
-            )
-            linear_index += 1
-
-
 def test_runner_cpu_c_differential_and_transactional_state() -> None:
     config = _config(["linear_attention", "full_attention", "linear_attention", "full_attention"])
     model = Qwen35(config, cache_capacity=5)
-    reference = _reference(config)
-    _transfer(model, reference)
+    reference = qwen_reference(config)
+    transfer_runner_weights(model, reference)
     runner = Qwen35Runner(model, replay="off")
     reference_cache = InferenceCache.alloc(reference.config, 1)
     try:
         for token in (3, 7):
-            expected = _reference_step(reference, reference_cache, token)
+            expected = reference_step(reference, reference_cache, token)
             actual = runner.step(token)
             np.testing.assert_allclose(actual, expected, rtol=4e-5, atol=4e-5)
         assert runner.position == 2
-        _assert_reference_state(runner, reference_cache, config)
+        assert_qwen_state(runner, reference_cache, config)
     finally:
         runner.close()
 
@@ -180,8 +84,8 @@ def test_runner_cpu_c_differential_and_transactional_state() -> None:
 def test_runner_replay_profile_and_shared_alternating_arenas() -> None:
     config = _config(["linear_attention", "linear_attention", "full_attention", "full_attention"])
     model = Qwen35(config, cache_capacity=5)
-    reference = _reference(config)
-    _transfer(model, reference)
+    reference = qwen_reference(config)
+    transfer_runner_weights(model, reference)
     runner = Qwen35Runner(model, replay="required")
     reference_cache = InferenceCache.alloc(reference.config, 1)
     try:
@@ -193,14 +97,14 @@ def test_runner_replay_profile_and_shared_alternating_arenas() -> None:
         assert diagnostics["delta_program_set_shared"]
         profiled = runner.profile_step(3)
         assert profiled.logits.shape == (1, 24)
-        np.testing.assert_allclose(profiled.logits, _reference_step(reference, reference_cache, 3), rtol=4e-5, atol=4e-5)
-        _assert_reference_state(runner, reference_cache, config)
+        np.testing.assert_allclose(profiled.logits, reference_step(reference, reference_cache, 3), rtol=4e-5, atol=4e-5)
+        assert_qwen_state(runner, reference_cache, config)
         assert len(profiled.graphs) == 6
         assert runner.diagnostics["replay_enabled_for_step"]
         ordinary = runner.step(7)
         assert ordinary.shape == (1, 24)
-        np.testing.assert_allclose(ordinary, _reference_step(reference, reference_cache, 7), rtol=4e-5, atol=4e-5)
-        _assert_reference_state(runner, reference_cache, config)
+        np.testing.assert_allclose(ordinary, reference_step(reference, reference_cache, 7), rtol=4e-5, atol=4e-5)
+        assert_qwen_state(runner, reference_cache, config)
         assert runner.diagnostics["position"] == 2
     finally:
         runner.close()

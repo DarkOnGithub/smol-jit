@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 
@@ -20,7 +20,7 @@ def _validate_float_dtype(dtype: Any) -> np.dtype:
 def _validate_device(device: DeviceLike) -> DeviceLike:
     if not isinstance(device, str) or device not in {"cpu", "gpu"}:
         raise ValueError("device must be one of {'cpu', 'gpu'}")
-    return cast(DeviceLike, device)
+    return device
 
 
 def _validate_positive_int(name: str, value: Any) -> int:

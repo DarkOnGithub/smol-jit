@@ -20,7 +20,6 @@ from schedule.fusion.ir import (
 from schedule.kernel.scheduled import (
     AxisBinding,
     AxisPlan,
-    KernelSchedulePolicy,
     RangeBinding,
     ScheduledAxis,
     SerialSchedulePolicy,
@@ -58,7 +57,8 @@ def _reduction_values(kernel: RangeKernel) -> tuple[Expr, ...]:
     roots = tuple(kernel.values) + tuple(
         root
         for store in kernel.stores
-        for root in (store.value, *store.indices)
+        for root in (store.value, *store.indices, store.flat_offset)
+        if root is not None
     )
     seen: set[int] = set()
     reductions: list[Expr] = []
@@ -170,6 +170,10 @@ def _map_expression_is_status_safe(
                 return False
             if not all(visit(index, "index") for index in value.arg.indices):
                 return False
+            if value.arg.flat_offset is not None and not visit(
+                value.arg.flat_offset, "index"
+            ):
+                return False
             if value.arg.predicate is not None and not visit(
                 value.arg.predicate, "value"
             ):
@@ -184,7 +188,6 @@ def _map_expression_is_status_safe(
 
 def _reduction_free_map_plan(
     kernel: RangeKernel,
-    baseline: AxisPlan,
     block_size: int,
 ) -> AxisPlan | None:
     """Build the bounded multidimensional program plan for a pure map."""
@@ -206,6 +209,10 @@ def _reduction_free_map_plan(
     for root in store.indices:
         if not _map_expression_is_status_safe(root, role="index", roles=roles):
             return None
+    if store.flat_offset is not None and not _map_expression_is_status_safe(
+        store.flat_offset, role="index", roles=roles
+    ):
+        return None
     if not _output_store_indices_are_identity(kernel):
         return None
 
@@ -219,20 +226,6 @@ def _reduction_free_map_plan(
         indexed_ids.extend(sorted(referenced))
     if tuple(indexed_ids) != logical_ids:
         return None
-
-    baseline_bindings = {binding.range_id: binding for binding in baseline.bindings}
-    baseline_axes = {axis.id: axis for axis in baseline.axes}
-    range_axes: dict[int, int] = {}
-    for range_id in logical_ids:
-        binding = baseline_bindings.get(range_id)
-        if binding is None or len(binding.axis_ids) != 1:
-            return None
-        if binding.offset != 0 or binding.strides != (1,):
-            return None
-        range_axes[range_id] = binding.axis_ids[0]
-        if range_axes[range_id] not in baseline_axes:
-            return None
-
     output_ids = _output_range_ids(kernel)
     if output_ids != logical_ids:
         return None
@@ -258,19 +251,12 @@ def _reduction_free_map_plan(
     if len(promoted_ranges) > _MAX_MAP_PROGRAM_RANK:
         return None
 
-    target_binding = baseline_bindings[target.id]
-    if target_binding.offset != 0 or target_binding.strides != (1,):
-        return None
-    if baseline_axes[target_binding.axis_ids[0]].binding is not AxisBinding.SERIAL:
-        return None
-
     axis_id_by_range: dict[int, tuple[int, ...]] = {}
     axes: list[ScheduledAxis] = []
     for range_ in kernel.loop_ranges:
         if range_.extent <= 1:
-            old_axis = baseline_axes[range_axes[range_.id]]
             axis_id = len(axes)
-            axes.append(ScheduledAxis(axis_id, old_axis.extent, AxisBinding.SERIAL))
+            axes.append(ScheduledAxis(axis_id, range_.extent, AxisBinding.SERIAL))
             axis_id_by_range[range_.id] = (axis_id,)
     for range_ in promoted_ranges:
         axis_id = len(axes)
@@ -283,33 +269,28 @@ def _reduction_free_map_plan(
     axis_id_by_range[target.id] = (*target_program_axes, lane_id)
 
     bindings: list[RangeBinding] = []
-    for binding in baseline.bindings:
-        mapped_axes = axis_id_by_range.get(binding.range_id)
-        if mapped_axes is None:
-            return None
-        if binding.range_id == target.id:
+    for range_ in kernel.loop_ranges:
+        mapped_axes = axis_id_by_range[range_.id]
+        if range_.id == target.id:
             target_strides = (block_size, 1) if target_program_axes else (1,)
             bindings.append(
                 RangeBinding(
-                    range_id=binding.range_id,
+                    range_id=range_.id,
                     axis_ids=mapped_axes,
                     strides=target_strides,
-                    offset=binding.offset,
-                    extent=binding.extent,
-                    needs_mask=(binding.extent % block_size) != 0,
+                    offset=0,
+                    extent=range_.extent,
+                    needs_mask=(range_.extent % block_size) != 0,
                 )
             )
         else:
-            if len(mapped_axes) != len(binding.axis_ids):
-                return None
             bindings.append(
                 RangeBinding(
-                    range_id=binding.range_id,
+                    range_id=range_.id,
                     axis_ids=mapped_axes,
-                    strides=binding.strides,
-                    offset=binding.offset,
-                    extent=binding.extent,
-                    needs_mask=binding.needs_mask,
+                    strides=(1,),
+                    offset=0,
+                    extent=range_.extent,
                 )
             )
     return AxisPlan(tuple(axes), tuple(bindings))
@@ -343,7 +324,10 @@ def _structural_update_shapes_supported(expression: Expr, lane_range_id: int) ->
             result = True, False
         elif value.op is ExprOp.LOAD and isinstance(value.arg, Load):
             load = value.arg
-            index_results = tuple(visit(index) for index in load.indices)
+            indices = load.indices + (
+                () if load.flat_offset is None else (load.flat_offset,)
+            )
+            index_results = tuple(visit(index) for index in indices)
             supported = all(item[0] for item in index_results)
             lane = any(item[1] for item in index_results)
             if load.predicate is not None:
@@ -448,6 +432,41 @@ def _structural_contraction(
     return output_range_ids, reduction_range.id, physical_k
 
 
+def _contraction_plan(
+    baseline: AxisPlan,
+    output_range_ids: tuple[int, ...],
+    reduction_range_id: int,
+    lane_extent: int,
+) -> AxisPlan:
+    """Remap the direct serial baseline to PROGRAM outputs and one LANE K."""
+    output_ids = set(output_range_ids)
+    axes: list[ScheduledAxis] = []
+    bindings: list[RangeBinding] = []
+    for axis_id, binding in enumerate(baseline.bindings):
+        if binding.range_id in output_ids:
+            physical_binding = AxisBinding.PROGRAM
+            physical_extent = binding.extent
+        elif binding.range_id == reduction_range_id:
+            physical_binding = AxisBinding.LANE
+            physical_extent = lane_extent
+        else:
+            physical_binding = AxisBinding.SERIAL
+            physical_extent = binding.extent
+        axes.append(ScheduledAxis(axis_id, physical_extent, physical_binding))
+        bindings.append(
+            RangeBinding(
+                binding.range_id,
+                (axis_id,),
+                (1,),
+                binding.offset,
+                binding.extent,
+                binding.range_id == reduction_range_id
+                and binding.extent != lane_extent,
+            )
+        )
+    return AxisPlan(tuple(axes), tuple(bindings))
+
+
 def _target_has_unrepresentable_reduction_shape(
     kernel: RangeKernel, target_range_id: int
 ) -> bool:
@@ -493,8 +512,7 @@ class TritonSchedulePolicy:
 
     def plan_axes(self, kernel: RangeKernel) -> AxisPlan:
         """Plan serial axes, blocking one eligible output range."""
-        baseline_policy: KernelSchedulePolicy = SerialSchedulePolicy()
-        baseline = baseline_policy.plan_axes(kernel)
+        baseline = SerialSchedulePolicy().plan_axes(kernel)
 
         # Prefer the bounded contraction shape before the historical output
         # blocker.  The physical K extent is independently padded to a power
@@ -503,80 +521,14 @@ class TritonSchedulePolicy:
         structural = _structural_contraction(kernel)
         if structural is not None:
             output_range_ids, reduction_range_id, lane_extent = structural
-            output_ids = set(output_range_ids)
-            old_axis_ids = {
-                binding.range_id: binding.axis_ids
-                for binding in baseline.bindings
-            }
-            if (
-                reduction_range_id not in old_axis_ids
-                or len(old_axis_ids[reduction_range_id]) != 1
-                or any(
-                    range_id not in old_axis_ids or len(old_axis_ids[range_id]) != 1
-                    for range_id in output_range_ids
-                )
-            ):
-                structural = None
-            else:
-                axis_id_map: dict[int, int] = {}
-                axes: list[ScheduledAxis] = []
-                for axis in baseline.axes:
-                    if axis.id in {
-                        old_axis_ids[range_id][0] for range_id in output_range_ids
-                    }:
-                        binding = AxisBinding.PROGRAM
-                        extent = axis.extent
-                    elif axis.id == old_axis_ids[reduction_range_id][0]:
-                        binding = AxisBinding.LANE
-                        extent = lane_extent
-                    else:
-                        binding = axis.binding
-                        extent = axis.extent
-                    new_id = len(axes)
-                    axis_id_map[axis.id] = new_id
-                    axes.append(ScheduledAxis(new_id, extent, binding))
+            return _contraction_plan(
+                baseline,
+                output_range_ids,
+                reduction_range_id,
+                lane_extent,
+            )
 
-                bindings: list[RangeBinding] = []
-                for binding in baseline.bindings:
-                    if binding.range_id in output_ids:
-                        bindings.append(
-                            RangeBinding(
-                                range_id=binding.range_id,
-                                axis_ids=(axis_id_map[binding.axis_ids[0]],),
-                                strides=(1,),
-                                offset=binding.offset,
-                                extent=binding.extent,
-                                needs_mask=False,
-                            )
-                        )
-                    elif binding.range_id == reduction_range_id:
-                        bindings.append(
-                            RangeBinding(
-                                range_id=binding.range_id,
-                                axis_ids=(axis_id_map[binding.axis_ids[0]],),
-                                strides=(1,),
-                                offset=binding.offset,
-                                extent=binding.extent,
-                                needs_mask=binding.extent != lane_extent,
-                            )
-                        )
-                    else:
-                        bindings.append(
-                            RangeBinding(
-                                range_id=binding.range_id,
-                                axis_ids=tuple(
-                                    axis_id_map[axis_id]
-                                    for axis_id in binding.axis_ids
-                                ),
-                                strides=binding.strides,
-                                offset=binding.offset,
-                                extent=binding.extent,
-                                needs_mask=binding.needs_mask,
-                            )
-                        )
-                return AxisPlan(tuple(axes), tuple(bindings))
-
-        map_plan = _reduction_free_map_plan(kernel, baseline, self.block_size)
+        map_plan = _reduction_free_map_plan(kernel, self.block_size)
         if map_plan is not None:
             return map_plan
 
@@ -588,25 +540,10 @@ class TritonSchedulePolicy:
             return baseline
 
         target_binding = next(
-            (
-                binding
-                for binding in baseline.bindings
-                if binding.range_id == target_range_id
-            ),
-            None,
+            binding
+            for binding in baseline.bindings
+            if binding.range_id == target_range_id
         )
-        if target_binding is None or len(target_binding.axis_ids) != 1:
-            # The baseline currently binds each range directly.  Keep this
-            # fallback conservative if that common implementation evolves.
-            return baseline
-
-        old_axis_id = target_binding.axis_ids[0]
-        old_axis = next(
-            (axis for axis in baseline.axes if axis.id == old_axis_id), None
-        )
-        if old_axis is None or old_axis.binding is not AxisBinding.SERIAL:
-            return baseline
-
         extent = target_binding.extent
         if extent <= 0:
             return baseline
@@ -618,43 +555,27 @@ class TritonSchedulePolicy:
             return baseline
         program_extent = (extent + self.block_size - 1) // self.block_size
 
-        # Renumber in physical outer-to-inner order.  This leaves IDs compact
-        # and makes the inserted PROGRAM/LANE pair stable in rendered IR.
-        axis_id_map: dict[int, int] = {}
+        axis_ids: dict[int, tuple[int, ...]] = {}
         axes: list[ScheduledAxis] = []
-        program_id = -1
-        lane_id = -1
-        for axis in baseline.axes:
-            if axis.id == old_axis_id:
+        for binding in baseline.bindings:
+            if binding is target_binding:
                 program_id = len(axes)
-                axes.append(
-                    ScheduledAxis(
-                        id=program_id,
-                        extent=program_extent,
-                        binding=AxisBinding.PROGRAM,
+                lane_id = program_id + 1
+                axes.extend(
+                    (
+                        ScheduledAxis(
+                            program_id, program_extent, AxisBinding.PROGRAM
+                        ),
+                        ScheduledAxis(lane_id, self.block_size, AxisBinding.LANE),
                     )
                 )
-                lane_id = len(axes)
-                axes.append(
-                    ScheduledAxis(
-                        id=lane_id,
-                        extent=self.block_size,
-                        binding=AxisBinding.LANE,
-                    )
-                )
+                axis_ids[binding.range_id] = (program_id, lane_id)
             else:
-                new_id = len(axes)
-                axis_id_map[axis.id] = new_id
+                axis_id = len(axes)
                 axes.append(
-                    ScheduledAxis(
-                        id=new_id,
-                        extent=axis.extent,
-                        binding=axis.binding,
-                    )
+                    ScheduledAxis(axis_id, binding.extent, AxisBinding.SERIAL)
                 )
-
-        if program_id < 0 or lane_id < 0:
-            return baseline
+                axis_ids[binding.range_id] = (axis_id,)
 
         bindings: list[RangeBinding] = []
         for binding in baseline.bindings:
@@ -662,7 +583,7 @@ class TritonSchedulePolicy:
                 bindings.append(
                     RangeBinding(
                         range_id=binding.range_id,
-                        axis_ids=(program_id, lane_id),
+                        axis_ids=axis_ids[binding.range_id],
                         strides=(self.block_size, 1),
                         offset=binding.offset,
                         extent=binding.extent,
@@ -673,7 +594,7 @@ class TritonSchedulePolicy:
                 bindings.append(
                     RangeBinding(
                         range_id=binding.range_id,
-                        axis_ids=tuple(axis_id_map[axis_id] for axis_id in binding.axis_ids),
+                        axis_ids=axis_ids[binding.range_id],
                         strides=binding.strides,
                         offset=binding.offset,
                         extent=binding.extent,

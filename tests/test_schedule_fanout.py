@@ -1,14 +1,12 @@
 from collections.abc import Mapping
 from typing import cast
 
-from backends import BackendCapabilities, FusionCapabilities
 from core import Tensor
 from schedule import (
     KernelLimits,
     MaterializationReason,
     create_schedule,
 )
-from schedule.scheduler import clear_schedule_cache, schedule_cache_info
 
 
 def _source(shape: tuple[int, ...] = (2, 3)) -> Tensor:
@@ -181,8 +179,7 @@ def test_same_shape_ancestor_outputs_keep_order_and_one_kernel() -> None:
     )
 
 
-def test_refined_schedule_is_deterministic_and_cached() -> None:
-    clear_schedule_cache()
+def test_refined_schedule_is_deterministic() -> None:
     source = _source((4,))
     x = source + 1
     middle = x.reshape(2, 2)
@@ -191,9 +188,7 @@ def test_refined_schedule_is_deterministic_and_cached() -> None:
     first = create_schedule((x, middle, out))
     second = create_schedule((x, middle, out))
 
-    assert first is second
     assert first.render() == second.render()
-    assert schedule_cache_info()["hits"] == 1
 
 
 def test_shared_reduction_epilogues_remain_one_multi_output_kernel() -> None:
@@ -286,53 +281,6 @@ def test_source_only_and_mixed_requested_outputs_keep_sources_external() -> None
     assert all(boundary.node is not source.node for boundary in mixed.boundaries)
 
 
-def test_capabilities_record_deterministic_boundaries_and_features() -> None:
-    data = _source((2, 5, 4))
-    indices = Tensor.input("dynamic_indices", (2, 4), dtype="int64")
-    gather = data.gather(1, indices) + 1
-    no_dynamic = create_schedule(
-        gather,
-        capabilities=BackendCapabilities(
-            fusion=FusionCapabilities(dynamic_indexing=False)
-        ),
-    )
-    no_dynamic.validate()
-    dynamic_boundary = next(
-        boundary
-        for boundary in no_dynamic.boundaries
-        if boundary.reason is MaterializationReason.BACKEND_CAPABILITY
-    )
-    assert dynamic_boundary.details == {"feature": "dynamic_indexing"}
-
-    left = _source((2,))
-    right = Tensor.input("concat_right", (2,), dtype="float32")
-    no_predicates = create_schedule(
-        Tensor.concat((left, right)) + 1,
-        capabilities=BackendCapabilities(
-            fusion=FusionCapabilities(predicated_loads=False)
-        ),
-    )
-    no_predicates.validate()
-    assert any(
-        boundary.reason is MaterializationReason.BACKEND_CAPABILITY
-        and boundary.details == {"feature": "predicated_loads"}
-        for boundary in no_predicates.boundaries
-    )
-
-    no_compound = create_schedule(
-        _source().softmax() + 1,
-        capabilities=BackendCapabilities(
-            fusion=FusionCapabilities(compound_reductions=False)
-        ),
-    )
-    no_compound.validate()
-    assert any(
-        boundary.reason is MaterializationReason.BACKEND_CAPABILITY
-        and boundary.details == {"feature": "compound_reductions"}
-        for boundary in no_compound.boundaries
-    )
-
-
 def test_input_and_complexity_limits_materialize_with_evidence() -> None:
     inputs = [Tensor.input(str(index), (2,), dtype="float32") for index in range(4)]
     expression = (inputs[0] + inputs[1]) + (inputs[2] + inputs[3])
@@ -359,21 +307,3 @@ def test_input_and_complexity_limits_materialize_with_evidence() -> None:
         and cast(int, boundary.details["limit"]) == 4
         for boundary in complexity_limited.boundaries
     )
-
-
-def test_cache_is_separated_by_capabilities_and_limits() -> None:
-    clear_schedule_cache()
-    source = _source((4,))
-    output = source + 1
-    baseline = create_schedule(output)
-    configured_capabilities = create_schedule(
-        output,
-        capabilities=BackendCapabilities(
-            fusion=FusionCapabilities(predicated_loads=False)
-        ),
-    )
-    configured_limits = create_schedule(output, limits=KernelLimits(max_inputs=1))
-
-    assert baseline is not configured_capabilities
-    assert baseline is not configured_limits
-    assert schedule_cache_info()["size"] == 3

@@ -41,11 +41,11 @@ from schedule.kernel.linear.schema import (
     ValueType,
 )
 from schedule.kernel.linear.validate import (
-    LinearOffsetNormalization,
-    memory_offset_normalizations,
-    parallel_access_facts,
+    _parallel_access_facts,
     validate_linear_kernel,
 )
+
+from .schedule import C_OPENMP_MIN_WORK, c_openmp_work_estimate
 
 ABI_VERSION = "smol-c-scalar-v1"
 F16 = np.dtype(np.float16)
@@ -133,16 +133,37 @@ class CCapabilityError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class CBufferMetadata:
-    """The ordered, logical buffer facts needed by a C resource."""
+    """Canonical logical and storage facts for one C buffer."""
 
     buffer_id: int
-    dtype: np.dtype
+    dtype: np.dtype | None = None
+    shape: tuple[int, ...] = ()
+    nbytes: int | None = None
     extent: int | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "dtype", np.dtype(self.dtype))
+        if type(self.buffer_id) is not int or self.buffer_id < 0:
+            raise TypeError("buffer metadata id must be a non-negative integer")
+        if self.dtype is not None:
+            dtype = np.dtype(self.dtype)
+            if not dtype.isnative:
+                raise ValueError(f"non-native-endian C storage dtype: {dtype}")
+            if dtype.kind not in {"b", "i", "u", "f"} or dtype.itemsize not in {1, 2, 4, 8}:
+                raise ValueError(f"unsupported C storage dtype: {dtype}")
+            object.__setattr__(self, "dtype", dtype)
+        shape = tuple(self.shape)
+        if any(type(dim) is not int or dim <= 0 for dim in shape):
+            raise ValueError("buffer metadata shape must contain positive integers")
         if self.extent is not None and (type(self.extent) is not int or self.extent < 0):
             raise ValueError("buffer metadata extent must be a non-negative integer")
+        if self.nbytes is not None and (type(self.nbytes) is not int or self.nbytes < 0):
+            raise ValueError("buffer metadata nbytes must be non-negative")
+        if self.dtype is not None and self.extent is not None:
+            expected = self.dtype.itemsize * self.extent
+            if self.nbytes is not None and self.nbytes != expected:
+                raise ValueError("buffer metadata nbytes disagrees with dtype and extent")
+            object.__setattr__(self, "nbytes", expected)
+        object.__setattr__(self, "shape", shape)
 
 @dataclass(frozen=True, slots=True)
 class RenderedCKernel:
@@ -150,40 +171,12 @@ class RenderedCKernel:
 
     source: str
     symbol: str
-    abi_version: str
-    input_buffers: tuple[CBufferMetadata, ...]
-    output_buffers: tuple[CBufferMetadata, ...]
-    source_identity: str
+    abi_version: str = ABI_VERSION
+    input_buffers: tuple[CBufferMetadata, ...] = ()
+    output_buffers: tuple[CBufferMetadata, ...] = ()
+    source_identity: str = ""
     parallelized: bool = False
 
-# These are deliberately explicit and exhaustive.  They are tables, rather
-# than fallback chains, so adding an IR enum member makes the renderer tests
-# fail until its capability is consciously decided.
-LINEAR_OP_RENDERERS: dict[LinearOp, str] = {
-    LinearOp.LOOP_BEGIN: "loop_begin",
-    LinearOp.LOOP_END: "loop_end",
-    LinearOp.PROGRAM_ID: "reject_program_id",
-    LinearOp.IOTA: "reject_iota",
-    LinearOp.CONST: "const",
-    LinearOp.BROADCAST: "reject_broadcast",
-    LinearOp.ALU: "alu",
-    LinearOp.CAST: "cast",
-    LinearOp.COMPARE: "compare",
-    LinearOp.SELECT: "select",
-    LinearOp.LOAD: "load",
-    LinearOp.STORE: "store",
-    LinearOp.ASSERT: "assert",
-    LinearOp.REDUCE_INIT: "reduce_init",
-    LinearOp.REDUCE_UPDATE: "reduce_update",
-    LinearOp.REDUCE_FINAL: "reduce_final",
-    LinearOp.ARG_REDUCE_INIT: "arg_reduce_init",
-    LinearOp.ARG_REDUCE_UPDATE: "arg_reduce_update",
-    LinearOp.ARG_REDUCE_FINAL: "arg_reduce_final",
-    LinearOp.REDUCE_AXIS: "reject_reduce_axis",
-    LinearOp.ARG_REDUCE_AXIS: "reject_arg_reduce_axis",
-}
-C_ALU_DISPATCH: dict[ALUOp, str] = {op: op.name.lower() for op in ALUOp}
-C_COMPARE_DISPATCH: dict[CompareOp, str] = {op: op.name.lower() for op in CompareOp}
 def _cap(op: LinearOp | ALUOp | CompareOp | str, reason: str) -> None:
     name = op if isinstance(op, str) else op.name
     raise CCapabilityError(name, reason)
@@ -371,19 +364,27 @@ class _Renderer:
         self.loop_counter = 0
         self.accumulators: dict[int, tuple[str, ...]] = {}
         self.proofs = {proof.instruction_id: proof for proof in kernel.memory_proofs}
-        self.parallel_facts = parallel_access_facts(kernel)
-        self.parallelized = self.parallel_facts is not None
-        self.offset_normalizations = {
-            item.instruction_id: item for item in memory_offset_normalizations(kernel)
-        }
-        self.normalized_values = {
-            value_id
-            for item in self.offset_normalizations.values()
-            for value_id in item.value_ids
-        }
-        self.normalized_by_value = {
-            item.offset_value_id: item for item in self.offset_normalizations.values()
-        }
+        try:
+            self.parallel_facts = _parallel_access_facts(kernel)
+        except ValueError:
+            self.parallel_facts = None
+        self.conservative_schedule_bounds = (
+            self.parallel_facts is None
+            and any(
+                instr.op is LinearOp.LOOP_BEGIN
+                and isinstance(instr.attrs, LoopBeginAttrs)
+                and instr.attrs.parallel_candidate
+                for instr in kernel.instructions
+            )
+        )
+        self.parallelized = (
+            self.parallel_facts is not None
+            and c_openmp_work_estimate(
+                self.parallel_facts.output_extents,
+                self.parallel_facts.reduction_lifecycles,
+            )
+            >= C_OPENMP_MIN_WORK
+        )
         self.producers: dict[int, LinearInstr] = {}
         self.constants: dict[int, object] = {}
         self.constant_names: dict[tuple[str, bytes], str] = {}
@@ -440,32 +441,9 @@ class _Renderer:
         self.writer.line(text)
 
     def _expr(self, value_id: int) -> str:
-        normalization = self.normalized_by_value.get(value_id)
-        if normalization is not None:
-            return self._normalized_affine_expression(normalization)
         if value_id in self.lazy_values:
             return self._lazy_expression(value_id)
         return self.values[value_id]
-
-    def _normalized_affine_expression(self, normalization: LinearOffsetNormalization) -> str:
-        terms: list[str] = []
-        if normalization.affine.constant:
-            terms.append(_c_i64_literal(normalization.affine.constant))
-        for value_id, coefficient in zip(
-            normalization.loop_value_ids, normalization.affine.coefficients
-        ):
-            if not coefficient:
-                continue
-            variable = self._expr(value_id)
-            if coefficient == 1:
-                terms.append(variable)
-            elif coefficient == -1:
-                terms.append(f"(-({variable}))")
-            else:
-                terms.append(f"(({variable}) * ({_c_i64_literal(coefficient)}))")
-        if not terms:
-            return "INT64_C(0)"
-        return terms[0] if len(terms) == 1 else "(" + " + ".join(terms) + ")"
 
     def _dtype(self, value_id: int) -> np.dtype:
         return self.types[value_id]
@@ -503,30 +481,11 @@ class _Renderer:
             _cap(f"buffer {buffer_id}", "inconsistent access dtypes")
         self.buffers[buffer_id] = np.dtype(dtype)
 
-    def _memory_proof(self, instr: LinearInstr, attrs: LoadAttrs | StoreAttrs) -> LinearMemoryProof:
-        proof = self.proofs.get(instr.id)
-        if proof is None:
-            _cap(instr.op, "memory access has no conservative producer bounds proof")
-        assert proof is not None
-        if proof.buffer_id != attrs.buffer_id or proof.bounds is not attrs.bounds:
-            _cap(instr.op, "memory access proof does not match buffer or bounds policy")
+    def _memory_proof(self, instr: LinearInstr) -> LinearMemoryProof:
+        proof = self.proofs[instr.id]
         if proof.extent > _I64_MAX:
             _cap(instr.op, "buffer element extent does not fit the scalar pointer ABI")
-        previous_extent = self.buffer_extents.get(proof.buffer_id)
-        if previous_extent is not None and previous_extent != proof.extent:
-            _cap(instr.op, "buffer has inconsistent producer extents")
         self.buffer_extents[proof.buffer_id] = proof.extent
-        if attrs.bounds.name == "ERROR" and proof.kind not in {
-            MemoryProofKind.ERROR_ASSERT,
-            MemoryProofKind.SCHEDULE_BOUNDS,
-        }:
-            _cap(instr.op, "ERROR access proof is not an assert or schedule proof")
-        if attrs.bounds.name == "CLAMP" and proof.kind is not MemoryProofKind.CLAMP_OFFSET:
-            _cap(instr.op, "CLAMP access lacks a producer-clamped offset proof")
-        if attrs.bounds.name == "IGNORE" and (
-            proof.kind is not MemoryProofKind.IGNORE_MASK or not attrs.has_mask
-        ):
-            _cap(instr.op, "IGNORE access lacks a producer mask proof")
         return proof
 
     def _memory_offset(self, instr: LinearInstr, value_id: int) -> tuple[str, np.dtype]:
@@ -646,7 +605,7 @@ class _Renderer:
                 if source_dtype is not None and source_dtype.kind == "f" and instr.result.type.dtype.kind in {"i", "u"}:
                     trapping_values[value_id] = "inactive branch depends on a checked floating-to-integer CAST"
             if guards and instr.op is LinearOp.LOAD and isinstance(instr.attrs, LoadAttrs):
-                self._memory_proof(instr, instr.attrs)
+                self._memory_proof(instr)
                 mask_id = tuple(instr.operands)[1] if instr.attrs.has_mask else None
                 mask_guarded = (
                     instr.attrs.has_mask and mask_id is not None and mask_implies(mask_id, guards)
@@ -921,9 +880,6 @@ class _Renderer:
         op = instr.op
         if instr.result is not None:
             _scalar_type(instr.result.type, op)
-            if instr.result.id in self.normalized_values:
-                self.types[instr.result.id] = np.dtype(instr.result.type.dtype)
-                return
             if instr.result.id in self.lazy_values:
                 self.types[instr.result.id] = np.dtype(instr.result.type.dtype)
                 return
@@ -950,7 +906,11 @@ class _Renderer:
         self.loop_counter += 1
         start, stop, step = map(_c_i64_literal, (attrs.start, attrs.stop, attrs.step))
         condition = f"{control} < {stop}" if attrs.step > 0 else f"{control} > {stop}"
-        parallel = self.parallelized and attrs.parallel_candidate
+        parallel = (
+            self.parallelized
+            and self.parallel_facts is not None
+            and self.parallel_facts.loop_instruction_id == instr.id
+        )
         if attrs.step == 1:
             update = f"{control}++"
         elif attrs.step > 0:
@@ -1092,7 +1052,7 @@ class _Renderer:
         result = instr.result
         if load:
             assert result is not None
-        proof = self._memory_proof(instr, attrs)
+        proof = self._memory_proof(instr)
         dtype = np.dtype(result.type.dtype) if load and result is not None else self._dtype(instr.operands[1])
         self._register_buffer(attrs.buffer_id, dtype)
         self._validate_memory_offset(instr, instr.operands[0])
@@ -1108,6 +1068,13 @@ class _Renderer:
             or instr.operands[0] in self.lazy_values
             or (mask_id is not None and mask_id in self.lazy_values)
         )
+        direct_schedule_access = (
+            proof.kind is MemoryProofKind.SCHEDULE_BOUNDS
+            and attrs.bounds is BoundsPolicy.ERROR
+            and not attrs.has_mask
+            and proof.extent > 0
+            and not self.conservative_schedule_bounds
+        )
         if load and (guard is not None or defer_other):
             assert result is not None
             self.types[result.id] = dtype
@@ -1121,21 +1088,11 @@ class _Renderer:
                     if attrs.has_mask
                     else _literal(False if dtype.kind == "b" else 0, dtype)
                 )
-                if not (
-                    proof.kind is MemoryProofKind.SCHEDULE_BOUNDS
-                    and attrs.bounds is BoundsPolicy.ERROR
-                    and not attrs.has_mask
-                    and proof.extent > 0
-                ):
+                if not direct_schedule_access:
                     self.types[result.id] = dtype
                     self.values[result.id] = f"v_{result.id}"
                     self.line(f"{_ctype(dtype)} v_{result.id} = {initial};")
-            if (
-                proof.kind is MemoryProofKind.SCHEDULE_BOUNDS
-                and attrs.bounds is BoundsPolicy.ERROR
-                and not attrs.has_mask
-                and proof.extent > 0
-            ):
+            if direct_schedule_access:
                 offset_expression = self._materialize(instr.operands[0])
                 if load:
                     assert result is not None
@@ -1366,11 +1323,19 @@ def render_c_kernel(kernel: LinearKernelIR) -> RenderedCKernel:
     # Include a canonical IR digest in metadata without making the symbol
     # depend on its own final spelling.
     input_metadata = tuple(
-        CBufferMetadata(item, cast(np.dtype, renderer.buffers[item]), renderer.buffer_extents[item])
+        CBufferMetadata(
+            item,
+            cast(np.dtype, renderer.buffers[item]),
+            extent=renderer.buffer_extents[item],
+        )
         for item in kernel.input_buffer_ids
     )
     output_metadata = tuple(
-        CBufferMetadata(item, cast(np.dtype, renderer.buffers[item]), renderer.buffer_extents[item])
+        CBufferMetadata(
+            item,
+            cast(np.dtype, renderer.buffers[item]),
+            extent=renderer.buffer_extents[item],
+        )
         for item in kernel.output_buffer_ids
     )
     return RenderedCKernel(
@@ -1386,14 +1351,11 @@ def render_c_kernel(kernel: LinearKernelIR) -> RenderedCKernel:
 
 __all__ = [
     "ABI_VERSION",
-    "C_ALU_DISPATCH",
-    "C_COMPARE_DISPATCH",
     "C_STATUS_ASSERT",
     "C_STATUS_BOUNDS",
     "C_STATUS_CAST",
     "C_STATUS_DIVIDE_BY_ZERO",
     "C_STATUS_OK",
-    "LINEAR_OP_RENDERERS",
     "CBufferMetadata",
     "CCapabilityError",
     "RenderedCKernel",

@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any, Literal, cast
 
-from backends.backend import Backend, BackendCapabilities
+from backends.backend import Backend
 from execution.ir import CompiledProgram, ExecutionPlan
 from execution.replay import (
     ReplayBuild,
@@ -19,6 +18,7 @@ from .compiler import (
     TritonKernelResource,
     TritonOptions,
     TritonResourceError,
+    TritonRuntimeIdentity,
     select_triton_config,
 )
 from .replay import (
@@ -28,19 +28,6 @@ from .replay import (
     build_triton_replay,
 )
 from .schedule import TritonSchedulePolicy
-
-
-@dataclass(frozen=True, slots=True)
-class TritonCapabilities(BackendCapabilities):
-    """Capability metadata for the detected CUDA device."""
-
-    static_shapes: bool = True
-    bfloat16: bool = True
-    ordinary_triton_lowering: bool = True
-    bounded_config_selection: bool = True
-    cuda_graph_support: bool = True
-    dot_diagnostic: bool = True
-    target: str = "cuda:0"
 
 
 class TritonBackend(Backend):
@@ -61,25 +48,22 @@ class TritonBackend(Backend):
             torch_module=torch_module,
             triton_module=triton_module,
         )
-        identity = self.compiler.identity
-        capability = identity.compute_capability
         super().__init__(
             "triton",
             "gpu",
-            capabilities=TritonCapabilities(
-                bfloat16=capability >= (8, 0),
-                target=(
-                    f"{identity.device} / {identity.device_name} / "
-                    f"SM{capability[0]}{capability[1]}"
-                ),
-            ),
             schedule_policy=cast(Any, TritonSchedulePolicy(128)),
-            supports_parallel_compile=False,
         )
 
     @property
-    def runtime_identity(self):
+    def runtime_identity(self) -> TritonRuntimeIdentity:
         return self.compiler.identity
+
+    def compatibility_signature(self) -> object:
+        return (
+            super().compatibility_signature(),
+            self.options,
+            self.runtime_identity,
+        )
 
     def compile(self, kernel: object) -> TritonKernelResource:
         return self.compiler.compile(kernel)
@@ -167,7 +151,7 @@ class TritonBackend(Backend):
         if self.options.replay == "off":
             return None
         try:
-            result = build_triton_replay(
+            return build_triton_replay(
                 plan,
                 compiled,
                 runtime=runtime,
@@ -177,10 +161,7 @@ class TritonBackend(Backend):
                 options=self.options,
                 stable_inputs=stable_inputs,
             )
-            return result
-        except ReplayUnavailable:
-            raise
-        except TritonReplayBindingError:
+        except (ReplayUnavailable, TritonReplayBindingError):
             raise
         except TritonReplayBuildError as error:
             reason = f"Triton replay unavailable: {error}"
@@ -193,4 +174,4 @@ class TritonBackend(Backend):
         self._clear_exact_resource(resource, TritonReplayResource)
 
 
-__all__ = ["TritonBackend", "TritonCapabilities"]
+__all__ = ["TritonBackend"]

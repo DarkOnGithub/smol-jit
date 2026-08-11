@@ -17,18 +17,17 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
-from example.kernels import CASES  # noqa: E402
-from core import Tensor  # noqa: E402
-from schedule import create_schedule  # noqa: E402
-from schedule.fusion import render_kernel  # noqa: E402
-from schedule.kernel import (  # noqa: E402
+from core import Tensor
+from example.kernels import CASES
+from schedule import create_schedule
+from schedule.fusion import render_kernel
+from schedule.kernel import (
     SerialSchedulePolicy,
     linearize,
     render_linear_kernel,
     render_scheduled_kernel,
     schedule_global,
 )
-
 
 DEFAULT_CASES = ("linear_bias_gelu", "softmax", "rmsnorm")
 KernelBuilder = Callable[[], Tensor | tuple[Tensor, ...]]
@@ -40,7 +39,7 @@ def _case_builders() -> dict[str, KernelBuilder]:
 
 def _render_case(name: str, builder: KernelBuilder) -> str:
     outputs = builder()
-    schedule = create_schedule(outputs, use_cache=False)
+    schedule = create_schedule(outputs)
     schedule.validate()
     scheduled_kernels = schedule_global(
         schedule,

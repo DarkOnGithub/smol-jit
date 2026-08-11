@@ -7,7 +7,7 @@ import pytest
 
 from backends.c import CBackend, CExecutionRuntime, COptions
 from core import Tensor
-from execution import prepare, build_execution_plan, compile_schedule
+from execution import build_execution_plan, compile_schedule, prepare
 from schedule import create_schedule, plan_memory
 
 
@@ -15,7 +15,7 @@ from schedule import create_schedule, plan_memory
 def test_real_replay_runs_once_per_executable_run_and_preserves_outputs() -> None:
     source = Tensor.input("execution_replay_source", (4,), dtype="float32")
     constant = np.ones(4, dtype=np.float32)
-    schedule = create_schedule(source + Tensor.constant(constant), use_cache=False)
+    schedule = create_schedule(source + Tensor.constant(constant))
     memory_plan = plan_memory(schedule)
     backend = CBackend(COptions(clang_path=shutil.which("clang"), replay="required"))
     compiled = compile_schedule(schedule, backend=backend)
@@ -34,7 +34,7 @@ def test_real_replay_runs_once_per_executable_run_and_preserves_outputs() -> Non
 @pytest.mark.skipif(shutil.which("clang") is None, reason="requires clang")
 def test_profiled_run_bypasses_replay_and_times_each_normal_kernel() -> None:
     source = Tensor.input("execution_profile_source", (4,), dtype="float32")
-    schedule = create_schedule(source + 1, use_cache=False)
+    schedule = create_schedule(source + 1)
     memory_plan = plan_memory(schedule)
     backend = CBackend(COptions(clang_path=shutil.which("clang"), replay="required"))
     compiled = compile_schedule(schedule, backend=backend)

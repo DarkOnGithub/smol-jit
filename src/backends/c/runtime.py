@@ -12,9 +12,8 @@ import numpy as np
 from execution.errors import LaunchError
 from schedule.memory import MemoryArena
 
-from .compiler import CKernelResource, CBufferMetadata
+from .compiler import CBufferMetadata, CKernelResource
 from .replay import CReplayResource
-
 
 _MAX_ALIGN = max(
     16,
@@ -48,7 +47,7 @@ class CHostArena:
 class CHostBuffer:
     """Typed, zero-copy view into a runtime-owned host arena."""
 
-    __slots__ = ("_array", "arena", "offset", "size_bytes", "_runtime")
+    __slots__ = ("_array", "_runtime", "arena", "offset", "size_bytes")
 
     def __init__(
         self,
@@ -57,7 +56,7 @@ class CHostBuffer:
         arena: CHostArena,
         offset: int,
         size_bytes: int,
-        runtime: "CExecutionRuntime",
+        runtime: CExecutionRuntime,
     ) -> None:
         self._array = array
         self.arena = arena
@@ -142,12 +141,6 @@ def _spans_overlap(left: _PointerBinding, right: _PointerBinding) -> bool:
     )
 
 
-def _metadata_shape(metadata: CBufferMetadata) -> tuple[int, ...] | None:
-    if metadata.shape:
-        return metadata.shape
-    return None
-
-
 def _metadata_facts(metadata: CBufferMetadata) -> tuple[np.dtype, int, int]:
     if metadata.dtype is None:
         raise ValueError("C resource metadata must include dtype")
@@ -162,7 +155,7 @@ def _metadata_facts(metadata: CBufferMetadata) -> tuple[np.dtype, int, int]:
     elements = nbytes // dtype.itemsize
     if metadata.extent is not None and elements != metadata.extent:
         raise ValueError("C resource extent and byte size disagree")
-    shape = _metadata_shape(metadata)
+    shape = metadata.shape or None
     if shape is not None and math.prod(shape) * dtype.itemsize != nbytes:
         raise ValueError("C resource shape and byte size disagree")
     return dtype, elements, nbytes
@@ -279,8 +272,6 @@ class CExecutionRuntime:
             if math.prod(checked_shape) * checked_dtype.itemsize != size_bytes:
                 raise ValueError("typed view shape does not match byte size")
         if checked.zero:
-            if size_bytes != 0 or offset != 0:
-                raise ValueError("nonzero view cannot be made from the zero arena")
             array = np.empty(checked_shape, dtype=checked_dtype)
         else:
             address = checked.base_address + offset
@@ -311,7 +302,7 @@ class CExecutionRuntime:
         dtype, elements, expected_nbytes = _metadata_facts(metadata)
         shape, actual_dtype, device, actual_nbytes, memory_space = _object_metadata(buffer)
         _native_dtype(actual_dtype)
-        expected_shape = _metadata_shape(metadata)
+        expected_shape = metadata.shape or None
         if expected_shape is not None and shape != expected_shape:
             raise ValueError(f"{name} shape does not match C resource metadata")
         if expected_shape is None and math.prod(shape) != elements:
@@ -452,13 +443,13 @@ class CExecutionRuntime:
         pointers = (ctypes.c_void_p * len(bindings))(*(binding.pointer.value for binding in bindings))
         try:
             status = int(program.callable(pointers))
-        except Exception as error:  # noqa: BLE001 - native ctypes failures are translated
+        except Exception as error:
             raise LaunchError(
                 "C kernel call failed", operation="launch", cause=error
             ) from error
         if status != 0:
             raise LaunchError("C kernel returned a nonzero status", status=status, operation="launch")
-        # Keep every exporter and view alive through the complete synchronous call.
+        # Raw pointers borrow storage owned by these bindings.
         _ = bindings, pointers
 
     def _replay_arena_binding(self, arena: object, size_bytes: int) -> _PointerBinding:
@@ -518,10 +509,11 @@ class CExecutionRuntime:
         )
         try:
             status = int(checked.callable(input_ptrs, constant_ptrs, arena.pointer.value, table))
-        except Exception as error:  # noqa: BLE001 - replay ctypes failures are translated
+        except Exception as error:
             raise LaunchError("C replay call failed", operation="replay", cause=error) from error
         if status != 0:
             raise LaunchError("C replay returned a nonzero status", status=status, operation="replay")
+        # Raw pointers borrow storage owned by these bindings.
         _ = inputs, constants, arena, input_ptrs, constant_ptrs, table
 
     def bind_constant(self, buffer: object) -> object:
@@ -575,4 +567,4 @@ class CExecutionRuntime:
         return
 
 
-__all__ = ["CHostArena", "CHostBuffer", "CExecutionRuntime"]
+__all__ = ["CExecutionRuntime", "CHostArena", "CHostBuffer"]

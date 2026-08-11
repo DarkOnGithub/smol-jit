@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
 import numpy as np
 import pytest
@@ -11,10 +11,16 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from test_nn_qwen_runner import _config, _reference, _reference_step, _transfer
+from _qwen_helpers import (
+    assert_qwen_state,
+    cuda_host,
+    qwen_config,
+    qwen_reference,
+    reference_step,
+    transfer_runner_weights,
+)
 
 from nn.models import Qwen35, Qwen35Runner
-from nn.models.qwen_runner import _cuda_tensor
 from references.models.qwen35.model import InferenceCache
 
 
@@ -30,54 +36,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _host(value: object) -> np.ndarray:
-    tensor = _cuda_tensor(value, "test buffer")
-    return np.asarray(tensor.detach().cpu().numpy())
-
-
-def _assert_state(runner: Qwen35Runner, cache: InferenceCache, config: Any) -> None:
-    full_index = 0
-    linear_index = 0
-    for physical, layer_type in enumerate(config.layer_types):
-        if layer_type == "full_attention":
-            item = cast(Any, cache.kv_cache.cache[physical])
-            assert item is not None
-            key, value = item
-            np.testing.assert_allclose(
-                _host(runner.key_cache[full_index])[:, :, : runner.position],
-                key.numpy(),
-                rtol=4e-5,
-                atol=4e-5,
-            )
-            np.testing.assert_allclose(
-                _host(runner.value_cache[full_index])[:, :, : runner.position],
-                value.numpy(),
-                rtol=4e-5,
-                atol=4e-5,
-            )
-            full_index += 1
-        else:
-            state = cast(Any, cache.delta_cache.cache[physical])
-            history = cast(Any, cache.delta_cache.conv_cache[physical])
-            assert state is not None and history is not None
-            np.testing.assert_allclose(
-                _host(runner.recurrent_state[linear_index]), state.numpy(), rtol=4e-5, atol=4e-5
-            )
-            np.testing.assert_allclose(
-                _host(runner.conv_history[linear_index]), history.numpy(), rtol=4e-5, atol=4e-5
-            )
-            linear_index += 1
-
-
 def _assert_gpu_references_released(runner: Qwen35Runner) -> None:
     assert runner.embed_executable is None
     assert runner.head_executable is None
     assert runner.full_executables == ()
     assert runner.delta_executables == ()
-    assert runner._full_program_set is None
-    assert runner._delta_program_set is None
-    assert runner._gpu_program_sets == {}
-    assert runner._gpu_block_executables == {}
     assert runner._gpu_parameter_bindings == ()
     assert runner._gpu_block_templates == {}
     assert runner._gpu_block_stable_nodes == {}
@@ -106,14 +69,14 @@ def _assert_gpu_references_released(runner: Qwen35Runner) -> None:
 
 def test_gpu_off_required_profile_and_cpu_reference_parity() -> None:
     _require_cuda()
-    config = _config(["linear_attention", "full_attention", "linear_attention", "full_attention"])
-    reference = _reference(config)
+    config = qwen_config(["linear_attention", "full_attention", "linear_attention", "full_attention"])
+    reference = qwen_reference(config)
     cpu_model = Qwen35(config, cache_capacity=5)
-    _transfer(cpu_model, reference)
+    transfer_runner_weights(cpu_model, reference)
     gpu_off_model = Qwen35(config, cache_capacity=5, device="gpu")
-    _transfer(gpu_off_model, reference)
+    transfer_runner_weights(gpu_off_model, reference)
     gpu_required_model = Qwen35(config, cache_capacity=5, device="gpu")
-    _transfer(gpu_required_model, reference)
+    transfer_runner_weights(gpu_required_model, reference)
     cpu = Qwen35Runner(cpu_model, replay="off")
     gpu_off = Qwen35Runner(gpu_off_model, device="gpu", replay="off")
     gpu_required = Qwen35Runner(gpu_required_model, device="gpu", replay="required")
@@ -281,7 +244,7 @@ def test_gpu_off_required_profile_and_cpu_reference_parity() -> None:
             staged_bytes=48,
         )
 
-        expected = _reference_step(reference, caches[0], 3)
+        expected = reference_step(reference, caches[0], 3)
         required_profile = gpu_required.profile_step(3)
         cpu_first = cpu.step(3)
         off_first = gpu_off.step(3)
@@ -289,12 +252,12 @@ def test_gpu_off_required_profile_and_cpu_reference_parity() -> None:
         np.testing.assert_allclose(off_first, expected, rtol=4e-5, atol=4e-5)
         np.testing.assert_allclose(required_profile.logits, expected, rtol=4e-5, atol=4e-5)
         np.testing.assert_allclose(off_first, required_profile.logits, rtol=4e-5, atol=4e-5)
-        _reference_step(reference, caches[1], 3)
-        _reference_step(reference, caches[2], 3)
-        _assert_state(gpu_off, caches[1], config)
-        _assert_state(gpu_required, caches[2], config)
+        reference_step(reference, caches[1], 3)
+        reference_step(reference, caches[2], 3)
+        assert_qwen_state(gpu_off, caches[1], config, host=cuda_host)
+        assert_qwen_state(gpu_required, caches[2], config, host=cuda_host)
 
-        expected = _reference_step(reference, caches[0], 7)
+        expected = reference_step(reference, caches[0], 7)
         cpu_second = cpu.step(7)
         off_second = gpu_off.step(7)
         required_ordinary = gpu_required.step(7)
@@ -302,10 +265,10 @@ def test_gpu_off_required_profile_and_cpu_reference_parity() -> None:
         np.testing.assert_allclose(off_second, expected, rtol=4e-5, atol=4e-5)
         np.testing.assert_allclose(required_ordinary, expected, rtol=4e-5, atol=4e-5)
         np.testing.assert_allclose(off_second, required_ordinary, rtol=4e-5, atol=4e-5)
-        _reference_step(reference, caches[1], 7)
-        _reference_step(reference, caches[2], 7)
-        _assert_state(gpu_off, caches[1], config)
-        _assert_state(gpu_required, caches[2], config)
+        reference_step(reference, caches[1], 7)
+        reference_step(reference, caches[2], 7)
+        assert_qwen_state(gpu_off, caches[1], config, host=cuda_host)
+        assert_qwen_state(gpu_required, caches[2], config, host=cuda_host)
         assert gpu_required.diagnostics["replay_enabled_for_step"] is True
         assert len(required_profile.graphs) == 6
         gpu_required.close()

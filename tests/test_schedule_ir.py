@@ -2,11 +2,7 @@ import numpy as np
 import pytest
 
 from core import Tensor
-from graph.traversal import (
-    compute_use_counts_outputs,
-    compute_users_outputs,
-    topological_order_outputs,
-)
+from graph.traversal import compute_users_outputs, topological_order_outputs
 from schedule.fusion import (
     BoundsCheck,
     BoundsPolicy,
@@ -227,7 +223,6 @@ def test_multi_output_traversal_keeps_shared_producers() -> None:
     order = topological_order_outputs((left, right))
     assert order.index(shared) < order.index(left) < order.index(right)
     assert order.count(shared) == 1
-    assert compute_use_counts_outputs((left, right))[shared] == 2
     assert compute_users_outputs((left, right))[shared] == (left, right)
 
 

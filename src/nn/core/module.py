@@ -1,6 +1,6 @@
 """Small, eager Python-side module tree for the lazy tensor core.
 
-Modules do not own mutable tensor storage.  A parameter is a registered
+Modules do not own mutable tensor storage. A parameter is a registered
 ``core.Tensor`` handle, and loading a state dict replaces that handle.
 """
 
@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from typing import Any, Self
+from typing import Any
 
 from core import Tensor
 
@@ -32,15 +32,13 @@ class Module:
 
     _parameters: OrderedDict[str, Tensor | None]
     _modules: OrderedDict[str, Module | None]
-    _training: bool
 
     def __init__(self) -> None:
         object.__setattr__(self, "_parameters", OrderedDict())
         object.__setattr__(self, "_modules", OrderedDict())
-        object.__setattr__(self, "_training", True)
 
     def __setattr__(self, name: str, value: Any) -> None:
-        if name in {"_parameters", "_modules", "_training"}:
+        if name in {"_parameters", "_modules"}:
             object.__setattr__(self, name, value)
             return
 
@@ -56,11 +54,6 @@ class Module:
                 raise RuntimeError("Module must be initialized before registering values")
             parameters.pop(name, None)
             modules[name] = value
-        elif value is None and parameters is not None and modules is not None:
-            # ``register_parameter(name, None)`` can still create an explicit
-            # empty slot; ordinary attribute assignment removes registration.
-            parameters.pop(name, None)
-            modules.pop(name, None)
         elif parameters is not None and modules is not None:
             parameters.pop(name, None)
             modules.pop(name, None)
@@ -113,18 +106,13 @@ class Module:
                 if remove_duplicate and id(parameter) in seen:
                     continue
                 seen.add(id(parameter))
-                yield (f"{current_prefix}.{name}" if current_prefix else name, parameter)
+                yield f"{current_prefix}.{name}" if current_prefix else name, parameter
             for name, child in module._modules.items():
                 if child is not None:
                     child_prefix = f"{current_prefix}.{name}" if current_prefix else name
                     yield from visit(child, child_prefix)
 
         yield from visit(self, prefix)
-
-    def parameters(self, *, remove_duplicate: bool = True) -> Iterator[Tensor]:
-        """Yield registered parameters recursively."""
-        for _, parameter in self.named_parameters(remove_duplicate=remove_duplicate):
-            yield parameter
 
     def named_modules(
         self, prefix: str = "", *, remove_duplicate: bool = True
@@ -144,39 +132,17 @@ class Module:
 
         yield from visit(self, prefix)
 
-    def modules(self, *, remove_duplicate: bool = True) -> Iterator[Module]:
-        """Yield this module and its children recursively."""
-        for _, module in self.named_modules(remove_duplicate=remove_duplicate):
-            yield module
-
     def get_module(self, path: str) -> Module:
         """Resolve a dotted child-module path; ``""`` returns ``self``."""
         if path == "":
             return self
         current: Module = self
         for name in path.split("."):
-            if name not in current._modules or current._modules[name] is None:
+            child = current._modules.get(name)
+            if child is None:
                 raise KeyError(f"module path not found: {path!r}")
-            current = current._modules[name]  # type: ignore[assignment]
+            current = child
         return current
-
-    def train(self, mode: bool = True) -> Self:
-        """Set training mode recursively and return ``self``."""
-        if not isinstance(mode, bool):
-            raise TypeError("mode must be a bool")
-        self._training = mode
-        for child in self._modules.values():
-            if child is not None:
-                child.train(mode)
-        return self
-
-    def eval(self) -> Self:
-        """Set evaluation mode recursively and return ``self``."""
-        return self.train(False)
-
-    @property
-    def training(self) -> bool:
-        return self._training
 
     def state_dict(self) -> OrderedDict[str, Tensor]:
         """Return all registered parameters, including tied-name aliases."""

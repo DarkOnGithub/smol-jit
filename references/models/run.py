@@ -9,8 +9,8 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Optional, Sequence
 
 import torch
 
@@ -194,7 +194,7 @@ def run(args: argparse.Namespace) -> int:
     tokenizer_checkpoint = checkpoint
     model = load_reference_model(args.model, checkpoint, device)
     if args.compile:
-        setattr(model, "forward", torch.compile(model.forward, dynamic=True))
+        model.forward = torch.compile(model.forward, dynamic=True)
     tokenizer = load_tokenizer(tokenizer_checkpoint)
     input_ids = encode_prompt(tokenizer, args.prompt, args.model).to(device)
     if args.compile:
@@ -224,7 +224,7 @@ def run(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

@@ -32,7 +32,7 @@ _RUNNER = textwrap.dedent(
     from schedule import create_schedule, plan_memory
 
     source = Tensor.input("subprocess_openmp_source", (1_000_000,), dtype="float32")
-    schedule = create_schedule(source + 1, use_cache=False)
+    schedule = create_schedule(source + 1)
     backend = CBackend(COptions(clang_path=shutil.which("clang"), replay="off"))
     compiled = compile_schedule(schedule, backend=backend)
     resource = compiled[0].resource
@@ -79,7 +79,7 @@ _RANKED_RUNNER = textwrap.dedent(
     observed = {}
     for shape in ((1_000, 1_000), (100, 100, 100)):
         source = Tensor.input("canonical_openmp_" + "_".join(map(str, shape)), shape, dtype="float32")
-        schedule = create_schedule(source + 1, use_cache=False)
+        schedule = create_schedule(source + 1)
         compiled = compile_schedule(schedule, backend=backend)
         assert len(compiled) == 1
         resource = compiled[0].resource
@@ -147,7 +147,7 @@ _REDUCTION_RUNNER = textwrap.dedent(
     observed = {}
     values = np.arange(2_000_000, dtype=np.float32).reshape(1_000, 1_000, 2)
     for name, result in (("sum", source.sum(2)), ("max", source.max(2))):
-        schedule = create_schedule(result, use_cache=False)
+        schedule = create_schedule(result)
         compiled = compile_schedule(schedule, backend=backend)
         resource = compiled[0].resource
         assert resource.parallelized
@@ -222,7 +222,7 @@ def test_parallel_resource_uses_openmp_compiler_flag() -> None:
 @pytest.mark.skipif(CLANG is None, reason="requires clang")
 def test_canonical_two_dimensional_candidate_compiles_with_one_outer_pragma() -> None:
     source = Tensor.input("canonical_openmp_2d", (1_000, 1_000), dtype="float32")
-    schedule = create_schedule(source + 1, use_cache=False)
+    schedule = create_schedule(source + 1)
     backend = CBackend(COptions(clang_path=CLANG, replay="off"))
     compiled = compile_schedule(schedule, backend=backend)
     resource = cast(CKernelResource, compiled[0].resource)
@@ -245,7 +245,7 @@ def test_canonical_two_dimensional_candidate_compiles_with_one_outer_pragma() ->
 @pytest.mark.skipif(CLANG is None, reason="requires clang")
 def test_outer_output_loop_parallelizes_around_private_reduction() -> None:
     source = Tensor.input("serial_reduction", (1_000, 1_000, 2), dtype="float32")
-    schedule = create_schedule(source.sum(1), use_cache=False)
+    schedule = create_schedule(source.sum(1))
     backend = CBackend(COptions(clang_path=CLANG, replay="off"))
     compiled = compile_schedule(schedule, backend=backend)
     resources = [cast(CKernelResource, item.resource) for item in compiled]

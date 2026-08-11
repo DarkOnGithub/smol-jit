@@ -25,8 +25,7 @@ class LaunchError(RuntimeError):
         step: int | None = None,
         operation: str = "launch",
         cause: BaseException | None = None,
-        profile_result: "ProfileResult | None" = None,
-        native_timings: tuple[int, ...] = (),
+        profile_result: ProfileResult | None = None,
         native_observation: object | None = None,
     ) -> None:
         self.status = status
@@ -35,7 +34,6 @@ class LaunchError(RuntimeError):
         self.operation = operation
         self.cause = cause
         self.profile_result = profile_result
-        self.native_timings = native_timings
         self.native_observation = native_observation
         self.profile_dispatch_ns = 0
         self.profile_launch_count = 0
@@ -62,7 +60,7 @@ class LaunchError(RuntimeError):
         step: int | None,
         program: int | None,
         operation: str,
-    ) -> "LaunchError":
+    ) -> LaunchError:
         """Return a contextual copy without replacing an earlier context."""
         result = LaunchError(
             str(self).split(" (", 1)[0],
@@ -72,7 +70,6 @@ class LaunchError(RuntimeError):
             operation=self.operation if self.operation != "launch" else operation,
             cause=self.cause,
             profile_result=self.profile_result,
-            native_timings=self.native_timings,
             native_observation=self.native_observation,
         )
         result.profile_dispatch_ns = self.profile_dispatch_ns
@@ -80,7 +77,7 @@ class LaunchError(RuntimeError):
         result.profile_kernel_timings = self.profile_kernel_timings
         return result
 
-    def with_profile(self, result: "ProfileResult") -> "LaunchError":
+    def with_profile(self, result: ProfileResult) -> LaunchError:
         """Attach an incomplete observation without changing the error family."""
         self.profile_result = result
         return self

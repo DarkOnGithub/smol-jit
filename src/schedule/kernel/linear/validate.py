@@ -89,36 +89,14 @@ class LinearParallelFacts:
     loop_instruction_id: int
     induction_value_id: int
     memory_instruction_ids: tuple[int, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class LinearOffsetNormalization:
-    """A proven divide-free affine form for one memory offset.
-
-    The normalizer is deliberately a proof result, not a renderer heuristic.
-    ``value_ids`` are the pure SSA instructions which may be omitted after the
-    affine form is selected; callers must not use the result for any other
-    use of those values.
-    """
-
-    instruction_id: int
-    offset_value_id: int
-    loop_value_ids: tuple[int, ...]
-    affine: _Affine
-    value_ids: tuple[int, ...]
+    output_extents: tuple[int, ...]
+    reduction_lifecycles: tuple[tuple[int, ...], ...]
 
 
 @dataclass(frozen=True, slots=True)
 class _Affine:
     constant: int
     coefficients: tuple[int, ...]
-
-
-# Offset terms are intentionally private.  They are only an intermediate
-# proof language for the narrow positive-constant projection normalizer below:
-# arbitrary integer expressions never enter this language and therefore keep
-# the ordinary C division/status path.
-_OffsetTerm = _Affine | tuple[Any, ...]
 
 
 _I64_MIN = -(1 << 63)
@@ -144,330 +122,6 @@ def _offset_affine_interval(
     return minimum, maximum
 
 
-def _offset_affine_emission_safe(
-    value: _Affine,
-    loop_intervals: tuple[tuple[int, int], ...],
-) -> bool:
-    """Prove the exact left-to-right affine expression emitted by C is safe."""
-    if not _offset_in_range(value.constant):
-        return False
-    minimum = maximum = value.constant
-    for coefficient, (start, end) in zip(value.coefficients, loop_intervals):
-        if not _offset_in_range(coefficient):
-            return False
-        product_a = coefficient * start
-        product_b = coefficient * end
-        product_min = min(product_a, product_b)
-        product_max = max(product_a, product_b)
-        if not _offset_in_range(product_min) or not _offset_in_range(product_max):
-            return False
-        minimum += product_min
-        maximum += product_max
-        if not _offset_in_range(minimum) or not _offset_in_range(maximum):
-            return False
-    return True
-
-
-def _offset_term_interval(
-    term: _OffsetTerm,
-    loop_intervals: tuple[tuple[int, int], ...],
-) -> tuple[int, int] | None:
-    if isinstance(term, _Affine):
-        return _offset_affine_interval(term, loop_intervals)
-    if term[0] == "add":
-        minimum = maximum = 0
-        for child in cast(tuple[object, ...], term[1]):
-            interval = _offset_term_interval(cast(_OffsetTerm, child), loop_intervals)
-            if interval is None:
-                return None
-            minimum += interval[0]
-            maximum += interval[1]
-            if not _offset_in_range(minimum) or not _offset_in_range(maximum):
-                return None
-        return (minimum, maximum) if _offset_in_range(minimum) and _offset_in_range(maximum) else None
-    if term[0] == "mul":
-        interval = _offset_term_interval(cast(_OffsetTerm, term[1]), loop_intervals)
-        if interval is None:
-            return None
-        factor = cast(int, term[2])
-        minimum = min(interval[0] * factor, interval[1] * factor)
-        maximum = max(interval[0] * factor, interval[1] * factor)
-        return (minimum, maximum) if _offset_in_range(minimum) and _offset_in_range(maximum) else None
-    if term[0] == "neg":
-        interval = _offset_term_interval(cast(_OffsetTerm, term[1]), loop_intervals)
-        if interval is None:
-            return None
-        minimum, maximum = -interval[1], -interval[0]
-        return (minimum, maximum) if _offset_in_range(minimum) and _offset_in_range(maximum) else None
-    if term[0] in {"div", "mod"}:
-        interval = _offset_term_interval(cast(_OffsetTerm, term[1]), loop_intervals)
-        divisor = cast(int, term[2])
-        if interval is None or divisor <= 0:
-            return None
-        if term[0] == "div":
-            minimum, maximum = interval[0] // divisor, interval[1] // divisor
-        else:
-            minimum, maximum = 0, divisor - 1
-        return (minimum, maximum) if _offset_in_range(minimum) and _offset_in_range(maximum) else None
-    return None
-
-
-def _offset_affine(term: _OffsetTerm) -> _Affine | None:
-    return term if isinstance(term, _Affine) else None
-
-
-def _offset_make_mul(
-    term: _OffsetTerm,
-    factor: int,
-    loop_intervals: tuple[tuple[int, int], ...],
-) -> _OffsetTerm | None:
-    if factor == 0:
-        return _Affine(0, (0,) * len(loop_intervals))
-    if factor == 1:
-        return term
-    if isinstance(term, _Affine):
-        result = _affine_scale(term, factor)
-        return result if _offset_affine_emission_safe(result, loop_intervals) else None
-    if term[0] == "mul":
-        return _offset_make_mul(
-            cast(_OffsetTerm, term[1]), factor * cast(int, term[2]), loop_intervals
-        )
-    result = ("mul", term, factor)
-    return result if _offset_term_interval(result, loop_intervals) is not None else None
-
-
-def _offset_make_neg(
-    term: _OffsetTerm,
-    loop_intervals: tuple[tuple[int, int], ...],
-) -> _OffsetTerm | None:
-    if isinstance(term, _Affine):
-        return _offset_make_mul(term, -1, loop_intervals)
-    if term[0] == "neg":
-        return cast(_OffsetTerm, term[1])
-    return _offset_make_mul(term, -1, loop_intervals)
-
-
-def _offset_make_add(
-    terms: tuple[_OffsetTerm, ...],
-    loop_intervals: tuple[tuple[int, int], ...],
-) -> _OffsetTerm | None:
-    running_minimum = running_maximum = 0
-    for term in terms:
-        interval = _offset_term_interval(term, loop_intervals)
-        if interval is None:
-            return None
-        running_minimum += interval[0]
-        running_maximum += interval[1]
-        if not _offset_in_range(running_minimum) or not _offset_in_range(running_maximum):
-            return None
-    flat: list[_OffsetTerm] = []
-    for term in terms:
-        if not isinstance(term, _Affine) and term[0] == "add":
-            flat.extend(cast(_OffsetTerm, child) for child in cast(tuple[object, ...], term[1]))
-        else:
-            flat.append(term)
-    affine = _Affine(0, (0,) * len(loop_intervals))
-    symbolic: list[_OffsetTerm] = []
-    for term in flat:
-        if isinstance(term, _Affine):
-            affine = _affine_add(affine, term)
-        else:
-            symbolic.append(term)
-    if affine != _Affine(0, (0,) * len(loop_intervals)):
-        symbolic.append(affine)
-    if not symbolic:
-        return affine if _offset_affine_emission_safe(affine, loop_intervals) else None
-    if len(symbolic) == 1:
-        return symbolic[0]
-
-    # Euclidean reconstruction is the key identity behind reshape/permute
-    # projections.  For x >= 0 and d > 0,
-    # floor(x/d) * d + mod(x,d) == x.  The scaled form also reconstructs a
-    # digit after one more projection: floor(q/d)*d*k + mod(q,d)*k == q*k.
-    for index, left in enumerate(symbolic):
-        for right_index in range(index + 1, len(symbolic)):
-            right = symbolic[right_index]
-            replacement = _offset_reconstruction(left, right, loop_intervals)
-            if replacement is None:
-                replacement = _offset_reconstruction(right, left, loop_intervals)
-            if replacement is not None:
-                remaining = tuple(
-                    term for item, term in enumerate(symbolic)
-                    if item not in {index, right_index}
-                )
-                return _offset_make_add((replacement, *remaining), loop_intervals)
-    result = ("add", tuple(symbolic))
-    return result if _offset_term_interval(result, loop_intervals) is not None else None
-
-
-def _offset_reconstruction(
-    left: _OffsetTerm,
-    right: _OffsetTerm,
-    loop_intervals: tuple[tuple[int, int], ...],
-) -> _OffsetTerm | None:
-    def scaled(term: _OffsetTerm) -> tuple[_OffsetTerm, int] | None:
-        if isinstance(term, tuple) and term[0] in {"div", "mod"}:
-            return term, 1
-        if not isinstance(term, tuple) or term[0] != "mul":
-            return None
-        child = cast(_OffsetTerm, term[1])
-        if not isinstance(child, tuple) or child[0] not in {"div", "mod"}:
-            return None
-        return child, cast(int, term[2])
-
-    left_scaled = scaled(left)
-    right_scaled = scaled(right)
-    if left_scaled is None or right_scaled is None:
-        return None
-    left_child, left_scale = left_scaled
-    right_child, right_scale = right_scaled
-    left_node = cast(tuple[Any, ...], left_child)
-    right_node = cast(tuple[Any, ...], right_child)
-    if left_node[0] != "div" or right_node[0] != "mod":
-        return None
-    quotient = cast(_OffsetTerm, left_node[1])
-    remainder_base = cast(_OffsetTerm, right_node[1])
-    divisor = cast(int, left_node[2])
-    if quotient != remainder_base or right_node[2] != divisor:
-        return None
-    if left_scale % divisor != 0 or left_scale // divisor != right_scale:
-        return None
-    base = right_scale
-    quotient_interval = _offset_term_interval(quotient, loop_intervals)
-    if quotient_interval is None or quotient_interval[0] < 0:
-        return None
-    return _offset_make_mul(quotient, base, loop_intervals)
-
-
-def _offset_make_div_or_mod(
-    op: str,
-    term: _OffsetTerm,
-    divisor: int,
-    loop_intervals: tuple[tuple[int, int], ...],
-) -> _OffsetTerm | None:
-    if divisor <= 0:
-        return None
-    interval = _offset_term_interval(term, loop_intervals)
-    if interval is None:
-        return None
-    affine = _offset_affine(term)
-    if interval[0] >= 0 and interval[1] < divisor:
-        if op == "div":
-            result = _Affine(0, (0,) * len(loop_intervals))
-            return result if _offset_affine_emission_safe(result, loop_intervals) else None
-        if isinstance(term, _Affine) and not _offset_affine_emission_safe(term, loop_intervals):
-            return None
-        return term
-    if affine is not None:
-        quotient = _Affine(
-            affine.constant // divisor,
-            tuple(coefficient // divisor for coefficient in affine.coefficients),
-        )
-        remainder = _affine_add(affine, _affine_scale(quotient, -divisor))
-        remainder_interval = _offset_affine_interval(remainder, loop_intervals)
-        if (
-            remainder_interval is not None
-            and 0 <= remainder_interval[0]
-            and remainder_interval[1] < divisor
-        ):
-            result = quotient if op == "div" else remainder
-            if _offset_affine_emission_safe(result, loop_intervals):
-                return result
-        if all(coefficient % divisor == 0 for coefficient in affine.coefficients):
-            if op == "div":
-                result = _Affine(
-                    affine.constant // divisor,
-                    tuple(coefficient // divisor for coefficient in affine.coefficients),
-                )
-                return result if _offset_affine_emission_safe(result, loop_intervals) else None
-            result = _Affine(affine.constant % divisor, (0,) * len(loop_intervals))
-            return result if _offset_affine_emission_safe(result, loop_intervals) else None
-        quotient_low = interval[0] // divisor
-        quotient_high = interval[1] // divisor
-        if quotient_low == quotient_high:
-            if op == "div":
-                return _Affine(quotient_low, (0,) * len(loop_intervals))
-            result = _affine_add(
-                affine,
-                _Affine(-quotient_low * divisor, (0,) * len(loop_intervals)),
-            )
-            return result if _offset_affine_emission_safe(result, loop_intervals) else None
-    result = (op, term, divisor)
-    return result if _offset_term_interval(result, loop_intervals) is not None else None
-
-
-def _offset_projection_hints(term: _OffsetTerm) -> set[tuple[_OffsetTerm, int]]:
-    hints: set[tuple[_OffsetTerm, int]] = set()
-    if isinstance(term, _Affine):
-        return hints
-    if term[0] in {"div", "mod"}:
-        child = cast(_OffsetTerm, term[1])
-        hints.add((child, cast(int, term[2])))
-        hints.update(_offset_projection_hints(child))
-    elif term[0] == "add":
-        for child in cast(tuple[object, ...], term[1]):
-            hints.update(_offset_projection_hints(cast(_OffsetTerm, child)))
-    elif term[0] in {"mul", "neg"}:
-        hints.update(_offset_projection_hints(cast(_OffsetTerm, term[1])))
-    return hints
-
-
-def _offset_factor_divisions(
-    term: _OffsetTerm,
-    hints: set[tuple[_OffsetTerm, int]],
-    loop_intervals: tuple[tuple[int, int], ...],
-) -> _OffsetTerm | None:
-    if isinstance(term, _Affine):
-        return term
-    if term[0] in {"div", "mod"}:
-        child = _offset_factor_divisions(cast(_OffsetTerm, term[1]), hints, loop_intervals)
-        if child is None:
-            return None
-        divisor = cast(int, term[2])
-        if term[0] == "div" and divisor > 1:
-            factors = sorted(
-                (factor for base, factor in hints if base == child and 1 < factor < divisor and divisor % factor == 0),
-                reverse=True,
-            )
-            if factors:
-                factor = factors[0]
-                nested = _offset_make_div_or_mod("div", child, factor, loop_intervals)
-                if nested is not None:
-                    return _offset_make_div_or_mod("div", nested, divisor // factor, loop_intervals)
-        return _offset_make_div_or_mod(term[0], child, divisor, loop_intervals)
-    if term[0] == "mul":
-        child = _offset_factor_divisions(cast(_OffsetTerm, term[1]), hints, loop_intervals)
-        return None if child is None else _offset_make_mul(child, cast(int, term[2]), loop_intervals)
-    if term[0] == "neg":
-        child = _offset_factor_divisions(cast(_OffsetTerm, term[1]), hints, loop_intervals)
-        return None if child is None else _offset_make_neg(child, loop_intervals)
-    if term[0] == "add":
-        children = tuple(
-            _offset_factor_divisions(cast(_OffsetTerm, child), hints, loop_intervals)
-            for child in cast(tuple[object, ...], term[1])
-        )
-        if any(child is None for child in children):
-            return None
-        return _offset_make_add(cast(tuple[_OffsetTerm, ...], children), loop_intervals)
-    return None
-
-
-def _offset_simplify(
-    term: _OffsetTerm,
-    loop_intervals: tuple[tuple[int, int], ...],
-) -> _OffsetTerm | None:
-    hints = _offset_projection_hints(term)
-    current = term
-    for _ in range(8):
-        updated = _offset_factor_divisions(current, hints, loop_intervals)
-        if updated is None:
-            return None
-        if updated == current:
-            return updated
-        current = updated
-    return current
-
-
 def _affine_add(left: _Affine, right: _Affine, sign: int = 1) -> _Affine:
     return _Affine(
         left.constant + sign * right.constant,
@@ -487,239 +141,6 @@ def _product(values: tuple[int, ...] | list[int]) -> int:
     for value in values:
         result *= value
     return result
-
-
-def memory_offset_normalizations(
-    kernel: LinearKernelIR,
-) -> tuple[LinearOffsetNormalization, ...]:
-    """Find divide-free affine forms for provably safe offset projections.
-
-    This pass intentionally does *not* rewrite the Linear IR.  It returns
-    renderer instructions only for pure SSA chains which are used exclusively
-    by memory offsets.  Positive constant floor/mod terms may be factored and
-    reconstructed (for example a reshape projection); dynamic, negative, or
-    zero divisors, non-affine arithmetic, and potentially overflowing int64
-    intermediates simply produce no fact and retain the normal renderer path.
-    """
-    loop_result_ids: list[int] = []
-    loop_intervals: list[tuple[int, int]] = []
-    for instr in kernel.instructions:
-        if instr.op is not LinearOp.LOOP_BEGIN or not isinstance(instr.attrs, LoopBeginAttrs):
-            continue
-        if instr.result is None:
-            return ()
-        attrs = instr.attrs
-        if attrs.stop <= attrs.start:
-            return ()
-        low = attrs.start if attrs.step > 0 else attrs.stop + 1
-        high = attrs.stop - 1 if attrs.step > 0 else attrs.start
-        if not _offset_in_range(low) or not _offset_in_range(high):
-            return ()
-        loop_result_ids.append(instr.result.id)
-        loop_intervals.append((low, high))
-    intervals = tuple(loop_intervals)
-    zeroes = (0,) * len(loop_result_ids)
-    result_instruction = {
-        instr.result.id: instr
-        for instr in kernel.instructions
-        if instr.result is not None
-    }
-    constants = {
-        instr.result.id: instr.attrs.value
-        for instr in kernel.instructions
-        if instr.op is LinearOp.CONST
-        and instr.result is not None
-        and isinstance(instr.attrs, ConstAttrs)
-    }
-    visiting: set[int] = set()
-    term_cache: dict[int, _OffsetTerm | None] = {}
-
-    def build(value_id: int) -> _OffsetTerm | None:
-        if value_id in term_cache:
-            return term_cache[value_id]
-        if value_id in visiting:
-            return None
-        instr = result_instruction.get(value_id)
-        if instr is None or instr.result is None or instr.result.type.shape:
-            term_cache[value_id] = None
-            return None
-        if instr.result.type.dtype != np.dtype("int64"):
-            term_cache[value_id] = None
-            return None
-        if instr.op is LinearOp.LOOP_BEGIN:
-            try:
-                index = loop_result_ids.index(value_id)
-            except ValueError:
-                term_cache[value_id] = None
-                return None
-            loop_term: _OffsetTerm = _Affine(0, tuple(1 if i == index else 0 for i in loop_result_ids))
-            term_cache[value_id] = loop_term
-            return loop_term
-        if instr.op is LinearOp.CONST:
-            value = constants.get(value_id)
-            if type(value) is bool or not isinstance(value, (int, np.integer)):
-                term_cache[value_id] = None
-                return None
-            number = int(value)
-            if not _offset_in_range(number):
-                term_cache[value_id] = None
-                return None
-            result = _Affine(number, zeroes)
-            term_cache[value_id] = result
-            return result
-        visiting.add(value_id)
-        result: _OffsetTerm | None = None
-        if instr.op is LinearOp.CAST and len(instr.operands) == 1:
-            result = build(instr.operands[0])
-        elif instr.op is LinearOp.ALU and isinstance(instr.attrs, ALUAttrs):
-            operands = tuple(build(operand) for operand in instr.operands)
-            if all(operand is not None for operand in operands):
-                left = cast(_OffsetTerm, operands[0]) if operands else None
-                right = cast(_OffsetTerm, operands[1]) if len(operands) > 1 else None
-                if instr.attrs.op is ALUOp.ADD and left is not None and right is not None:
-                    result = _offset_make_add((left, right), intervals)
-                elif instr.attrs.op is ALUOp.SUB and left is not None and right is not None:
-                    negative = _offset_make_neg(right, intervals)
-                    result = None if negative is None else _offset_make_add((left, negative), intervals)
-                elif instr.attrs.op is ALUOp.NEG and left is not None:
-                    result = _offset_make_neg(left, intervals)
-                elif instr.attrs.op is ALUOp.MUL and left is not None and right is not None:
-                    left_affine, right_affine = _offset_affine(left), _offset_affine(right)
-                    if left_affine is not None and not any(left_affine.coefficients):
-                        result = _offset_make_mul(right, left_affine.constant, intervals)
-                    elif right_affine is not None and not any(right_affine.coefficients):
-                        result = _offset_make_mul(left, right_affine.constant, intervals)
-                elif instr.attrs.op in {ALUOp.DIV, ALUOp.MOD} and len(instr.operands) == 2:
-                    divisor = constants.get(instr.operands[1])
-                    if (type(divisor) is int or isinstance(divisor, np.integer)) and left is not None:
-                        result = _offset_make_div_or_mod(
-                            "div" if instr.attrs.op is ALUOp.DIV else "mod",
-                            left,
-                            int(divisor),
-                            intervals,
-                        )
-        visiting.remove(value_id)
-        term_cache[value_id] = result
-        return result
-
-    candidates: dict[int, tuple[_Affine, set[int]]] = {}
-    projection_cache: dict[int, bool] = {}
-
-    def has_projection(value_id: int) -> bool:
-        cached = projection_cache.get(value_id)
-        if cached is not None:
-            return cached
-        producer = result_instruction.get(value_id)
-        result = False
-        if producer is not None and producer.op is LinearOp.ALU and isinstance(producer.attrs, ALUAttrs):
-            if producer.attrs.op in {ALUOp.DIV, ALUOp.MOD} and len(producer.operands) == 2:
-                divisor = constants.get(producer.operands[1])
-                result = isinstance(divisor, (int, np.integer)) and int(divisor) > 0
-            else:
-                result = any(has_projection(operand) for operand in producer.operands)
-        elif producer is not None and producer.op is LinearOp.CAST:
-            result = any(has_projection(operand) for operand in producer.operands)
-        projection_cache[value_id] = result
-        return result
-
-    for instr in kernel.instructions:
-        if instr.op not in {LinearOp.LOAD, LinearOp.STORE} or not instr.operands:
-            continue
-        root = instr.operands[0]
-        term = build(root)
-        if term is None:
-            continue
-        simplified = _offset_simplify(term, intervals)
-        affine = _offset_affine(simplified) if simplified is not None else None
-        if affine is None or not _offset_affine_emission_safe(affine, intervals):
-            continue
-        # A plain affine offset is already emitted without integer division;
-        # only select chains which actually contain a positive projection.
-        stack = [root]
-        seen: set[int] = set()
-        dependencies: set[int] = set()
-        while stack:
-            value_id = stack.pop()
-            if value_id in seen:
-                continue
-            seen.add(value_id)
-            producer = result_instruction.get(value_id)
-            if producer is None:
-                continue
-            if producer.op is LinearOp.ALU and isinstance(producer.attrs, ALUAttrs):
-                if not has_projection(value_id):
-                    continue
-                dependencies.add(value_id)
-                stack.extend(producer.operands)
-            elif producer.op is LinearOp.CAST:
-                if has_projection(value_id):
-                    dependencies.add(value_id)
-                    stack.extend(producer.operands)
-        if has_projection(root):
-            candidates[instr.id] = (affine, dependencies)
-
-    if not candidates:
-        return ()
-    users: dict[int, list[LinearInstr]] = {}
-    for instr in kernel.instructions:
-        for operand in instr.operands:
-            users.setdefault(operand, []).append(instr)
-    active = set(candidates)
-    while active:
-        all_dependencies = set().union(*(candidates[item][1] for item in active))
-        rejected: set[int] = set()
-        active_roots = {
-            kernel_instr.operands[0]
-            for kernel_instr in kernel.instructions
-            if kernel_instr.id in active and kernel_instr.operands
-        }
-        for instruction_id in active:
-            dependencies = candidates[instruction_id][1]
-            for value_id in dependencies:
-                for user in users.get(value_id, ()):
-                    if user.result is not None and user.result.id in all_dependencies:
-                        continue
-                    if (
-                        user.op in {LinearOp.LOAD, LinearOp.STORE}
-                        and user.operands
-                        and user.operands[0] in active_roots
-                    ):
-                        continue
-                    rejected.add(instruction_id)
-                    break
-                if instruction_id in rejected:
-                    break
-        if not rejected:
-            break
-        active.difference_update(rejected)
-    normalized: list[LinearOffsetNormalization] = []
-    instruction_positions = {instr.id: position for position, instr in enumerate(kernel.instructions)}
-    for instruction_id in sorted(active, key=instruction_positions.__getitem__):
-        affine, dependencies = candidates[instruction_id]
-        root = next(
-            instr.operands[0]
-            for instr in kernel.instructions
-            if instr.id == instruction_id and instr.operands
-        )
-        normalized.append(
-            LinearOffsetNormalization(
-                instruction_id,
-                root,
-                tuple(loop_result_ids),
-                affine,
-                tuple(
-                    sorted(
-                        (
-                            value_id
-                            for value_id in dependencies
-                            if result_instruction[value_id].op in {LinearOp.ALU, LinearOp.CAST}
-                        ),
-                        key=instruction_positions.__getitem__,
-                    )
-                ),
-            )
-        )
-    return tuple(normalized)
 
 
 def _kind(dtype: np.dtype) -> str:
@@ -852,10 +273,12 @@ def validate_linear_kernel(kernel: LinearKernelIR) -> None:
             _fail(f"memory proof names unknown instruction {proof.instruction_id}")
         if candidate.op is LinearOp.LOAD:
             attrs = candidate.attrs
-            assert isinstance(attrs, LoadAttrs)
+            if not isinstance(attrs, LoadAttrs):
+                _fail(f"instruction {candidate.id} has wrong closed attrs type")
         elif candidate.op is LinearOp.STORE:
             attrs = candidate.attrs
-            assert isinstance(attrs, StoreAttrs)
+            if not isinstance(attrs, StoreAttrs):
+                _fail(f"instruction {candidate.id} has wrong closed attrs type")
         else:
             _fail(f"memory proof instruction {proof.instruction_id} is not LOAD or STORE")
         if attrs.buffer_id != proof.buffer_id or attrs.bounds is not proof.bounds:
@@ -1135,17 +558,41 @@ def validate_linear_kernel(kernel: LinearKernelIR) -> None:
         _fail("unbalanced loop begin/end instructions")
     if any(not state.finalized for state in accumulators.values()):
         _fail("reduction accumulator was not finalized")
-    parallel_access_facts(kernel)
+    memory_ids = {
+        instr.id
+        for instr in kernel.instructions
+        if instr.op in {LinearOp.LOAD, LinearOp.STORE}
+    }
+    if proof_ids != memory_ids:
+        _fail("memory proofs must cover exactly every LOAD and STORE")
+    if (
+        sum(
+            instr.op is LinearOp.LOOP_BEGIN
+            and isinstance(instr.attrs, LoopBeginAttrs)
+            and instr.attrs.parallel_candidate
+            for instr in kernel.instructions
+        )
+        > 1
+    ):
+        _fail("Linear IR may contain at most one parallel candidate loop")
 
 
 def parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
-    """Recompute the authoritative counted-loop legality proof from Linear IR."""
-    candidate_loops = tuple(
+    """Strictly validate a loop explicitly marked as an OpenMP candidate."""
+    validate_linear_kernel(kernel)
+    return _parallel_access_facts(kernel)
+
+
+def _parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
+    """Analyze OpenMP access facts for an already validated Linear kernel."""
+    loops = tuple(
         instr
         for instr in kernel.instructions
         if instr.op is LinearOp.LOOP_BEGIN
         and isinstance(instr.attrs, LoopBeginAttrs)
-        and instr.attrs.parallel_candidate
+    )
+    candidate_loops = tuple(
+        instr for instr in loops if instr.attrs.parallel_candidate
     )
     if not candidate_loops:
         return None
@@ -1220,6 +667,7 @@ def parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
         instr.result.id: instr for instr in kernel.instructions if instr.result is not None
     }
     reduction_axes: set[int] = set()
+    reduction_lifecycles: list[tuple[int, ...]] = []
     reduction_instructions = {
         LinearOp.REDUCE_INIT,
         LinearOp.REDUCE_UPDATE,
@@ -1247,6 +695,18 @@ def parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
         and instr.result is not None
         and isinstance(instr.attrs, LoopBeginAttrs)
     }
+    loop_extent_by_axis = {
+        instr.attrs.axis_id: instr.attrs.stop - instr.attrs.start
+        for instr in loops
+        if isinstance(instr, LinearInstr) and isinstance(instr.attrs, LoopBeginAttrs)
+    }
+    for instr in kernel.instructions:
+        if instr.op is LinearOp.REDUCE_INIT:
+            attrs = cast(ReduceInitAttrs, instr.attrs)
+            lifecycle = tuple(loop_extent_by_axis.get(axis_id, 0) for axis_id in attrs.axis_ids)
+            if not lifecycle or any(extent <= 0 for extent in lifecycle):
+                _fail("parallel reduction lifecycle has no positive loop extent")
+            reduction_lifecycles.append(lifecycle)
     reduction_loop_ids = tuple(
         value_id for value_id in loop_result_ids if loop_axis_by_result[value_id] in reduction_axes
     )
@@ -1333,11 +793,6 @@ def parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
     if set(proof_by_id) != {instr.id for instr in memory}:
         _fail("parallel candidate memory proofs must cover exactly every memory instruction")
 
-    normalizations = memory_offset_normalizations(kernel)
-    normalized_by_value = {item.offset_value_id: item.affine for item in normalizations}
-    normalized_values = {
-        value_id for item in normalizations for value_id in item.value_ids
-    }
     for instr in kernel.instructions:
         if instr.op is LinearOp.ALU and isinstance(instr.attrs, ALUAttrs) and instr.attrs.op in {ALUOp.DIV, ALUOp.MOD}:
             result_type = instr.result.type if instr.result is not None else None
@@ -1348,13 +803,7 @@ def parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
             ):
                 _fail("parallel candidate contains floating-point modulo")
             if result_type is not None and _kind(result_type.dtype) == "integer":
-                divisor = None
-                if len(instr.operands) == 2:
-                    constant = result_instruction.get(instr.operands[1])
-                    if constant is not None and isinstance(constant.attrs, ConstAttrs):
-                        divisor = constant.attrs.value
-                if not isinstance(divisor, (int, np.integer)) or int(divisor) <= 0 or instr.result is None or instr.result.id not in normalized_values:
-                    _fail("parallel candidate contains dynamic integer division or modulo")
+                _fail("parallel candidate contains integer division or modulo")
         if instr.op is LinearOp.CAST and instr.result is not None and instr.operands:
             source = result_instruction.get(instr.operands[0])
             if source is not None and source.result is not None and _kind(source.result.type.dtype) == "floating" and _kind(instr.result.type.dtype) == "integer":
@@ -1365,9 +814,6 @@ def parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
     visiting: set[int] = set()
     def summarize(value_id: int) -> _Affine | None:
         if value_id in memo:
-            return memo[value_id]
-        if value_id in normalized_by_value:
-            memo[value_id] = normalized_by_value[value_id]
             return memo[value_id]
         if value_id in visiting:
             return None
@@ -1400,7 +846,7 @@ def parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
         elif instruction.attrs.op is ALUOp.SUB and len(operands) == 2 and all(item is not None for item in operands):
             result = _affine_add(cast(_Affine, operands[0]), cast(_Affine, operands[1]), -1)
         elif instruction.attrs.op is ALUOp.NEG and len(operands) == 1 and operands[0] is not None:
-            result = _affine_scale(cast(_Affine, operands[0]), -1)
+            result = _affine_scale(operands[0], -1)
         elif instruction.attrs.op is ALUOp.MUL and len(operands) == 2 and all(item is not None for item in operands):
             left, right = cast(_Affine, operands[0]), cast(_Affine, operands[1])
             if not any(left.coefficients):
@@ -1459,7 +905,13 @@ def parallel_access_facts(kernel: LinearKernelIR) -> LinearParallelFacts | None:
                 _fail("parallel candidate STORE does not cover its proven extent exactly")
     if any(count != 1 for count in store_counts.values()):
         _fail("parallel candidate outputs must be stored exactly once")
-    return LinearParallelFacts(candidate.id, candidate.result.id, tuple(instr.id for instr in memory))
+    return LinearParallelFacts(
+        candidate.id,
+        candidate.result.id,
+        tuple(instr.id for instr in memory),
+        output_extents,
+        tuple(reduction_lifecycles),
+    )
 
 
 def _validate_lifecycle(

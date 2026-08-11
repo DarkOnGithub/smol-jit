@@ -56,7 +56,6 @@ def test_reference_package_exports_are_importable() -> None:
         "Block",
         "CausalSelfAttention",
         "GPT",
-        "GPT2Inference",
         "GPTConfig",
         "KV",
         "KVCache",

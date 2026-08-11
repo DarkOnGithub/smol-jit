@@ -18,9 +18,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
-from backends.backend import Backend  # noqa: E402
-from example.kernels import CASES  # noqa: E402
-from execution import (  # noqa: E402
+from backends.backend import Backend
+from example.kernels import CASES
+from execution import (
     ArenaBufferRef,
     BufferCopy,
     CompiledProgram,
@@ -32,8 +32,7 @@ from execution import (  # noqa: E402
     Synchronize,
     build_execution_plan,
 )
-from schedule import MemoryPlan, Schedule, create_schedule, plan_memory  # noqa: E402
-
+from schedule import MemoryPlan, Schedule, create_schedule, plan_memory
 
 DEFAULT_CASES = tuple(name for name, _ in CASES)
 
@@ -168,7 +167,7 @@ def _print_case(
 
 def _inspect_case(name: str, builder: Callable[[], object]) -> None:
     outputs = builder()
-    schedule = create_schedule(outputs, use_cache=False)
+    schedule = create_schedule(outputs)
     memory_plan = plan_memory(schedule)
     backend = InspectionBackend()
     programs = _placeholder_programs(schedule)

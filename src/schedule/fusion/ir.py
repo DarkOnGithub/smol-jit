@@ -121,6 +121,7 @@ class Load:
     indices: tuple[Expr, ...]
     predicate: Expr | None = None
     bounds_checks: tuple[BoundsCheck, ...] = ()
+    flat_offset: Expr | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "indices", tuple(self.indices))
@@ -131,6 +132,8 @@ class Load:
             raise TypeError("load predicate must be an Expr or None")
         if any(not isinstance(check, BoundsCheck) for check in self.bounds_checks):
             raise TypeError("load bounds_checks must contain BoundsCheck records")
+        if self.flat_offset is not None and not _is_expr(self.flat_offset):
+            raise TypeError("load flat_offset must be an Expr or None")
 
 
 @dataclass(frozen=True, slots=True)
@@ -463,6 +466,7 @@ class ExprFactory:
         dtype: Any | None = None,
         predicate: Expr | None = None,
         bounds_checks: Iterable[BoundsCheck] = (),
+        flat_offset: Expr | None = None,
     ) -> Expr:
         indices = tuple(indices)
         if dtype is None:
@@ -470,11 +474,12 @@ class ExprFactory:
         if dtype is None:
             raise ValueError("load dtype must be explicit")
         checks = tuple(bounds_checks)
-        metadata = Load(buffer, indices, predicate, checks)
+        metadata = Load(buffer, indices, predicate, checks, flat_offset)
         inputs = (
             indices
             + (() if predicate is None else (predicate,))
             + tuple(check.index for check in checks)
+            + (() if flat_offset is None else (flat_offset,))
         )
         return self._make(ExprOp.LOAD, dtype, inputs, metadata)
 
@@ -595,7 +600,10 @@ def render_expr(expr: Expr) -> str:
                     for check in load.bounds_checks
                 )
             )
-            return f"load({_buffer_text(load.buffer)}; [{coords}]{predicate}{checks}:{dtype})"
+            flat = (
+                "" if load.flat_offset is None else f", flat={render(load.flat_offset)}"
+            )
+            return f"load({_buffer_text(load.buffer)}; [{coords}]{predicate}{checks}{flat}:{dtype})"
         if value.op is ExprOp.REDUCE:
             reduction = value.arg
             assert isinstance(reduction, Reduce)
@@ -619,6 +627,7 @@ class Store:
     output: TensorNode
     indices: tuple[Expr, ...]
     value: Expr
+    flat_offset: Expr | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "indices", tuple(self.indices))
@@ -649,6 +658,18 @@ class RangeKernel:
         return self.render()
 
 
+def _canonical_store_offset(store: Store) -> Expr:
+    factory = ExprFactory()
+    offset = factory.constant(0, np.int64)
+    for index, extent in zip(store.indices, store.output.shape, strict=True):
+        offset = factory.add(
+            factory.mul(offset, factory.constant(extent, np.int64), np.int64),
+            factory.cast(index, np.int64),
+            np.int64,
+        )
+    return offset
+
+
 def _same_identity(value: object, candidates: Iterable[object]) -> bool:
     return any(value is candidate for candidate in candidates)
 
@@ -669,6 +690,8 @@ def _validate_kernel(kernel: RangeKernel) -> None:
     collection_roots = list(kernel.values)
     for store in kernel.stores:
         collection_roots.extend((store.value, *store.indices))
+        if store.flat_offset is not None:
+            collection_roots.append(store.flat_offset)
     for root in collection_roots:
         if isinstance(root, Expr):
             _collect_reduction_ranges(root, expression_ranges, range_seen)
@@ -684,6 +707,13 @@ def _validate_kernel(kernel: RangeKernel) -> None:
             raise ValueError(
                 f"store for {_buffer_text(store.output)} has {len(store.indices)} indices; expected rank {rank}"
             )
+        if store.flat_offset is not None and store.flat_offset.dtype != np.dtype(np.int64):
+            raise ValueError("store flat_offset must have int64 dtype")
+        if (
+            store.flat_offset is not None
+            and store.flat_offset != _canonical_store_offset(store)
+        ):
+            raise ValueError("store flat_offset must be canonical row-major indexing")
         output_dtype = getattr(store.output, "dtype", None)
         if output_dtype is not None:
             try:
@@ -699,6 +729,8 @@ def _validate_kernel(kernel: RangeKernel) -> None:
     roots = list(kernel.values) + [store.value for store in kernel.stores]
     for store in kernel.stores:
         roots.extend(store.indices)
+        if store.flat_offset is not None:
+            roots.append(store.flat_offset)
     for root in roots:
         if not isinstance(root, Expr):
             raise TypeError("kernel values and stores must contain Expr records")
@@ -737,6 +769,8 @@ def _collect_reduction_ranges(
             (expr.arg.predicate,) if expr.arg.predicate is not None else ()
         )
         children += tuple(check.index for check in expr.arg.bounds_checks)
+        if expr.arg.flat_offset is not None:
+            children += (expr.arg.flat_offset,)
     else:
         children = expr.inputs
     for child in children:
@@ -793,6 +827,8 @@ def _validate_expr(
             (load.predicate,) if load.predicate is not None else ()
         )
         expected_inputs += tuple(check.index for check in load.bounds_checks)
+        if load.flat_offset is not None:
+            expected_inputs += (load.flat_offset,)
         if expr.inputs != expected_inputs:
             raise ValueError("load inputs do not match its metadata")
         if not _same_identity(load.buffer, inputs):
@@ -801,6 +837,8 @@ def _validate_expr(
             )
         if load.predicate is not None and load.predicate.dtype != np.dtype(np.bool_):
             raise ValueError("load predicate must have bool dtype")
+        if load.flat_offset is not None and load.flat_offset.dtype != np.dtype(np.int64):
+            raise ValueError("load flat_offset must have int64 dtype")
         for index in load.indices:
             _validate_expr(index, scopes, inputs, reduction_scopes, lazy_branch, seen)
         for check in load.bounds_checks:
@@ -810,6 +848,10 @@ def _validate_expr(
         if load.predicate is not None:
             _validate_expr(
                 load.predicate, scopes, inputs, reduction_scopes, lazy_branch, seen
+            )
+        if load.flat_offset is not None:
+            _validate_expr(
+                load.flat_offset, scopes, inputs, reduction_scopes, lazy_branch, seen
             )
         return
     if op is ExprOp.SELECT:
@@ -879,7 +921,9 @@ def render_kernel(kernel: RangeKernel) -> str:
             load = value.arg
             return load.indices + (
                 (load.predicate,) if load.predicate is not None else ()
-            ) + tuple(check.index for check in load.bounds_checks)
+            ) + tuple(check.index for check in load.bounds_checks) + (
+                (load.flat_offset,) if load.flat_offset is not None else ()
+            )
         if value.op is ExprOp.REDUCE and isinstance(value.arg, Reduce):
             return (value.arg.value, value.arg.identity)
         if value.op is ExprOp.ARG_REDUCE and isinstance(value.arg, ArgReduce):
@@ -902,6 +946,8 @@ def render_kernel(kernel: RangeKernel) -> str:
     for store in kernel.stores:
         roots.extend(store.indices)
         roots.append(store.value)
+        if store.flat_offset is not None:
+            roots.append(store.flat_offset)
     for root in roots:
         visit(root)
 
@@ -934,7 +980,12 @@ def render_kernel(kernel: RangeKernel) -> str:
                     for check in load.bounds_checks
                 )
             )
-            return f"load({_buffer_text(load.buffer)}; [{coords}]{predicate}{checks}:{dtype})"
+            flat = (
+                ""
+                if load.flat_offset is None
+                else f", flat={reference(load.flat_offset)}"
+            )
+            return f"load({_buffer_text(load.buffer)}; [{coords}]{predicate}{checks}{flat}:{dtype})"
         if value.op is ExprOp.REDUCE:
             reduction = value.arg
             assert isinstance(reduction, Reduce)
@@ -960,8 +1011,13 @@ def render_kernel(kernel: RangeKernel) -> str:
         lines.append(f"  value{index} = {reference(value)}")
     for store in kernel.stores:
         indices = ", ".join(reference(item) for item in store.indices)
+        flat = (
+            ""
+            if store.flat_offset is None
+            else f" flat={reference(store.flat_offset)}"
+        )
         lines.append(
-            f"  store {_buffer_text(store.output)}[{indices}] = {reference(store.value)}"
+            f"  store {_buffer_text(store.output)}[{indices}]{flat} = {reference(store.value)}"
         )
     return "\n".join(lines)
 

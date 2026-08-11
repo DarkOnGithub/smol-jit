@@ -1,6 +1,7 @@
+from typing import Any
+
 import numpy as np
 import pytest
-from typing import Any
 
 from core import Tensor
 from schedule.fusion import ExprFactory, Range, RangeKernel, RangeKind, Store
@@ -111,11 +112,35 @@ def test_schedule_rejects_missing_materialized_load_dependency() -> None:
         malformed.validate()
 
 
+def test_store_flat_offset_cannot_hide_loads_from_dependency_validation() -> None:
+    schedule, _, middle, output = _chain()
+    second = schedule.kernels[1]
+    store = second.stores[0]
+    factory = ExprFactory()
+    middle_offset = factory.cast(
+        factory.load(middle, store.indices, dtype=np.int32), np.int64
+    )
+    hidden_load = Store(
+        output,
+        store.indices,
+        factory.constant(1, np.int32),
+        middle_offset,
+    )
+    malformed = RangeKernel(
+        second.loop_ranges,
+        second.inputs,
+        second.outputs,
+        (hidden_load,),
+    )
+    with pytest.raises(ValueError, match="canonical row-major"):
+        malformed.validate()
+
+
 def test_materialization_details_are_immutable_and_sorted_in_rendering() -> None:
     schedule, _, _, output = _chain()
     boundary = Materialization(
         output,
-        MaterializationReason.BACKEND_CAPABILITY,
+        MaterializationReason.FUTURE_SIDE_EFFECT,
         details={"z": 2, "a": "dynamic indexing"},
     )
     rendered = render_schedule(

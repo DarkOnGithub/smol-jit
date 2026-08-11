@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from graph.ops import GraphOp, GraphSemantic
+from graph.ops import GraphOp
 
 from ..dtypes import BOOL_DTYPE, DEFAULT_DTYPE, is_float_dtype, normalize_dtype
 
@@ -61,9 +61,9 @@ class ElementwiseTensorMixin:
         decay = (-2 * magnitude).exp()
         positive = (1 - decay) / (1 + decay)
         # Local import breaks the Tensor/mixin import cycle during module load.
-        from ..tensor import _where
+        from ..tensor import where
 
-        sign = _where(source >= 0, 1, -1)
+        sign = where(source >= 0, 1, -1)
         if sign.dtype != source.dtype:
             sign = sign.cast(source.dtype)
         return sign * positive
@@ -105,30 +105,21 @@ class ElementwiseTensorMixin:
 
     def relu(self: Tensor) -> Tensor:
         """Lower ReLU through MAXIMUM with zero."""
-        return self.maximum(0)._mark_semantic(GraphSemantic.NONLINEAR_ACTIVATION)
+        return self.maximum(0)
 
-    def _sigmoid_unmarked(self: Tensor) -> Tensor:
+    def sigmoid(self: Tensor) -> Tensor:
         """Lower sigmoid through negation, EXP, addition, and division."""
         return 1 / (1 + (-self).exp())
 
-    def sigmoid(self: Tensor) -> Tensor:
-        return self._sigmoid_unmarked()._mark_semantic(
-            GraphSemantic.NONLINEAR_ACTIVATION
-        )
-
     def silu(self: Tensor) -> Tensor:
         """Compute the SiLU composite ``x * sigmoid(x)``."""
-        return (self * self._sigmoid_unmarked())._mark_semantic(
-            GraphSemantic.NONLINEAR_ACTIVATION
-        )
+        return self * self.sigmoid()
 
     def gelu(self: Tensor) -> Tensor:
         """Compute the tanh-approximated GELU composite lazily."""
         cube = self * self * self
         inner = 0.7978845608028654 * (self + 0.044715 * cube)
-        return (0.5 * self * (1 + inner.tanh()))._mark_semantic(
-            GraphSemantic.NONLINEAR_ACTIVATION
-        )
+        return 0.5 * self * (1 + inner.tanh())
 
     def __bool__(self: Tensor) -> bool:
         raise TypeError("lazy Tensor truth value is ambiguous")

@@ -17,15 +17,14 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
-from core import Tensor  # noqa: E402
-from example.kernels import CASES  # noqa: E402
-from schedule import (  # noqa: E402
+from core import Tensor
+from example.kernels import CASES
+from schedule import (
     create_schedule,
     plan_memory,
     render_memory_plan,
     validate_memory_plan,
 )
-
 
 DEFAULT_CASES = tuple(name for name, _ in CASES)
 KernelBuilder = Callable[[], Tensor | tuple[Tensor, ...]]
@@ -37,7 +36,7 @@ def _case_builders() -> dict[str, KernelBuilder]:
 
 def _render_case(name: str, builder: KernelBuilder) -> str:
     outputs = builder()
-    schedule = create_schedule(outputs, use_cache=False)
+    schedule = create_schedule(outputs)
     schedule.validate()
     plan = plan_memory(schedule)
     validate_memory_plan(plan)

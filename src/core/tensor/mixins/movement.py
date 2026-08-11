@@ -13,26 +13,21 @@ from ..shape import (
     normalize_shape,
     require_concrete_dim,
 )
-from ..shapetracker import ShapeTracker
 
 if TYPE_CHECKING:
     from ..tensor import Tensor
 
 
+def _unpack_args(args: tuple[Any, ...]) -> Any:
+    return args[0] if len(args) == 1 and isinstance(args[0], (tuple, list)) else args
+
+
 class MovementTensorMixin:
-    """Lazy shape/layout operations whose trackers describe storage views."""
+    """Lazy shape and layout operations."""
 
     def reshape(self: Tensor, *shape: Any) -> Tensor:
         """Reshape while preserving element count and inferring at most one ``-1``."""
-        requested = (
-            shape[0]
-            if len(shape) == 1 and isinstance(shape[0], (tuple, list))
-            else shape
-        )
-        output = infer_reshape(self.shape, requested)
-        tracker = (self.shape_tracker or ShapeTracker.from_shape(self.shape)).reshape(
-            output
-        )
+        output = infer_reshape(self.shape, _unpack_args(shape))
         return type(self)._from_op(
             GraphOp.RESHAPE,
             (self,),
@@ -40,26 +35,20 @@ class MovementTensorMixin:
             dtype=self.dtype,
             device=self.device,
             attrs={"shape": output},
-            tracker=tracker,
         )
 
     def permute(self: Tensor, *dims: Any) -> Tensor:
         """Reorder axes and strides without materializing the tensor."""
-        requested = (
-            dims[0] if len(dims) == 1 and isinstance(dims[0], (tuple, list)) else dims
-        )
-        axes = tuple(normalize_axis(axis, self.ndim) for axis in requested)
-        tracker = (self.shape_tracker or ShapeTracker.from_shape(self.shape)).permute(
-            axes
-        )
+        axes = tuple(normalize_axis(axis, self.ndim) for axis in _unpack_args(dims))
+        if len(axes) != self.ndim or sorted(axes) != list(range(self.ndim)):
+            raise ValueError(f"invalid permutation {axes!r}")
         return type(self)._from_op(
             GraphOp.PERMUTE,
             (self,),
-            shape=tracker.shape,
+            shape=tuple(self.shape[axis] for axis in axes),
             dtype=self.dtype,
             device=self.device,
             attrs={"dims": axes},
-            tracker=tracker,
         )
 
     def transpose(self: Tensor, dim0: int = -2, dim1: int = -1) -> Tensor:
@@ -75,14 +64,13 @@ class MovementTensorMixin:
 
     def expand(self: Tensor, *shape: Any) -> Tensor:
         """Broadcast singleton dimensions using zero-stride views."""
-        output = normalize_shape(
-            shape[0]
-            if len(shape) == 1 and isinstance(shape[0], (tuple, list))
-            else shape
-        )
-        tracker = (self.shape_tracker or ShapeTracker.from_shape(self.shape)).expand(
-            output
-        )
+        output = normalize_shape(_unpack_args(shape))
+        padding = len(output) - self.ndim
+        if padding < 0 or any(
+            old != new and old != 1
+            for old, new in zip((1,) * padding + self.shape, output, strict=True)
+        ):
+            raise ValueError(f"cannot expand {self.shape!r} to {output!r}")
         return type(self)._from_op(
             GraphOp.EXPAND,
             (self,),
@@ -90,15 +78,20 @@ class MovementTensorMixin:
             dtype=self.dtype,
             device=self.device,
             attrs={"shape": output},
-            tracker=tracker,
         )
 
     def squeeze(self: Tensor, axis: int | tuple[int, ...] | None = None) -> Tensor:
         """Remove selected or all singleton dimensions."""
-        tracker = (self.shape_tracker or ShapeTracker.from_shape(self.shape)).squeeze(
-            axis
+        axes = (
+            {index for index, value in enumerate(self.shape) if value == 1}
+            if axis is None
+            else set(normalize_axes(axis, self.ndim))
         )
-        return self.reshape(tracker.shape)
+        if any(self.shape[index] != 1 for index in axes):
+            raise ValueError("cannot squeeze non-singleton dimensions")
+        return self.reshape(
+            tuple(value for index, value in enumerate(self.shape) if index not in axes)
+        )
 
     def unsqueeze(self: Tensor, axis: int) -> Tensor:
         """Insert one singleton dimension at ``axis``."""
@@ -114,18 +107,20 @@ class MovementTensorMixin:
         return self._slice(tuple(slices))
 
     def _slice(self: Tensor, slices: tuple[slice, ...]) -> Tensor:
-        """Create a slice node and carry its affine view metadata."""
-        tracker = (self.shape_tracker or ShapeTracker.from_shape(self.shape)).slice(
-            slices
+        """Create a slice node with a statically derived output shape."""
+        if len(slices) != self.ndim:
+            raise IndexError(f"expected {self.ndim} slices, got {len(slices)}")
+        output = tuple(
+            len(range(*item.indices(dimension)))
+            for item, dimension in zip(slices, self.shape, strict=True)
         )
         return type(self)._from_op(
             GraphOp.SLICE,
             (self,),
-            shape=tracker.shape,
+            shape=output,
             dtype=self.dtype,
             device=self.device,
             attrs={"slices": slices},
-            tracker=tracker,
         )
 
     @classmethod
@@ -158,8 +153,6 @@ class MovementTensorMixin:
             device=items[0].device,
             attrs={"axis": axis},
         )
-
-    cat = concat
 
     @classmethod
     def stack(cls: type[Tensor], tensors: Iterable[Any], axis: int = 0) -> Tensor:
@@ -202,11 +195,9 @@ class MovementTensorMixin:
         if isinstance(chunks, bool) or chunks <= 0:
             raise ValueError("chunks must be positive")
         size = require_concrete_dim(self.shape[normalize_axis(axis, self.ndim)])
-        width = (size + chunks - 1) // chunks if size else 1
-        return (
-            self.split(
-                tuple(min(width, size - start) for start in range(0, size, width)), axis
-            )
-            if size
-            else ()
+        if not size:
+            return ()
+        width = (size + chunks - 1) // chunks
+        return self.split(
+            tuple(min(width, size - start) for start in range(0, size, width)), axis
         )

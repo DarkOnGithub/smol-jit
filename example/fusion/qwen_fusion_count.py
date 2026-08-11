@@ -6,19 +6,18 @@ import argparse
 from math import sqrt
 from typing import Any
 
-from rich import box
-from rich.console import Console
-from rich.table import Table
-
-from fusion_common import (  # noqa: E402
+from fusion_common import (
     limits_from_cli,
     schedule_summary,
     tinygrad_metrics,
     tinygrad_tensor,
 )
-from core import Tensor  # noqa: E402
-from schedule import KernelLimits  # noqa: E402
+from rich import box
+from rich.console import Console
+from rich.table import Table
 
+from core import Tensor
+from schedule import KernelLimits
 
 BATCH = 1
 HIDDEN = 16

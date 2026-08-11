@@ -46,6 +46,9 @@ class LinearAlgebraTensorMixin:
 
     def bmm(self: Tensor, other: Any) -> Tensor:
         """Validate rank-three inputs and delegate to batched matmul."""
-        if self.ndim != 3 or type(self)._ensure_tensor(other).ndim != 3:
+        if self.ndim != 3:
             raise ValueError("bmm expects rank-three tensors")
-        return self.matmul(other)
+        rhs = type(self)._ensure_tensor(other, device=self.device)
+        if rhs.ndim != 3:
+            raise ValueError("bmm expects rank-three tensors")
+        return self.matmul(rhs)

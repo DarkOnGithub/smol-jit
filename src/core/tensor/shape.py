@@ -2,11 +2,9 @@ from __future__ import annotations
 
 from math import prod
 from numbers import Integral
-from typing import TypeAlias
 
-Shape: TypeAlias = tuple[int, ...]
-ShapeDim: TypeAlias = int
-ShapeLike: TypeAlias = int | tuple[int, ...] | list[int]
+type Shape = tuple[int, ...]
+type ShapeLike = int | tuple[int, ...] | list[int]
 
 
 def _dimension(value: object, *, allow_minus_one: bool = False) -> int:
@@ -33,49 +31,14 @@ def normalize_shape(shape: object, *, allow_minus_one: bool = False) -> Shape:
     return tuple(_dimension(value, allow_minus_one=allow_minus_one) for value in values)
 
 
-def shape_key(shape: Shape) -> tuple[int, ...]:
-    """Return the immutable cache key for a concrete shape."""
-    return tuple(shape)
-
-
-def same_shape(left: Shape, right: Shape) -> bool:
-    """Return whether two concrete shapes match exactly."""
-    return tuple(left) == tuple(right)
-
-
-def is_concrete_shape(shape: Shape) -> bool:
-    """Return whether every dimension is a non-negative Python integer."""
-    return all(type(value) is int and value >= 0 for value in shape)
-
-
 def require_concrete_dim(value: int) -> int:
     """Validate and return one concrete non-negative dimension."""
     return _dimension(value)
 
 
-def require_concrete_shape(shape: Shape) -> Shape:
-    """Validate and return a concrete shape."""
-    return normalize_shape(shape)
-
-
 def numel(shape: Shape) -> int:
     """Return the number of logical elements in a concrete shape."""
     return prod(shape)
-
-
-def concrete_numel(shape: Shape) -> int:
-    """Validate a shape and return its element count."""
-    return numel(require_concrete_shape(shape))
-
-
-def contiguous_strides(shape: Shape) -> Shape:
-    """Compute row-major strides for a concrete logical shape."""
-    result: list[int] = []
-    stride = 1
-    for dimension in reversed(shape):
-        result.append(stride)
-        stride *= dimension
-    return tuple(reversed(result))
 
 
 def broadcast_shapes(*shapes: Shape) -> Shape:

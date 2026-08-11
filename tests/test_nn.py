@@ -162,7 +162,7 @@ def test_gemma_rmsnorm_builds_gpu_graph() -> None:
     x = Tensor.input("gpu_gemma_x", (2, 6), dtype=np.float32, device="gpu")
     output = GemmaRMSNorm(6, device="gpu")(x)
     assert output.device == "gpu"
-    schedule = create_schedule(output, use_cache=False)
+    schedule = create_schedule(output)
     schedule.validate()
 
 

@@ -7,26 +7,8 @@ replay resource, but common execution never inspects backend-specific fields.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
 
 from .ir import ExecutionPlan, KernelCall
-
-
-class ReplayResource(Protocol):
-    """Optional opaque resource accepted by :class:`ExecutionRuntime`."""
-
-    def clear(self) -> None:
-        ...
-
-    def validate_replay(self, plan: ExecutionPlan, compiled: object) -> None:
-        ...
-
-
-class Replay(Protocol):
-    """Optional backend-neutral replay builder."""
-
-    def build(self, plan: ExecutionPlan, compiled: object, **context: object) -> object | None:
-        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,9 +44,7 @@ def replay_unavailable(
 
 
 __all__ = [
-    "Replay",
     "ReplayBuild",
-    "ReplayResource",
     "ReplayUnavailable",
     "replay_eligibility",
     "replay_unavailable",

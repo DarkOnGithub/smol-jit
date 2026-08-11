@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import argparse
 import sys
-from collections.abc import Callable
 from collections import Counter
+from collections.abc import Callable
 from math import sqrt
 from pathlib import Path
 from typing import Any
@@ -39,8 +39,8 @@ except ImportError:  # pragma: no cover - direct script execution
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from example.kernels import CASES  # noqa: E402
-from schedule import KernelLimits  # noqa: E402
+from example.kernels import CASES
+from schedule import KernelLimits
 
 
 def _tiny_rmsnorm(x: Any, weight: Any) -> Any:

@@ -1,4 +1,3 @@
-import time
 from dataclasses import dataclass
 
 import numpy as np
@@ -38,28 +37,18 @@ class FakeBackend:
 
 
 class CompileBackend:
-    def __init__(self, *, parallel: bool = False, failures=()):
-        self.supports_parallel_compile = parallel
+    def __init__(self, *, failures=()):
         self.schedule_policy: object = SerialSchedulePolicy()
         self.failures = dict(failures)
         self.started = []
         self.cleared = []
-        self.active = 0
-        self.max_active = 0
 
     def compile(self, kernel):
         index = kernel.output_buffer_ids[0]
         self.started.append(index)
-        self.active += 1
-        self.max_active = max(self.max_active, self.active)
-        try:
-            if self.supports_parallel_compile:
-                time.sleep((3 - index) * 0.002)
-            if index in self.failures:
-                raise self.failures[index]
-            return f"resource-{index}"
-        finally:
-            self.active -= 1
+        if index in self.failures:
+            raise self.failures[index]
+        return f"resource-{index}"
 
     def clear(self, resource):
         self.cleared.append(resource)
@@ -173,40 +162,28 @@ def test_builder_has_no_implicit_copies_or_barriers() -> None:
     assert all(type(step) is KernelCall for step in plan.steps)
 
 
-def test_compile_kernels_preserves_order_and_parallelism() -> None:
-    backend = CompileBackend(parallel=True)
-    result = compile_kernels(_linear_kernels(3), backend, max_workers=3)
+def test_compile_kernels_preserves_order_and_validates_input() -> None:
+    backend = CompileBackend()
+    result = compile_kernels(_linear_kernels(3), backend)
     assert [bundle.manifest.program_id for bundle in result] == [0, 1, 2]
     assert [bundle.resource for bundle in result] == ["resource-0", "resource-1", "resource-2"]
-    assert backend.max_active > 1
-
-
-def test_compile_kernels_serializes_non_thread_safe_backends_and_validates_workers() -> None:
-    backend = CompileBackend()
-    result = compile_kernels(_linear_kernels(3), backend, max_workers=3)
-    assert len(result) == 3
-    assert backend.max_active == 1
     assert compile_kernels((), backend) == ()
-    with pytest.raises(TypeError, match="max_workers"):
-        compile_kernels(_linear_kernels(1), backend, max_workers=True)
-    with pytest.raises(ValueError, match="max_workers"):
-        compile_kernels(_linear_kernels(1), backend, max_workers=0)
     with pytest.raises(TypeError, match="exact tuple"):
         compile_kernels(list(_linear_kernels(1)), backend)  # type: ignore[arg-type]
 
 
 def test_compile_kernels_indexed_failure_clears_all_successes() -> None:
     first = RuntimeError("index one")
-    second = RuntimeError("index two")
-    backend = CompileBackend(parallel=True, failures=((1, first), (2, second)))
+    backend = CompileBackend(failures=((1, first),))
     with pytest.raises(RuntimeError) as raised:
-        compile_kernels(_linear_kernels(4), backend, max_workers=4)
+        compile_kernels(_linear_kernels(4), backend)
     assert raised.value is first
-    assert sorted(backend.cleared) == ["resource-0", "resource-3"]
+    assert backend.started == [0, 1]
+    assert backend.cleared == ["resource-0"]
 
 
-def test_parallel_result_wrapping_failure_clears_resources_in_index_order(monkeypatch) -> None:
-    backend = CompileBackend(parallel=True)
+def test_result_wrapping_failure_clears_resources_in_index_order(monkeypatch) -> None:
+    backend = CompileBackend()
 
     class FailingCompiledProgram:
         def __new__(cls, manifest, resource):
@@ -216,7 +193,7 @@ def test_parallel_result_wrapping_failure_clears_resources_in_index_order(monkey
 
     monkeypatch.setattr(builder_module, "CompiledProgram", FailingCompiledProgram)
     with pytest.raises(RuntimeError, match="manifest wrapping failed"):
-        compile_kernels(_linear_kernels(4), backend, max_workers=4)
+        compile_kernels(_linear_kernels(4), backend)
     assert backend.cleared == [
         "resource-0",
         "resource-1",

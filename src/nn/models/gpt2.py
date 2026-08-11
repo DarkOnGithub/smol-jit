@@ -36,6 +36,7 @@ def _model_dtype(dtype: Any) -> np.dtype:
         raise ValueError("GPT-2 model dtype must be np.float16 or np.float32")
     return result
 
+
 @dataclass
 class GPTConfig:
     """The GPT-2 settings needed to build an inference graph.
@@ -235,7 +236,6 @@ class Block(Module):
         key_cache: Tensor,
         value_cache: Tensor,
     ) -> tuple[Tensor, Tensor, Tensor]:
-        self.attn._validate_inputs(x, position, key_cache, value_cache)
         attention, new_key, new_value = self.attn.forward_step(
             self.ln_1(x), position, key_cache, value_cache
         )
@@ -315,7 +315,6 @@ class GPT(Module):
         self.lm_head = Linear(config.embd_size, config.vocab_size, bias=False, dtype=self.dtype, device=device)
         # Keep the alias by identity: Module.load_state_dict also preserves it.
         self.lm_head.weight = self.transformer.wte.weight
-        self.eval()
 
     def _validate_cache(
         self,

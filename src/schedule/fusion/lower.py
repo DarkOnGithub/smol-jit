@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, cast
+from math import prod
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 
@@ -24,6 +26,7 @@ from .indexing import (
     concat_coordinates,
     contiguous_coordinates,
     gather_coordinates,
+    normalize_slices,
     permute_coordinates,
     reduction_source_coordinates,
     reshape_coordinates,
@@ -77,6 +80,88 @@ class LoweringResult:
             )
 
 
+@dataclass(frozen=True, slots=True)
+class _Demand:
+    coordinates: tuple[Expr, ...]
+    flat_offset: Expr
+
+
+def _demand(
+    factory: ExprFactory,
+    coordinates: tuple[Expr, ...],
+    shape: tuple[int, ...],
+    *,
+    flat_offset: Expr | None = None,
+) -> _Demand:
+    if len(coordinates) != len(shape):
+        raise ValueError("coordinate rank does not match the demanded shape")
+    if flat_offset is None:
+        flat_offset = factory.constant(0, dtype=np.int64)
+        for coordinate, extent in zip(coordinates, shape, strict=True):
+            flat_offset = factory.add(
+                factory.mul(
+                    flat_offset,
+                    factory.constant(extent, dtype=np.int64),
+                    dtype=np.int64,
+                ),
+                factory.cast(coordinate, np.int64),
+                dtype=np.int64,
+            )
+    return _Demand(coordinates, flat_offset)
+
+
+def _slice_flat_offset(
+    factory: ExprFactory,
+    demand: _Demand,
+    source_shape: tuple[int, ...],
+    slices: tuple[slice, ...],
+) -> Expr | None:
+    """Return ``scale * flat + offset`` when every varying axis has that scale."""
+    normalized = normalize_slices(source_shape, slices)
+    output_shape = tuple(
+        len(range(int(item.start), int(item.stop), int(item.step)))
+        for item in normalized
+    )
+    if not all(output_shape):
+        return None
+    source_strides = tuple(
+        prod(source_shape[axis + 1 :]) for axis in range(len(source_shape))
+    )
+    output_strides = tuple(
+        prod(output_shape[axis + 1 :]) for axis in range(len(output_shape))
+    )
+    coefficients: list[int] = []
+    for item, extent, source_stride, output_stride in zip(
+        normalized, output_shape, source_strides, output_strides, strict=True
+    ):
+        if extent <= 1:
+            continue
+        # Equal source/output stride ratios prove source_flat = scale *
+        # output_flat + the constant slice origin.
+        coefficient = int(item.step) * source_stride
+        if coefficient % output_stride:
+            return None
+        coefficients.append(coefficient // output_stride)
+    if len(set(coefficients)) > 1:
+        return None
+    offset = sum(
+        int(item.start) * stride
+        for item, stride in zip(normalized, source_strides, strict=True)
+    )
+    scale = coefficients[0] if coefficients else 0
+    i64 = np.iinfo(np.int64)
+    if prod(source_shape) > i64.max or not (
+        i64.min <= scale <= i64.max and i64.min <= offset <= i64.max
+    ):
+        return None
+    if not coefficients:
+        return factory.constant(offset, np.int64)
+    scaled = factory.mul(
+        demand.flat_offset, factory.constant(scale, np.int64), dtype=np.int64
+    )
+    return factory.add(scaled, factory.constant(offset, np.int64), dtype=np.int64)
+
+
 @dataclass
 class _KernelContext:
     factory: ExprFactory
@@ -114,7 +199,7 @@ def _identity_in(node: TensorNode, values: tuple[TensorNode, ...]) -> bool:
 def _load(
     context: _KernelContext,
     node: TensorNode,
-    coordinates: tuple[Expr, ...],
+    demand: _Demand,
     predicate: Expr | None,
     bounds: tuple[BoundsCheck, ...],
 ) -> Expr:
@@ -125,16 +210,17 @@ def _load(
         context.add_external_input(node)
     return context.factory.load(
         node,
-        coordinates,
+        demand.coordinates,
         dtype=node.dtype,
         predicate=predicate,
         bounds_checks=bounds,
+        flat_offset=demand.flat_offset,
     )
 
 
 def _memo_key(
     node: TensorNode,
-    coordinates: tuple[Expr, ...],
+    demand: _Demand,
     predicate: Expr | None,
     bounds: tuple[BoundsCheck, ...],
     reduction_scope: tuple[Range, ...],
@@ -151,15 +237,17 @@ def _memo_key(
         for child in value.inputs:
             collect(child)
 
-    for value in coordinates:
+    for value in demand.coordinates:
         collect(value)
+    collect(demand.flat_offset)
     if predicate is not None:
         collect(predicate)
     for check in bounds:
         collect(check.index)
     return (
         id(node),
-        coordinates,
+        demand.coordinates,
+        demand.flat_offset,
         predicate,
         bounds,
         tuple(scope for scope in reduction_scope if scope.id in used_ranges),
@@ -182,7 +270,7 @@ def _identity_for_max(dtype: np.dtype) -> object:
 
 def _lower_source(
     node: TensorNode,
-    coordinates: tuple[Expr, ...],
+    demand: _Demand,
     predicate: Expr | None,
     bounds: tuple[BoundsCheck, ...],
     reduction_scope: tuple[Range, ...],
@@ -190,14 +278,15 @@ def _lower_source(
 ) -> Expr:
     del reduction_scope
     if node.op is GraphOp.INPUT:
-        return _load(context, node, coordinates, predicate, bounds)
+        return _load(context, node, demand, predicate, bounds)
     if node.op is GraphOp.CONST:
         value = _attr(node, "value")
         array = np.asarray(value)
         if array.ndim == 0:
             return context.factory.constant(value, dtype=node.dtype)
-        return _load(context, node, coordinates, predicate, bounds)
+        return _load(context, node, demand, predicate, bounds)
     if node.op is GraphOp.ARANGE:
+        coordinates = demand.coordinates
         if len(coordinates) != 1:
             raise ValueError("ARANGE lowering requires one coordinate")
         dtype = normalize_dtype(node.dtype)
@@ -212,39 +301,43 @@ def _lower_source(
 
 def _lower_elementwise(
     node: TensorNode,
-    coordinates: tuple[Expr, ...],
+    demand: _Demand,
     predicate: Expr | None,
     bounds: tuple[BoundsCheck, ...],
     reduction_scope: tuple[Range, ...],
     context: _KernelContext,
 ) -> Expr:
+    coordinates = demand.coordinates
     if node.op is GraphOp.WHERE:
+        condition_coordinates = broadcast_coordinates(
+            coordinates, node.inputs[0].shape, node.shape, context.factory
+        )
         condition = _lower_node(
             context,
             node.inputs[0],
-            broadcast_coordinates(
-                coordinates, node.inputs[0].shape, node.shape, context.factory
-            ),
+            _demand(context.factory, condition_coordinates, node.inputs[0].shape),
             predicate,
             bounds,
             reduction_scope,
         )
+        true_coordinates = broadcast_coordinates(
+            coordinates, node.inputs[1].shape, node.shape, context.factory
+        )
         true_value = _lower_node(
             context,
             node.inputs[1],
-            broadcast_coordinates(
-                coordinates, node.inputs[1].shape, node.shape, context.factory
-            ),
+            _demand(context.factory, true_coordinates, node.inputs[1].shape),
             _predicate_and(context.factory, predicate, condition),
             bounds,
             reduction_scope,
         )
+        false_coordinates = broadcast_coordinates(
+            coordinates, node.inputs[2].shape, node.shape, context.factory
+        )
         false_value = _lower_node(
             context,
             node.inputs[2],
-            broadcast_coordinates(
-                coordinates, node.inputs[2].shape, node.shape, context.factory
-            ),
+            _demand(context.factory, false_coordinates, node.inputs[2].shape),
             _predicate_and(
                 context.factory, predicate, _predicate_not(context.factory, condition)
             ),
@@ -261,7 +354,12 @@ def _lower_elementwise(
         )
         values.append(
             _lower_node(
-                context, child, child_coordinates, predicate, bounds, reduction_scope
+                context,
+                child,
+                _demand(context.factory, child_coordinates, child.shape),
+                predicate,
+                bounds,
+                reduction_scope,
             )
         )
     op = node.op
@@ -285,44 +383,94 @@ def _lower_elementwise(
 
 def _lower_movement(
     node: TensorNode,
-    coordinates: tuple[Expr, ...],
+    demand: _Demand,
     predicate: Expr | None,
     bounds: tuple[BoundsCheck, ...],
     reduction_scope: tuple[Range, ...],
     context: _KernelContext,
 ) -> Expr:
+    coordinates = demand.coordinates
     if node.op is GraphOp.RESHAPE:
         mapped = reshape_coordinates(
             coordinates, node.inputs[0].shape, node.shape, context.factory
         )
         return _lower_node(
-            context, node.inputs[0], mapped, predicate, bounds, reduction_scope
+            context,
+            node.inputs[0],
+            _demand(
+                context.factory,
+                mapped,
+                node.inputs[0].shape,
+                flat_offset=demand.flat_offset,
+            ),
+            predicate,
+            bounds,
+            reduction_scope,
         )
     if node.op is GraphOp.PERMUTE:
+        dims = cast(tuple[int, ...], _attr(node, "dims"))
+        source_shape = node.inputs[0].shape
         mapped = permute_coordinates(
             coordinates,
-            cast(tuple[int, ...], _attr(node, "dims")),
-            node.inputs[0].shape,
+            dims,
+            source_shape,
+        )
+        non_singleton = tuple(
+            axis for axis, extent in enumerate(source_shape) if extent != 1
+        )
+        flat_offset = (
+            demand.flat_offset
+            if tuple(axis for axis in dims if source_shape[axis] != 1) == non_singleton
+            else None
         )
         return _lower_node(
-            context, node.inputs[0], mapped, predicate, bounds, reduction_scope
+            context,
+            node.inputs[0],
+            _demand(
+                context.factory,
+                mapped,
+                source_shape,
+                flat_offset=flat_offset,
+            ),
+            predicate,
+            bounds,
+            reduction_scope,
         )
     if node.op is GraphOp.EXPAND:
         mapped = broadcast_coordinates(
             coordinates, node.inputs[0].shape, node.shape, context.factory
         )
         return _lower_node(
-            context, node.inputs[0], mapped, predicate, bounds, reduction_scope
+            context,
+            node.inputs[0],
+            _demand(context.factory, mapped, node.inputs[0].shape),
+            predicate,
+            bounds,
+            reduction_scope,
         )
     if node.op is GraphOp.SLICE:
+        slices = cast(tuple[slice, ...], _attr(node, "slices"))
+        source_shape = node.inputs[0].shape
         mapped = slice_coordinates(
             coordinates,
-            node.inputs[0].shape,
-            cast(tuple[slice, ...], _attr(node, "slices")),
+            source_shape,
+            slices,
             context.factory,
         )
         return _lower_node(
-            context, node.inputs[0], mapped, predicate, bounds, reduction_scope
+            context,
+            node.inputs[0],
+            _demand(
+                context.factory,
+                mapped,
+                source_shape,
+                flat_offset=_slice_flat_offset(
+                    context.factory, demand, source_shape, slices
+                ),
+            ),
+            predicate,
+            bounds,
+            reduction_scope,
         )
     if node.op is GraphOp.CONCAT:
         mapping = concat_coordinates(
@@ -336,7 +484,11 @@ def _lower_movement(
             branch_value = _lower_node(
                 context,
                 node.inputs[branch.input_index],
-                branch.coordinates,
+                _demand(
+                    context.factory,
+                    branch.coordinates,
+                    node.inputs[branch.input_index].shape,
+                ),
                 _predicate_and(context.factory, predicate, branch.predicate),
                 bounds,
                 reduction_scope,
@@ -359,12 +511,13 @@ def _lower_movement(
 
 def _lower_gather(
     node: TensorNode,
-    coordinates: tuple[Expr, ...],
+    demand: _Demand,
     predicate: Expr | None,
     bounds: tuple[BoundsCheck, ...],
     reduction_scope: tuple[Range, ...],
     context: _KernelContext,
 ) -> Expr:
+    coordinates = demand.coordinates
     data, index = node.inputs
     axis = int(cast(int, _attr(node, "axis")))
     mapping = gather_coordinates(
@@ -378,7 +531,7 @@ def _lower_gather(
     index_value = _lower_node(
         context,
         index,
-        mapping.index_coordinates,
+        _demand(context.factory, mapping.index_coordinates, index.shape),
         predicate,
         bounds,
         reduction_scope,
@@ -396,7 +549,7 @@ def _lower_gather(
     return _lower_node(
         context,
         data,
-        mapping.data_coordinates,
+        _demand(context.factory, mapping.data_coordinates, data.shape),
         predicate,
         bounds + mapping.bounds_checks,
         reduction_scope,
@@ -405,12 +558,13 @@ def _lower_gather(
 
 def _lower_reduction(
     node: TensorNode,
-    coordinates: tuple[Expr, ...],
+    demand: _Demand,
     predicate: Expr | None,
     bounds: tuple[BoundsCheck, ...],
     reduction_scope: tuple[Range, ...],
     context: _KernelContext,
 ) -> Expr:
+    coordinates = demand.coordinates
     source = node.inputs[0]
     axes = cast(tuple[int, ...], _attr(node, "axis"))
     keepdims = bool(_attr(node, "keepdims"))
@@ -429,7 +583,12 @@ def _lower_reduction(
     context.next_range_id += len(mapping.ranges)
     scope = reduction_scope + mapping.ranges
     value = _lower_node(
-        context, source, mapping.source_coordinates, predicate, bounds, scope
+        context,
+        source,
+        _demand(context.factory, mapping.source_coordinates, source.shape),
+        predicate,
+        bounds,
+        scope,
     )
     if node.op is GraphOp.ARGMAX:
         result = context.factory.arg_reduce(mapping.ranges, value, dtype=node.dtype)
@@ -453,26 +612,26 @@ def _lower_reduction(
 def _lower_node(
     context: _KernelContext,
     node: TensorNode,
-    coordinates: tuple[Expr, ...],
+    demand: _Demand,
     predicate: Expr | None,
     bounds: tuple[BoundsCheck, ...],
     reduction_scope: tuple[Range, ...],
 ) -> Expr:
-    key = _memo_key(node, coordinates, predicate, bounds, reduction_scope)
+    key = _memo_key(node, demand, predicate, bounds, reduction_scope)
     cached = context.memo.get(key)
     if cached is not None:
         return cached
     if _identity_in(node, context.materialized) and not _identity_in(
         node, context.outputs
     ):
-        result = _load(context, node, coordinates, predicate, bounds)
+        result = _load(context, node, demand, predicate, bounds)
     elif node.op in SOURCE_LOWERING_RULES:
         result = SOURCE_LOWERING_RULES[node.op](
-            node, coordinates, predicate, bounds, reduction_scope, context
+            node, demand, predicate, bounds, reduction_scope, context
         )
     else:
         result = LOWERING_RULES[node.op](
-            node, coordinates, predicate, bounds, reduction_scope, context
+            node, demand, predicate, bounds, reduction_scope, context
         )
     context.memo[key] = result
     return result
@@ -498,8 +657,9 @@ def _make_kernel(
     stores: list[Store] = []
     for output in group.outputs:
         coordinates = loop_map.coordinates
-        value = _lower_node(context, output, coordinates, None, (), ())
-        stores.append(Store(output, coordinates, value))
+        demand = _demand(factory, coordinates, output.shape)
+        value = _lower_node(context, output, demand, None, (), ())
+        stores.append(Store(output, coordinates, value, demand.flat_offset))
     graph_order = {
         id(node): index
         for index, node in enumerate(topological_order_outputs(group.outputs))
@@ -593,7 +753,7 @@ if set(SOURCE_LOWERING_RULES) & set(LOWERING_RULES):
 
 __all__ = [
     "LOWERING_RULES",
-    "LoweringResult",
     "SOURCE_LOWERING_RULES",
+    "LoweringResult",
     "lower_rangeified",
 ]

@@ -1,15 +1,15 @@
 import inspect
 
+import numpy as np
 import pytest
 
 import core
 from core import Tensor
 from core.tensor import where
 from core.tensor.shape import infer_reshape
-from core.tensor.shapetracker import ShapeTracker
 from core.tensor.tensor import TensorSpec
-from graph.canonicalize import canonicalize_graph_outputs
-from graph.ops import SEMANTIC_ATTR, GraphOp, GraphSemantic
+from graph import ops as graph_ops
+from graph.ops import GraphOp
 
 
 def ops(value: Tensor) -> list[GraphOp]:
@@ -20,12 +20,12 @@ def test_primitive_set_and_classification() -> None:
     assert "MATMUL" not in GraphOp.__members__
     assert "SOFTMAX" not in GraphOp.__members__
     assert "TANH" not in GraphOp.__members__
-    assert GraphOp.EQ.is_elementwise
-    assert GraphOp.CONCAT.is_movement
-    assert GraphOp.RESHAPE.is_view
-    assert GraphOp.GATHER.is_indexing
-    assert GraphOp.SUM.is_reduction
-    assert GraphOp.INPUT.is_source
+    assert GraphOp.EQ in graph_ops.ELEMENTWISE_OPS
+    assert GraphOp.CONCAT in graph_ops.MOVEMENT_OPS
+    assert GraphOp.RESHAPE in graph_ops.VIEW_OPS
+    assert GraphOp.GATHER in graph_ops.INDEXING_OPS
+    assert GraphOp.SUM in graph_ops.REDUCTION_OPS
+    assert GraphOp.INPUT in graph_ops.SOURCE_OPS
 
 
 def test_device_is_a_validated_plain_string() -> None:
@@ -50,16 +50,20 @@ def test_static_shapes_and_reshape_inference() -> None:
         infer_reshape((2, 3), (-1, -1))
 
 
-def test_shape_tracker_layout_operations() -> None:
-    tracker = ShapeTracker.from_shape((2, 3)).permute((1, 0))
-    assert tracker.shape == (3, 2)
-    assert tracker.strides == (1, 3)
-    assert tracker.linear_index((2, 1)) == 5
-    expanded = ShapeTracker.from_shape((1, 3)).expand((4, 3))
-    assert expanded.strides == (0, 1)
-    sliced = expanded.slice((slice(1, 4), slice(None, None, 2)))
-    assert sliced.shape == (3, 2)
-    assert sliced.strides == (0, 2)
+def test_movement_shapes_and_invalid_contracts() -> None:
+    source = Tensor.input("movement", (2, 3))
+    assert source.permute(1, 0).shape == (3, 2)
+    assert Tensor.input("expand", (1, 3)).expand(4, 3).shape == (4, 3)
+    assert source._slice((slice(1, 2), slice(None, None, 2))).shape == (1, 2)
+
+    with pytest.raises(ValueError, match="invalid permutation"):
+        source.permute(0, 0)
+    with pytest.raises(ValueError, match="cannot expand"):
+        source.expand(2, 4)
+    with pytest.raises(ValueError, match="cannot squeeze"):
+        source.squeeze(0)
+    with pytest.raises(IndexError, match="expected 2 slices"):
+        source._slice((slice(None),))
 
 
 def test_broadcasting_and_comparisons() -> None:
@@ -147,6 +151,14 @@ def test_matmul_uses_ordinary_dtype_promotion() -> None:
         left.matmul(right, accumulator_dtype="float32")
 
 
+def test_bmm_converts_array_inputs_on_the_left_operand_device() -> None:
+    left = Tensor.input("gpu_bmm", (2, 3, 4), device="gpu")
+    result = left.bmm(np.ones((2, 4, 5), dtype=np.float32))
+
+    assert result.shape == (2, 3, 5)
+    assert all(node.device == "gpu" for node in result.topo_sort())
+
+
 def test_tanh_and_gelu_are_available_composites() -> None:
     value = Tensor.input("value", (2, 4))
     tanh = value.tanh()
@@ -170,49 +182,6 @@ def test_tanh_and_gelu_are_available_composites() -> None:
     assert {GraphOp.MAXIMUM, GraphOp.EXP, GraphOp.GE, GraphOp.WHERE} <= set(gelu_ops)
     assert GraphOp.CAST in gelu_ops
     assert GraphOp.MUL in gelu_ops
-
-
-@pytest.mark.parametrize("method", ["gelu", "relu", "sigmoid", "silu"])
-def test_supported_activation_marks_only_its_composite_root(method: str) -> None:
-    source = Tensor.input(f"marked_{method}", (2, 4))
-    result = getattr(source, method)()
-
-    marked = [
-        node
-        for node in result.topo_sort()
-        if node.node.attrs.get(SEMANTIC_ATTR) is GraphSemantic.NONLINEAR_ACTIVATION
-    ]
-    assert len(marked) == 1
-    assert marked[0].node is result.node
-
-    canonical = canonicalize_graph_outputs((result.node,))[0]
-    assert canonical.attrs.get(SEMANTIC_ATTR) is GraphSemantic.NONLINEAR_ACTIVATION
-    with pytest.raises(TypeError):
-        result.node.attrs[SEMANTIC_ATTR] = GraphSemantic.NONLINEAR_ACTIVATION
-
-
-def test_activation_marker_is_not_inferred_from_comparisons_or_leaked_by_cse() -> None:
-    source = Tensor.input("marker_comparison", (2, 4))
-    comparison = source.ge(0)
-    marked = source.sigmoid()
-    unmarked = source._sigmoid_unmarked()
-
-    assert SEMANTIC_ATTR not in comparison.node.attrs
-    canonical_marked, canonical_unmarked = canonicalize_graph_outputs(
-        (marked.node, unmarked.node)
-    )
-    assert canonical_marked is not canonical_unmarked
-    assert canonical_marked.attrs.get(SEMANTIC_ATTR) is GraphSemantic.NONLINEAR_ACTIVATION
-    assert SEMANTIC_ATTR not in canonical_unmarked.attrs
-    with pytest.raises(ValueError, match="unsupported graph semantic marker"):
-        Tensor._from_op(
-            GraphOp.ADD,
-            (source,),
-            shape=source.shape,
-            dtype=source.dtype,
-            device=source.device,
-            attrs={SEMANTIC_ATTR: "NOT_A_MARKER"},
-        )
 
 
 def test_operations_live_in_their_family_mixins() -> None:

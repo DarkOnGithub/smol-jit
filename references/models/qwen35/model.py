@@ -1,14 +1,14 @@
 # Reference: https://github.com/Emericen/tiny-qwen
 # This derivative removes vision and MoE support and supports dense text-only inference.
 
-from dataclasses import dataclass
 import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Optional, Sequence
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 
 @dataclass
@@ -24,12 +24,12 @@ class ModelConfig:
     tie_word_embeddings: bool = True
     rope_theta: float = 10000000.0
     rms_norm_eps: float = 1e-6
-    d_head: Optional[int] = None
-    layer_types: Optional[Sequence[str]] = None
-    n_linear_k_heads: Optional[int] = None
-    n_linear_v_heads: Optional[int] = None
-    d_linear_k: Optional[int] = None
-    d_linear_v: Optional[int] = None
+    d_head: int | None = None
+    layer_types: Sequence[str] | None = None
+    n_linear_k_heads: int | None = None
+    n_linear_v_heads: int | None = None
+    d_linear_k: int | None = None
+    d_linear_v: int | None = None
     linear_conv_kernel: int = 4
     partial_rotary_factor: float = 1.0
 
@@ -140,7 +140,7 @@ class KVCache:
     def __init__(self, n_layers: int):
         self.cache = [None] * n_layers
 
-    def get_seq_len(self, layer_idx: Optional[int] = None) -> int:
+    def get_seq_len(self, layer_idx: int | None = None) -> int:
         if layer_idx is not None:
             item = self.cache[layer_idx]
             return 0 if item is None else item[0].shape[2]
@@ -173,10 +173,8 @@ class DeltaNetCache:
     def get(self, layer_idx: int):
         return self.cache[layer_idx]
 
-    def update(self, layer_idx: int, state: torch.Tensor, length: Optional[int] = None):
+    def update(self, layer_idx: int, state: torch.Tensor):
         self.cache[layer_idx] = state.detach()
-        if length is not None:
-            self.lengths[layer_idx] = length
 
     def get_conv(self, layer_idx: int):
         return self.conv_cache[layer_idx]
@@ -192,12 +190,9 @@ class DeltaNetCache:
 class InferenceCache:
     """Unified cache shared by full-attention and GatedDeltaNet layers."""
 
-    def __init__(self, config: ModelConfig, batch_size: Optional[int] = None, device=None):
+    def __init__(self, config: ModelConfig, batch_size: int | None = None, device=None):
         self.kv_cache = KVCache(config.n_layer)
         self.delta_cache = DeltaNetCache(config.n_layer)
-        self.config = config
-        self.batch_size = batch_size
-        self.device = device
         self.tokens_seen = 0
 
     @staticmethod
@@ -245,7 +240,7 @@ class SelfAttention(nn.Module):
         self.q_norm = GemmaRMSNorm(self.d_head, eps=config.rms_norm_eps)
         self.k_norm = GemmaRMSNorm(self.d_head, eps=config.rms_norm_eps)
 
-    def forward(self, x, cos, sin, kv_cache: Optional[KVCache] = None, layer_idx=None):
+    def forward(self, x, cos, sin, kv_cache: KVCache | None = None, layer_idx=None):
         batch, time, _ = x.shape
         q, gate = self.q_proj(x).view(batch, time, self.n_heads, self.d_head * 2).chunk(2, dim=-1)
         q = self.q_norm(q).transpose(1, 2)
@@ -308,7 +303,7 @@ class GatedDeltaNet(nn.Module):
         self.A_log = nn.Parameter(torch.empty(self.n_v_heads).uniform_(0, 16).log())
         self.norm = RMSNormGated(self.d_v, eps=config.rms_norm_eps)
 
-    def forward(self, x, cache: Optional[DeltaNetCache] = None, layer_idx=None):
+    def forward(self, x, cache: DeltaNetCache | None = None, layer_idx=None):
         batch, time, _ = x.shape
         if cache is not None and layer_idx is None:
             raise ValueError("layer_idx is required when using a cache")
@@ -373,11 +368,6 @@ class GatedDeltaNet(nn.Module):
         output = torch.stack(outputs, dim=2).transpose(1, 2).contiguous()
         return output.to(output_dtype), state
 
-    def _gated_delta_rule_step(self, q, k, v, g, beta, cache, layer_idx):
-        output, state = self._gated_delta_rule(q, k, v, g, beta, cache.get(layer_idx))
-        cache.update(layer_idx, state)
-        return output[:, :, :1]
-
     @staticmethod
     def _l2norm(x, eps=1e-6):
         return x * torch.rsqrt((x * x).sum(-1, keepdim=True) + eps)
@@ -390,10 +380,8 @@ class RMSNorm(nn.Module):
         self.variance_epsilon = eps
 
     def forward(self, x):
-        dtype = x.dtype
-        x = x.float()
-        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.variance_epsilon)
-        return self.weight * x.to(dtype)
+        normalized = _rms_normalize(x, self.variance_epsilon)
+        return self.weight * normalized.to(x.dtype)
 
 
 class GemmaRMSNorm(nn.Module):
@@ -403,10 +391,8 @@ class GemmaRMSNorm(nn.Module):
         self.variance_epsilon = eps
 
     def forward(self, x):
-        dtype = x.dtype
-        x = x.float()
-        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.variance_epsilon)
-        return ((1.0 + self.weight.float()) * x).to(dtype)
+        normalized = _rms_normalize(x, self.variance_epsilon)
+        return ((1.0 + self.weight.float()) * normalized).to(x.dtype)
 
 
 class RMSNormGated(nn.Module):
@@ -416,11 +402,14 @@ class RMSNormGated(nn.Module):
         self.variance_epsilon = eps
 
     def forward(self, x, gate):
-        dtype = x.dtype
-        x = x.float()
-        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.variance_epsilon)
-        x = self.weight * x.to(dtype)
-        return x * F.silu(gate.float()).to(dtype)
+        normalized = _rms_normalize(x, self.variance_epsilon)
+        scaled = self.weight * normalized.to(x.dtype)
+        return scaled * F.silu(gate.float()).to(x.dtype)
+
+
+def _rms_normalize(x, eps):
+    source = x.float()
+    return source * torch.rsqrt(source.pow(2).mean(-1, keepdim=True) + eps)
 
 
 class DenseMLP(nn.Module):
@@ -448,7 +437,7 @@ class Block(nn.Module):
             self.self_attn = SelfAttention(config)
         self.mlp = DenseMLP(config)
 
-    def forward(self, x, cos, sin, cache: Optional[InferenceCache] = None, layer_idx=None):
+    def forward(self, x, cos, sin, cache: InferenceCache | None = None, layer_idx=None):
         if self.layer_type == "linear_attention":
             delta_cache = cache.delta_cache if cache is not None else None
             x = x + self.linear_attn(self.input_layernorm(x), delta_cache, layer_idx)
@@ -468,7 +457,7 @@ class Model(nn.Module):
         self.layers = nn.ModuleList(Block(config, i) for i in range(config.n_layer))
         self.norm = GemmaRMSNorm(config.n_embed, eps=config.rms_norm_eps)
 
-    def forward(self, input_embed, position_ids=None, cache: Optional[InferenceCache] = None):
+    def forward(self, input_embed, position_ids=None, cache: InferenceCache | None = None):
         batch, time, _ = input_embed.shape
         past_len = cache.seq_len if cache is not None else 0
         if position_ids is None:
@@ -569,7 +558,7 @@ class Qwen3_5(nn.Module):
             for shard_name in shard_names:
                 shard_path = model_path / shard_name
                 with safe_open(str(shard_path), framework="pt", device="cpu") as shard:
-                    for name in shard.keys():
+                    for name in shard.keys():  # noqa: SIM118 - safe_open is not a dict
                         parameter = parameters.get(name)
                         if parameter is None:
                             # Vision and MTP tensors are deliberately absent
@@ -588,8 +577,8 @@ class Qwen3_5(nn.Module):
         model.requires_grad_(False)
         return model
 
-    def forward(self, input_ids: torch.Tensor, cache: Optional[InferenceCache] = None,
-                position_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(self, input_ids: torch.Tensor, cache: InferenceCache | None = None,
+                position_ids: torch.Tensor | None = None) -> torch.Tensor:
         if input_ids.ndim != 2:
             raise ValueError("input_ids must have shape (batch, sequence)")
         embeddings = self.model.language_model.embed_tokens(input_ids)
@@ -600,8 +589,8 @@ class Qwen3_5(nn.Module):
 
     @torch.no_grad()
     def generate(self, input_ids: torch.Tensor, max_new_tokens: int = 1,
-                 stop_tokens: Optional[Sequence[int]] = None, temperature: float = 0.0,
-                 top_k: Optional[int] = None) -> torch.Tensor:
+                 stop_tokens: Sequence[int] | None = None, temperature: float = 0.0,
+                 top_k: int | None = None) -> torch.Tensor:
         generated = input_ids
         for _, generated in self.generate_stream(
             input_ids, max_new_tokens, stop_tokens, temperature, top_k
@@ -611,8 +600,8 @@ class Qwen3_5(nn.Module):
 
     @torch.no_grad()
     def generate_stream(self, input_ids: torch.Tensor, max_new_tokens: int = 1,
-                        stop_tokens: Optional[Sequence[int]] = None, temperature: float = 0.0,
-                        top_k: Optional[int] = None):
+                        stop_tokens: Sequence[int] | None = None, temperature: float = 0.0,
+                        top_k: int | None = None):
         self.eval()
         if temperature < 0:
             raise ValueError("temperature must be non-negative")
@@ -648,7 +637,19 @@ Qwen35 = Qwen3_5
 
 
 __all__ = [
-    "Block", "DenseMLP", "DeltaNetCache", "GatedDeltaNet", "GemmaRMSNorm",
-    "InferenceCache", "KVCache", "Model", "ModelConfig", "Qwen35", "Qwen3_5",
-    "RMSNorm", "RMSNormGated", "RotaryEmbedding", "SelfAttention",
+    "Block",
+    "DeltaNetCache",
+    "DenseMLP",
+    "GatedDeltaNet",
+    "GemmaRMSNorm",
+    "InferenceCache",
+    "KVCache",
+    "Model",
+    "ModelConfig",
+    "Qwen3_5",
+    "Qwen35",
+    "RMSNorm",
+    "RMSNormGated",
+    "RotaryEmbedding",
+    "SelfAttention",
 ]

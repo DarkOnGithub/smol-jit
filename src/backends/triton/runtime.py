@@ -281,7 +281,7 @@ class TorchCudaBuffer:
     @property
     def dtype(self) -> np.dtype:
         tensor = cast(Any, self._tensor)
-        return torch_dtype_to_engine(tensor.dtype, torch_module=self._torch)
+        return torch_dtype_to_engine(tensor.dtype, torch_module=self._torch_module)
 
     @property
     def device(self) -> str:
@@ -298,10 +298,6 @@ class TorchCudaBuffer:
     @property
     def writable(self) -> bool:
         return self._writable
-
-    @property
-    def _torch(self) -> object:
-        return self._torch_module
 
     @property
     def producer_stream(self) -> object | None:
@@ -339,10 +335,6 @@ def _buffer_tensor(buffer: object, *, name: str, torch_module: object) -> object
     return tensor
 
 
-def _metadata_value(metadata: object, name: str, default: object = None) -> object:
-    return getattr(metadata, name, default)
-
-
 def _resource_group(resource: object, name: str) -> tuple[object, ...]:
     group = getattr(resource, name, None)
     if group is None or isinstance(group, (str, bytes)):
@@ -354,29 +346,29 @@ def _resource_group(resource: object, name: str) -> tuple[object, ...]:
 
 
 def _resource_metadata(metadata: object, *, name: str) -> tuple[tuple[int, ...] | None, np.dtype, int | None]:
-    dtype = _metadata_value(metadata, "dtype")
+    dtype = getattr(metadata, "dtype", None)
     if dtype is None:
         raise ValueError(f"{name} metadata must include dtype")
     try:
         engine_dtype = np.dtype(dtype)
     except (TypeError, ValueError) as error:
         raise TypeError(f"{name} metadata has an invalid dtype") from error
-    shape_value = _metadata_value(metadata, "shape")
+    shape_value = getattr(metadata, "shape", None)
     shape = None if shape_value is None else tuple(int(value) for value in shape_value)
     nbytes_value = next(
         (
-            _metadata_value(metadata, field)
+            getattr(metadata, field, None)
             for field in ("nbytes", "size_bytes", "byte_size")
-            if _metadata_value(metadata, field) is not None
+            if getattr(metadata, field, None) is not None
         ),
         None,
     )
     nbytes = None if nbytes_value is None else int(nbytes_value)
     extent_value = next(
         (
-            _metadata_value(metadata, field)
+            getattr(metadata, field, None)
             for field in ("storage_extent", "extent")
-            if _metadata_value(metadata, field) is not None
+            if getattr(metadata, field, None) is not None
         ),
         None,
     )

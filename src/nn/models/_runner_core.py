@@ -275,6 +275,107 @@ class GraphExecutable:
         self.close()
 
 
+def _graph_binding_diagnostics(
+    executable: GraphExecutable, *, include_plan_details: bool = False
+) -> dict[str, object]:
+    """Capture planned graph bindings and backend replay accounting."""
+    replay = executable.executable
+    modes = tuple(executable.plan.input_binding_modes)
+    names = executable.input_names
+    input_bytes = tuple(
+        int(np.prod(tuple(node.shape), dtype=np.int64)) * np.dtype(node.dtype).itemsize
+        for reference in executable.plan.inputs
+        for node in (executable.schedule.buffers[reference.logical_buffer_id].node,)
+    )
+    stable_names = tuple(
+        name
+        for name, mode in zip(names, modes, strict=True)
+        if mode is InputBindingMode.STABLE
+    )
+    staged_names = tuple(
+        name
+        for name, mode in zip(names, modes, strict=True)
+        if mode is InputBindingMode.STAGED
+    )
+    stable_bytes = sum(
+        size
+        for size, mode in zip(input_bytes, modes, strict=True)
+        if mode is InputBindingMode.STABLE
+    )
+    staged_bytes = sum(
+        size
+        for size, mode in zip(input_bytes, modes, strict=True)
+        if mode is InputBindingMode.STAGED
+    )
+    resource = getattr(replay, "_replay_resource", None)
+    resource_bytes = (
+        int(cast(Any, resource).replay_staging_bytes)
+        if resource is not None and hasattr(resource, "replay_staging_bytes")
+        else None
+    )
+    staging = getattr(resource, "input_staging", ()) if resource is not None else ()
+    backend = getattr(resource, "binding_diagnostics", None)
+    if include_plan_details:
+        actual_staging = resource_bytes or 0
+        result: dict[str, object] = {
+            "replay_enabled": replay.replay_enabled,
+            "replay_reason": replay.replay_reason,
+            "input_names": names,
+            "input_binding_modes": tuple(mode.name for mode in modes),
+            "stable_input_names": stable_names,
+            "staged_input_names": staged_names,
+            "stable_input_count": len(stable_names),
+            "staged_input_count": len(staged_names),
+            "stable_input_bytes": stable_bytes,
+            "staged_input_bytes": staged_bytes,
+            "direct_input_count": len(stable_names),
+            "direct_input_bytes": stable_bytes,
+            "planned_stable_input_bytes": stable_bytes,
+            "planned_staged_input_bytes": staged_bytes,
+            "planned_staged_bytes": staged_bytes,
+            "replay_staging_bytes": actual_staging,
+            "actual_replay_staging_bytes": actual_staging,
+            "kernel_count": len(executable.compiled),
+        }
+        if isinstance(backend, dict):
+            result["binding_diagnostics"] = dict(backend)
+        return result
+
+    staged_count = len(staged_names)
+    stable_count = len(stable_names)
+    if isinstance(backend, dict):
+        staged_count = int(backend.get("staged_input_count", staged_count))
+        staged_bytes = int(backend.get("staged_input_bytes", staged_bytes))
+        stable_count = int(backend.get("stable_input_count", stable_count))
+        stable_bytes = int(backend.get("stable_input_bytes", stable_bytes))
+    replay_staging_bytes = resource_bytes
+    if replay_staging_bytes is None:
+        replay_staging_bytes = sum(int(getattr(item, "nbytes", 0)) for item in staging)
+    return {
+        "replay_enabled": replay.replay_enabled,
+        "replay_reason": replay.replay_reason,
+        "input_binding_modes": tuple(mode.name for mode in modes),
+        "staged_input_count": staged_count,
+        "staged_input_bytes": staged_bytes,
+        "stable_input_count": stable_count,
+        "stable_input_bytes": stable_bytes,
+        "direct_input_count": stable_count,
+        "direct_input_bytes": stable_bytes,
+        "replay_staging_bytes": replay_staging_bytes,
+    }
+
+
+def _run_graph(
+    executable: GraphExecutable,
+    bindings: Mapping[str, object] | Sequence[tuple[str, object]],
+    *,
+    profile: bool,
+) -> tuple[tuple[object, ...], ProfileResult | None]:
+    if profile:
+        return executable.run_profiled(bindings)
+    return executable.run(bindings), None
+
+
 @dataclass(frozen=True, slots=True)
 class GraphProfile:
     """One graph-labelled common-runtime profiling observation."""
@@ -312,7 +413,7 @@ def _build_graph_spec(
     memory_constraints: MemoryConstraints | None = None,
 ) -> _GraphSpec:
     with stage(f"{stage_prefix}.graph.{name}"):
-        schedule = create_schedule(outputs, limits=limits, use_cache=False)
+        schedule = create_schedule(outputs, limits=limits)
         memory_plan = (
             plan_memory(schedule, constraints=memory_constraints)
             if memory_constraints is not None

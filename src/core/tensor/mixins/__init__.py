@@ -11,9 +11,9 @@ from .reduction import ReductionTensorMixin
 __all__ = [
     "CreationTensorMixin",
     "ElementwiseTensorMixin",
+    "GraphTensorMixin",
+    "IndexingTensorMixin",
+    "LinearAlgebraTensorMixin",
     "MovementTensorMixin",
     "ReductionTensorMixin",
-    "LinearAlgebraTensorMixin",
-    "IndexingTensorMixin",
-    "GraphTensorMixin",
 ]

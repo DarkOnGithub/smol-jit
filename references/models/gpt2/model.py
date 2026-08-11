@@ -7,17 +7,16 @@ support.  It is inference-only.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Sequence, Tuple
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
-
-KV = Tuple[torch.Tensor, torch.Tensor]
-KVCache = Tuple[KV, ...]
+KV = tuple[torch.Tensor, torch.Tensor]
+KVCache = tuple[KV, ...]
 
 
 @dataclass
@@ -31,7 +30,7 @@ class GPTConfig:
     num_heads: int = 12
     # ``block_size`` is accepted as a convenient alias used by other GPT-2
     # references.  The model keeps both names available after construction.
-    block_size: Optional[int] = None
+    block_size: int | None = None
 
     def __post_init__(self) -> None:
         if self.block_size is not None:
@@ -63,7 +62,7 @@ class CausalSelfAttention(nn.Module):
 
     def _validate_past(
         self,
-        past_key_value: Optional[KV],
+        past_key_value: KV | None,
         batch_size: int,
         device: torch.device,
     ) -> int:
@@ -85,9 +84,9 @@ class CausalSelfAttention(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        past_key_value: Optional[KV] = None,
+        past_key_value: KV | None = None,
         use_cache: bool = False,
-    ) -> torch.Tensor | Tuple[torch.Tensor, KV]:
+    ) -> torch.Tensor | tuple[torch.Tensor, KV]:
         if x.ndim != 3:
             raise ValueError("attention input must have shape (B, T, C)")
         batch_size, tokens, channels = x.shape
@@ -156,9 +155,9 @@ class Block(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        past_key_value: Optional[KV] = None,
+        past_key_value: KV | None = None,
         use_cache: bool = False,
-    ) -> torch.Tensor | Tuple[torch.Tensor, KV]:
+    ) -> torch.Tensor | tuple[torch.Tensor, KV]:
         attention = self.attn(self.ln_1(x), past_key_value, use_cache)
         if use_cache or past_key_value is not None:
             attention_output, present = attention
@@ -206,14 +205,16 @@ class GPT(nn.Module):
 
     def _validate_cache(
         self,
-        past_key_values: Optional[Sequence[KV]],
+        past_key_values: Sequence[KV] | None,
         batch_size: int,
         device: torch.device,
     ) -> int:
         if past_key_values is None:
             return 0
         if not isinstance(past_key_values, (tuple, list)):
-            raise ValueError("past_key_values must be a sequence with one entry per layer")
+            raise ValueError(  # noqa: TRY004 - preserve reference API behavior
+                "past_key_values must be a sequence with one entry per layer"
+            )
         if len(past_key_values) != self.config.num_layers:
             raise ValueError("cache layer count does not match the model")
         lengths = []
@@ -228,9 +229,9 @@ class GPT(nn.Module):
     def forward(
         self,
         input_ids: torch.Tensor,
-        past_key_values: Optional[Sequence[KV]] = None,
+        past_key_values: Sequence[KV] | None = None,
         use_cache: bool = False,
-    ) -> torch.Tensor | Tuple[torch.Tensor, KVCache]:
+    ) -> torch.Tensor | tuple[torch.Tensor, KVCache]:
         if input_ids.ndim != 2:
             raise ValueError("input_ids must have shape (batch, sequence)")
         if input_ids.dtype != torch.long:
@@ -269,7 +270,7 @@ class GPT(nn.Module):
         input_ids: torch.Tensor,
         max_new_tokens: int,
         temperature: float = 0.0,
-        top_k: Optional[int] = None,
+        top_k: int | None = None,
     ) -> torch.Tensor:
         """Greedily (by default) or randomly generate tokens from token IDs."""
         generated = input_ids
@@ -287,7 +288,7 @@ class GPT(nn.Module):
         input_ids: torch.Tensor,
         max_new_tokens: int,
         temperature: float = 0.0,
-        top_k: Optional[int] = None,
+        top_k: int | None = None,
     ):
         """Yield each generated token and the complete sequence so far."""
         if not isinstance(max_new_tokens, int) or max_new_tokens < 0:
@@ -320,13 +321,13 @@ class GPT(nn.Module):
             logits, cache = self(next_token, past_key_values=cache, use_cache=True)
 
     @classmethod
-    def from_pretrained(cls, model_type: str = "gpt2") -> "GPT":
+    def from_pretrained(cls, model_type: str = "gpt2") -> GPT:
         """Load an official GPT-2 checkpoint, importing transformers only here."""
         configs = {
-            "gpt2": dict(num_layers=12, num_heads=12, embd_size=768),
-            "gpt2-medium": dict(num_layers=24, num_heads=16, embd_size=1024),
-            "gpt2-large": dict(num_layers=36, num_heads=20, embd_size=1280),
-            "gpt2-xl": dict(num_layers=48, num_heads=25, embd_size=1600),
+            "gpt2": {"num_layers": 12, "num_heads": 12, "embd_size": 768},
+            "gpt2-medium": {"num_layers": 24, "num_heads": 16, "embd_size": 1024},
+            "gpt2-large": {"num_layers": 36, "num_heads": 20, "embd_size": 1280},
+            "gpt2-xl": {"num_layers": 48, "num_heads": 25, "embd_size": 1600},
         }
         checkpoint = Path(model_type).expanduser()
         if checkpoint.is_dir():
@@ -364,11 +365,11 @@ class GPT(nn.Module):
         transposed = ("attn.c_attn.weight", "attn.c_proj.weight", "mlp.c_fc.weight", "mlp.c_proj.weight")
         with torch.no_grad():
             for key, value in hf_state.items():
-                if key.endswith(".attn.masked_bias") or key.endswith(".attn.bias"):
+                if key.endswith((".attn.masked_bias", ".attn.bias")):
                     continue
                 if key not in state:
                     continue
-                value = value.T if any(key.endswith(name) for name in transposed) else value
+                value = value.T if key.endswith(transposed) else value
                 if value.shape != state[key].shape:
                     raise ValueError(f"weight shape mismatch for {key}: {value.shape} != {state[key].shape}")
                 state[key].copy_(value)

@@ -8,8 +8,14 @@ import pytest
 
 from backends import Backend
 from backends._shared import json_identity
-from backends.c import CBackend, CBufferMetadata, CKernelResource, CResourceError
-import backends.c.compiler as compiler
+from backends.c import (
+    CBackend,
+    CBufferMetadata,
+    CKernelResource,
+    COptions,
+    CResourceError,
+    compiler,
+)
 from execution import CompiledProgramManifest
 
 
@@ -44,7 +50,6 @@ def test_c_backend_uses_cpu_schedule_and_idempotent_resource_cleanup() -> None:
     assert backend.backend_name == "c"
     assert backend.device == "cpu"
     assert backend.schedule_policy is not None and backend.schedule_policy.name == "c"
-    assert backend.supports_parallel_compile is False
     resource = _resource()
     backend.validate_resource(resource, "cpu")
     backend.clear(resource)
@@ -53,12 +58,23 @@ def test_c_backend_uses_cpu_schedule_and_idempotent_resource_cleanup() -> None:
         backend.validate_resource(object(), "cpu")
 
 
+def test_c_backend_compatibility_signature_tracks_options() -> None:
+    backend = CBackend(COptions(replay="auto"))
+    signature = backend.compatibility_signature()
+    backend.options = COptions(replay="off")
+    assert backend.compatibility_signature() != signature
+
+
 def test_resource_rejects_missing_dtype_and_cross_group_ids() -> None:
     function_type = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p))
     function = function_type(lambda _buffers: 0)
-    base = dict(compiler_identity="clang|test|native", target="native",
-                config_identity=compiler._config_identity(compiler.COptions()), artifact_identity="0" * 64,
-                callable=function)
+    base = {
+        "compiler_identity": "clang|test|native",
+        "target": "native",
+        "config_identity": compiler._config_identity(compiler.COptions()),
+        "artifact_identity": "0" * 64,
+        "callable": function,
+    }
     missing_dtype = CKernelResource(symbol="smol_test", input_buffers=(CBufferMetadata(0),),
                                     output_buffers=(CBufferMetadata(1, np.dtype("float32")),), **base)
     with pytest.raises(CResourceError, match="metadata"):

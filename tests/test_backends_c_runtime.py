@@ -8,14 +8,13 @@ from typing import Any, ClassVar, cast
 
 import numpy as np
 import pytest
+from _backend_test_helpers import mixed_dtype_memory_plan
 
 from backends.c import CBackend, CBufferMetadata, CKernelResource, COptions, compiler
 from backends.c.runtime import CExecutionRuntime, CHostBuffer
 from core import Tensor
 from execution import LaunchError, build_execution_plan, compile_schedule, prepare
-from schedule import MemoryConstraints, create_schedule, plan_memory
-from schedule.fusion import RangeKernel
-from schedule.ir import Schedule, SymbolicBuffer
+from schedule import create_schedule, plan_memory
 from schedule.memory import MemoryArena
 
 
@@ -56,7 +55,7 @@ def _run_real_schedule(
     expression, inputs: tuple[np.ndarray, ...], *, require_parallel: bool = False
 ) -> tuple[np.ndarray, ...]:
     backend = CBackend(COptions(clang_path=shutil.which("clang"), replay="off"))
-    schedule = create_schedule(expression, use_cache=False)
+    schedule = create_schedule(expression)
     memory_plan = plan_memory(schedule)
     compiled = compile_schedule(schedule, backend=backend)
     if require_parallel:
@@ -75,26 +74,6 @@ def _run_real_schedule(
         return tuple(np.array(value, copy=True) for value in executable.run(inputs))
     finally:
         executable.clear()
-
-
-def _mixed_dtype_plan():
-    def owned(name: str, source_shape: tuple[int, ...], output_shape: tuple[int, ...], dtype: object):
-        source = Tensor.input(name, source_shape, dtype=dtype).node
-        return Tensor._wrap(source).reshape(output_shape).node
-
-    values = (
-        owned("c_mixed_bool", (1, 25), (25,), np.bool_),
-        owned("c_mixed_int8", (1, 17), (17,), np.int8),
-        owned("c_mixed_float32", (1, 2), (2,), np.float32),
-        owned("c_mixed_int64", (1, 1), (1,), np.int64),
-    )
-    schedule = Schedule(
-        (RangeKernel((), (), values, ()),),
-        ((),),
-        tuple(SymbolicBuffer(value, owner=0) for value in values),
-        (),
-    )
-    return schedule, plan_memory(schedule, constraints=MemoryConstraints(1))
 
 
 @dataclass
@@ -307,7 +286,7 @@ def test_arena_alignment_bounds_zero_copy_and_overlap_safe_copy() -> None:
 
 
 def test_c_views_accept_generated_mixed_dtype_memory_plan() -> None:
-    _schedule, memory_plan = _mixed_dtype_plan()
+    _schedule, memory_plan = mixed_dtype_memory_plan(prefix="c_mixed", device="cpu")
     runtime = CExecutionRuntime()
     arena = runtime.allocate_arena(memory_plan.arena)
     lifetimes = {item.buffer_id: item for item in memory_plan.lifetimes}
@@ -337,7 +316,7 @@ def test_synchronize_and_constant_binding_are_synchronous_noops() -> None:
 @pytest.mark.skipif(shutil.which("clang") is None, reason="requires clang")
 def test_real_compile_prepare_run_repeatedly_and_clear_lifecycle() -> None:
     source = Tensor.input("phase2_runtime_source", (2, 2), dtype="float32")
-    schedule = create_schedule(source + 1, use_cache=False)
+    schedule = create_schedule(source + 1)
     memory_plan = plan_memory(schedule)
     backend = CBackend(COptions(clang_path=shutil.which("clang")))
     compiled = compile_schedule(schedule, backend=backend)
@@ -419,7 +398,7 @@ def test_real_compile_rank_three_nested_attention_matches_numpy() -> None:
     key = Tensor.input("runtime_attention_k", (2, 3, 4), dtype="float32")
     value = Tensor.input("runtime_attention_v", (2, 3, 4), dtype="float32")
     output = query.matmul(key.transpose(-2, -1)).softmax().matmul(value)
-    schedule = create_schedule(output, use_cache=False)
+    schedule = create_schedule(output)
     memory_plan = plan_memory(schedule)
     backend = CBackend(COptions(clang_path=shutil.which("clang")))
     compiled = compile_schedule(schedule, backend=backend)
@@ -461,7 +440,7 @@ def test_real_compile_masked_rank_three_attention_matches_numpy() -> None:
     causal = Tensor.input("runtime_masked_attention_mask", (3, 3), dtype="bool")
     scores = query.matmul(key.transpose(-2, -1))
     output = where(causal, scores, -1.0e9).softmax().matmul(value)
-    schedule = create_schedule(output, use_cache=False)
+    schedule = create_schedule(output)
     memory_plan = plan_memory(schedule)
     backend = CBackend(COptions(clang_path=shutil.which("clang")))
     compiled = compile_schedule(schedule, backend=backend)
@@ -523,7 +502,7 @@ def test_real_compile_dynamic_negative_infinity_attention_mask_matches_numpy() -
     mask_data = np.array(
         [[True, False, True], [False, True, True], [True, True, False]], dtype=bool
     )
-    schedule = create_schedule(output, use_cache=False)
+    schedule = create_schedule(output)
     memory_plan = plan_memory(schedule)
     backend = CBackend(COptions(clang_path=shutil.which("clang")))
     compiled = compile_schedule(schedule, backend=backend)

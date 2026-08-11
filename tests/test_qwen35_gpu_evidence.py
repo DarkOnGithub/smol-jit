@@ -84,8 +84,8 @@ def _diagnostics(*, replay: bool, graphs: bool) -> dict[str, object]:
         "replay_enabled_for_step": replay,
         "actual_replay_staging_bytes_per_step": 0,
         "replay_staging_bytes_per_step": 0,
-        "planned_staged_bytes_per_step": 0,
-        "planned_replay_staging_bytes_per_step": 0,
+        "planned_staged_bytes_per_step": 336,
+        "planned_replay_staging_bytes_per_step": 336,
     }
     if not graphs:
         return result
@@ -145,7 +145,7 @@ def _run(*, replay: bool, profiled: bool, diagnostics: dict[str, object]) -> dic
         "profiled": profiled,
         "replay_enabled": replay,
         "actual_replay_staging_bytes_per_step": 336 if replay else 0,
-        "planned_staged_bytes_per_step": 336 if replay else 0,
+        "planned_staged_bytes_per_step": 336,
         "state_errors_per_step": [0.0, 0.0],
         "logits_max_error": 0.0,
         "state_max_error": 0.0,

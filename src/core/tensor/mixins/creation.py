@@ -9,7 +9,6 @@ from graph.ops import GraphOp
 
 from ..dtypes import DEFAULT_DTYPE, normalize_dtype
 from ..shape import normalize_shape
-from ..shapetracker import ShapeTracker
 
 if TYPE_CHECKING:
     from ..tensor import Tensor
@@ -33,7 +32,6 @@ class CreationTensorMixin:
             shape=normalized,
             dtype=dtype,
             device=device,
-            tracker=ShapeTracker.from_shape(normalized),
             name=name,
         )
 
@@ -57,7 +55,6 @@ class CreationTensorMixin:
             dtype=array.dtype,
             device=device,
             attrs={"value": stored},
-            tracker=ShapeTracker.from_shape(array.shape),
         )
 
     constant = tensor
@@ -94,7 +91,6 @@ class CreationTensorMixin:
             dtype=output_dtype,
             device=device,
             attrs={"value": np.asarray(fill_value, dtype=output_dtype).item()},
-            tracker=ShapeTracker.from_shape(shape),
         )
 
     @classmethod
@@ -120,9 +116,9 @@ class CreationTensorMixin:
     @classmethod
     def arange(
         cls: type[Tensor],
-        start: int | float,
-        stop: int | float | None = None,
-        step: int | float = 1,
+        start: float,
+        stop: float | None = None,
+        step: float = 1,
         dtype: Any | None = None,
         device: DeviceLike = "cpu",
     ) -> Tensor:
@@ -140,5 +136,4 @@ class CreationTensorMixin:
             dtype=array.dtype,
             device=device,
             attrs={"start": start, "stop": stop, "step": step},
-            tracker=ShapeTracker.from_shape(array.shape),
         )

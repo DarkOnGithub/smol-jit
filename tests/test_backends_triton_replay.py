@@ -5,6 +5,7 @@ from contextlib import contextmanager
 
 import numpy as np
 import pytest
+from _backend_test_helpers import fake_triton_modules
 
 from backends.triton import TritonBackend, TritonOptions
 from backends.triton.replay import (
@@ -21,24 +22,6 @@ class _Runtime:
 
     def synchronize(self) -> None:
         self.synchronizations += 1
-
-
-def _fake_modules() -> tuple[types.ModuleType, types.ModuleType]:
-    torch = types.ModuleType("torch")
-    torch.__version__ = "2.11.0"
-    torch.version = types.SimpleNamespace(cuda="13.0")  # type: ignore[attr-defined]
-    torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
-        is_available=lambda: True,
-        device_count=lambda: 1,
-        get_device_name=lambda index: "Test CUDA GPU",
-        get_device_capability=lambda index: (8, 6),
-    )
-    triton = types.ModuleType("triton")
-    triton.__version__ = "3.6.0"
-    triton.Config = lambda *args, **kwargs: object()  # type: ignore[attr-defined]
-    triton.jit = lambda function: function  # type: ignore[attr-defined]
-    return torch, triton
-
 
 def test_replay_clear_is_idempotent_and_does_not_clear_borrowed_resources() -> None:
     runtime = _Runtime()
@@ -66,7 +49,7 @@ def test_replay_clear_is_idempotent_and_does_not_clear_borrowed_resources() -> N
 
 
 def test_shared_preflight_rejects_non_kernel_steps_without_capture() -> None:
-    torch, triton = _fake_modules()
+    torch, triton = fake_triton_modules()
     backend = TritonBackend(torch_module=torch, triton_module=triton)
     plan = ExecutionPlan((), (), (), (), (Synchronize(),))
     result = backend.build_replay(plan, ())
@@ -81,7 +64,7 @@ def test_shared_preflight_rejects_non_kernel_steps_without_capture() -> None:
 
 
 def test_bound_capture_failure_has_auto_and_required_semantics(monkeypatch) -> None:
-    torch, triton = _fake_modules()
+    torch, triton = fake_triton_modules()
     import backends.triton.backend as backend_module
 
     def fail(*args, **kwargs):

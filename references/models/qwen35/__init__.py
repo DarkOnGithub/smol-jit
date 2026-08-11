@@ -2,16 +2,16 @@
 
 from .model import (
     Block,
-    DenseMLP,
     DeltaNetCache,
+    DenseMLP,
     GatedDeltaNet,
     GemmaRMSNorm,
     InferenceCache,
     KVCache,
     Model,
     ModelConfig,
-    Qwen35,
     Qwen3_5,
+    Qwen35,
     RMSNorm,
     RMSNormGated,
     RotaryEmbedding,
@@ -19,7 +19,19 @@ from .model import (
 )
 
 __all__ = [
-    "Block", "DenseMLP", "DeltaNetCache", "GatedDeltaNet", "GemmaRMSNorm",
-    "InferenceCache", "KVCache", "Model", "ModelConfig", "Qwen35", "Qwen3_5",
-    "RMSNorm", "RMSNormGated", "RotaryEmbedding", "SelfAttention",
+    "Block",
+    "DeltaNetCache",
+    "DenseMLP",
+    "GatedDeltaNet",
+    "GemmaRMSNorm",
+    "InferenceCache",
+    "KVCache",
+    "Model",
+    "ModelConfig",
+    "Qwen3_5",
+    "Qwen35",
+    "RMSNorm",
+    "RMSNormGated",
+    "RotaryEmbedding",
+    "SelfAttention",
 ]

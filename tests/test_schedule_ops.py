@@ -1,5 +1,6 @@
 import itertools
-from typing import Callable, cast
+from collections.abc import Callable
+from typing import cast
 
 import numpy as np
 import pytest
@@ -78,7 +79,7 @@ def _eval_index(expression: Expr, axes: dict[int, int]) -> int | bool:
 
 
 def _single_kernel(value: Tensor):
-    schedule = create_schedule(value, use_cache=False)
+    schedule = create_schedule(value)
     assert len(schedule.kernels) == 1
     schedule.validate()
     return schedule.kernels[0], value.node
@@ -260,7 +261,7 @@ def test_every_graphop_has_structural_lowering(
     value = builder()
     assert value.node.op is graph_op
     if graph_op is GraphOp.INPUT:
-        schedule = create_schedule(value, use_cache=False)
+        schedule = create_schedule(value)
         assert schedule.kernels == ()
         assert schedule.buffers[0].node is value.node
         return

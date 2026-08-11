@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from typing import Protocol
 
@@ -32,35 +32,26 @@ def observer_scope(observer: Observer | None) -> Iterator[None]:
         _current.reset(token)
 
 
-def _stage_start(name: str, /, **context: object) -> None:
-    observer = _current.get()
-    if observer is not None:
-        observer.on_stage_start(name, **context)
-
-
-def _stage_end(name: str, /, **context: object) -> None:
-    observer = _current.get()
-    if observer is not None:
-        observer.on_stage_end(name, **context)
-
-
 @contextmanager
 def stage(name: str, /, **context: object) -> Iterator[None]:
     """Report a balanced stage while preserving the original exception."""
-    _stage_start(name, **context)
+    observer = _current.get()
+    if observer is not None:
+        observer.on_stage_start(name, **context)
     try:
         yield
     except BaseException as error:
         end_context = dict(context)
         end_context["error"] = type(error).__name__
-        try:
-            _stage_end(name, **end_context)
-        except BaseException:
-            # Observer failures must not replace the exception from the work.
-            pass
+        with suppress(BaseException):
+            observer = _current.get()
+            if observer is not None:
+                observer.on_stage_end(name, **end_context)
         raise
     else:
-        _stage_end(name, **context)
+        observer = _current.get()
+        if observer is not None:
+            observer.on_stage_end(name, **context)
 
 
 def progress(name: str, completed: int, total: int, /, **context: object) -> None:

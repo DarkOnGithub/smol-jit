@@ -100,39 +100,43 @@ def _rewrite_arithmetic(node: Any) -> Any:
     left_value, right_value = _scalar_value(left), _scalar_value(right)
 
     if node.op is GraphOp.SUB:
-        if _is_zero(right_value) and _same_result(left, node):
+        if right_value is not None and right_value == 0 and _same_result(left, node):
             return left
-        if _is_zero(left_value) and _same_result(right, node):
+        if left_value is not None and left_value == 0 and _same_result(right, node):
             return replace(node, op=GraphOp.NEG, inputs=(right,), attrs={})
     elif node.op is GraphOp.MUL:
-        if _is_one(right_value) and _same_result(left, node):
+        if right_value is not None and right_value == 1 and _same_result(left, node):
             return left
-        if _is_one(left_value) and _same_result(right, node):
+        if left_value is not None and left_value == 1 and _same_result(right, node):
             return right
-        if _is_negative_one(right_value) and _same_result(left, node):
+        if right_value is not None and right_value == -1 and _same_result(left, node):
             return replace(node, op=GraphOp.NEG, inputs=(left,), attrs={})
-        if _is_negative_one(left_value) and _same_result(right, node):
+        if left_value is not None and left_value == -1 and _same_result(right, node):
             return replace(node, op=GraphOp.NEG, inputs=(right,), attrs={})
     elif node.op is GraphOp.DIV:
-        if _is_one(right_value) and _same_result(left, node):
+        if right_value is not None and right_value == 1 and _same_result(left, node):
             return left
-        if _is_negative_one(right_value) and _same_result(left, node):
+        if right_value is not None and right_value == -1 and _same_result(left, node):
             return replace(node, op=GraphOp.NEG, inputs=(left,), attrs={})
     return node
 
 
 def _rewrite_movement(node: Any) -> Any:
     source = node.inputs[0]
+    if not _same_result(source, node):
+        return node
     if node.op is GraphOp.RESHAPE and node.shape == source.shape:
-        return source if _same_result(source, node) else node
+        return source
     if node.op is GraphOp.PERMUTE:
         dims = tuple(node.attrs.get("dims", ()))
         if dims == tuple(range(len(source.shape))):
-            return source if _same_result(source, node) else node
+            return source
     if node.op is GraphOp.EXPAND and node.shape == source.shape:
-        return source if _same_result(source, node) else node
-    if node.op is GraphOp.SLICE and _is_full_slice(node.attrs.get("slices"), source.shape):
-        return source if _same_result(source, node) else node
+        return source
+    if node.op is GraphOp.SLICE and _is_full_slice(
+        node.attrs.get("slices"), source.shape
+    ):
+        return source
     return node
 
 
@@ -164,14 +168,17 @@ def _fold_constants(node: Any, limit: int) -> Any:
         return node
     if not _small_shape(node.shape, limit) or not node.inputs:
         return node
-    values = tuple(_constant_array(child, limit) for child in node.inputs)
-    if any(value is None for value in values):
-        return node
+    values: list[np.ndarray] = []
+    for child in node.inputs:
+        value = _constant_array(child, limit)
+        if value is None:
+            return node
+        values.append(value)
 
     try:
         with np.errstate(all="ignore"):
-            result = _evaluate(node, values)  # type: ignore[arg-type]
-    except (ArithmeticError, FloatingPointError, IndexError, TypeError, ValueError):
+            result = _evaluate(node, tuple(values))
+    except (ArithmeticError, IndexError, TypeError, ValueError):
         return node
     return node if result is None else _const_like(node, result)
 
@@ -232,26 +239,22 @@ def _same_result(candidate: Any, node: Any) -> bool:
 
 
 def _small_shape(shape: Sequence[Any], limit: int) -> bool:
-    if any(not isinstance(dim, int) or isinstance(dim, bool) or dim < 0 for dim in shape):
+    if any(
+        not isinstance(dim, int) or isinstance(dim, bool) or dim < 0 for dim in shape
+    ):
         return False
     return int(np.prod(tuple(shape), dtype=np.int64)) <= limit
 
 
 def _is_full_slice(slices: Any, shape: Sequence[Any]) -> bool:
-    return isinstance(slices, tuple) and len(slices) == len(shape) and all(
-        item.start is None and item.stop is None and item.step in (None, 1)
-        for item in slices
-        if isinstance(item, slice)
-    ) and all(isinstance(item, slice) for item in slices)
-
-
-def _is_zero(value: Any | None) -> bool:
-    return value is not None and value == 0
-
-
-def _is_one(value: Any | None) -> bool:
-    return value is not None and value == 1
-
-
-def _is_negative_one(value: Any | None) -> bool:
-    return value is not None and value == -1
+    return (
+        isinstance(slices, tuple)
+        and len(slices) == len(shape)
+        and all(
+            isinstance(item, slice)
+            and item.start is None
+            and item.stop is None
+            and item.step in (None, 1)
+            for item in slices
+        )
+    )

@@ -20,9 +20,7 @@ from .ir import (
 )
 from .profiling import KernelTiming, NativeTiming, ProfileResult, ProfilingUnavailable
 from .replay import (
-    Replay,
     ReplayBuild,
-    ReplayResource,
     ReplayUnavailable,
     replay_eligibility,
 )
@@ -62,9 +60,7 @@ __all__ = [
     "PreparedProgramSet",
     "ProfileResult",
     "ProfilingUnavailable",
-    "Replay",
     "ReplayBuild",
-    "ReplayResource",
     "ReplayUnavailable",
     "Synchronize",
     "build_execution_plan",

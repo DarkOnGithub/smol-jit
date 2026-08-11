@@ -19,12 +19,7 @@ from _schedule_kernel_helpers import schedule_one, single_kernel
 from backends.c.schedule import CSchedulePolicy
 from backends.triton.compiler import TritonOptions
 from backends.triton.render import (
-    ALU_RENDERERS,
-    COMPARE_RENDERERS,
-    LINEAR_OP_RENDERERS,
     RenderedTritonKernel,
-    TritonCapabilityError,
-    _Renderer,
     render_triton_kernel,
 )
 from backends.triton.schedule import TritonSchedulePolicy
@@ -347,14 +342,6 @@ def test_generated_module_is_real_python_and_importable_without_compilation(tmp_
     assert check.returncode == 0, check.stderr
 
 
-def test_dispatch_tables_are_closed_over_current_enums() -> None:
-    from schedule.kernel.linear import ALUOp, CompareOp, LinearOp
-
-    assert set(LINEAR_OP_RENDERERS) == set(LinearOp)
-    assert set(ALU_RENDERERS) == set(ALUOp)
-    assert set(COMPARE_RENDERERS) == set(CompareOp)
-
-
 @pytest.mark.parametrize("op", tuple(ALUOp))
 def test_every_alu_form_emits_a_triton_source_case(op: ALUOp) -> None:
     dtype = np.dtype("float32") if op in {
@@ -426,6 +413,25 @@ def test_every_linear_op_has_a_bounded_generated_case() -> None:
     floating = ValueType(np.dtype("float32"))
     lane_integer = ValueType(np.dtype("int64"), (4,))
     lane_floating = ValueType(np.dtype("float32"), (4,))
+    reduction_kernel = LinearKernelIR(
+        (), (), 0,
+        (LinearInstr(0, LinearOp.REDUCE_INIT, None, (), ReduceInitAttrs(ReduceOp.SUM, floating, 0.0, (1,)), 0),
+         LinearInstr(1, LinearOp.LOOP_BEGIN, Result(1, integer), (), LoopBeginAttrs(1, 0, 1, 1)),
+         LinearInstr(2, LinearOp.CONST, Result(2, floating), (), ConstAttrs(1.0)),
+         LinearInstr(3, LinearOp.REDUCE_UPDATE, None, (2,), NoAttrs(), 0),
+         LinearInstr(4, LinearOp.LOOP_END, None, (1,), NoAttrs()),
+         LinearInstr(5, LinearOp.REDUCE_FINAL, Result(3, floating), (), NoAttrs(), 0)),
+    )
+    arg_reduction_kernel = LinearKernelIR(
+        (), (), 0,
+        (LinearInstr(0, LinearOp.ARG_REDUCE_INIT, None, (), ArgReduceInitAttrs(floating, float("-inf"), integer, 0, TieBreak.FIRST, (1,)), 0),
+         LinearInstr(1, LinearOp.LOOP_BEGIN, Result(1, integer), (), LoopBeginAttrs(1, 0, 1, 1)),
+         LinearInstr(2, LinearOp.CONST, Result(2, floating), (), ConstAttrs(1.0)),
+         LinearInstr(3, LinearOp.CONST, Result(3, integer), (), ConstAttrs(0)),
+         LinearInstr(4, LinearOp.ARG_REDUCE_UPDATE, None, (2, 3), NoAttrs(), 0),
+         LinearInstr(5, LinearOp.LOOP_END, None, (1,), NoAttrs()),
+         LinearInstr(6, LinearOp.ARG_REDUCE_FINAL, Result(4, integer), (), NoAttrs(), 0)),
+    )
     cases: dict[LinearOp, LinearKernelIR] = {
         LinearOp.LOOP_BEGIN: LinearKernelIR(
             (), (), 0,
@@ -492,63 +498,6 @@ def test_every_linear_op_has_a_bounded_generated_case() -> None:
             (LinearInstr(0, LinearOp.CONST, Result(0, ValueType(np.dtype("bool"))), (), ConstAttrs(True)),
              LinearInstr(1, LinearOp.ASSERT, None, (0,), NoAttrs())),
         ),
-        LinearOp.REDUCE_INIT: LinearKernelIR(
-            (), (), 0,
-            (LinearInstr(0, LinearOp.REDUCE_INIT, None, (), ReduceInitAttrs(ReduceOp.SUM, floating, 0.0, (1,)), 0),
-             LinearInstr(1, LinearOp.LOOP_BEGIN, Result(1, integer), (), LoopBeginAttrs(1, 0, 1, 1)),
-             LinearInstr(2, LinearOp.CONST, Result(2, floating), (), ConstAttrs(1.0)),
-             LinearInstr(3, LinearOp.REDUCE_UPDATE, None, (2,), NoAttrs(), 0),
-             LinearInstr(4, LinearOp.LOOP_END, None, (1,), NoAttrs()),
-             LinearInstr(5, LinearOp.REDUCE_FINAL, Result(3, floating), (), NoAttrs(), 0)),
-        ),
-        LinearOp.REDUCE_UPDATE: LinearKernelIR(
-            (), (), 0,
-            (LinearInstr(0, LinearOp.REDUCE_INIT, None, (), ReduceInitAttrs(ReduceOp.SUM, floating, 0.0, (1,)), 0),
-             LinearInstr(1, LinearOp.LOOP_BEGIN, Result(1, integer), (), LoopBeginAttrs(1, 0, 1, 1)),
-             LinearInstr(2, LinearOp.CONST, Result(2, floating), (), ConstAttrs(1.0)),
-             LinearInstr(3, LinearOp.REDUCE_UPDATE, None, (2,), NoAttrs(), 0),
-             LinearInstr(4, LinearOp.LOOP_END, None, (1,), NoAttrs()),
-             LinearInstr(5, LinearOp.REDUCE_FINAL, Result(3, floating), (), NoAttrs(), 0)),
-        ),
-        LinearOp.REDUCE_FINAL: LinearKernelIR(
-            (), (), 0,
-            (LinearInstr(0, LinearOp.REDUCE_INIT, None, (), ReduceInitAttrs(ReduceOp.SUM, floating, 0.0, (1,)), 0),
-             LinearInstr(1, LinearOp.LOOP_BEGIN, Result(1, integer), (), LoopBeginAttrs(1, 0, 1, 1)),
-             LinearInstr(2, LinearOp.CONST, Result(2, floating), (), ConstAttrs(1.0)),
-             LinearInstr(3, LinearOp.REDUCE_UPDATE, None, (2,), NoAttrs(), 0),
-             LinearInstr(4, LinearOp.LOOP_END, None, (1,), NoAttrs()),
-             LinearInstr(5, LinearOp.REDUCE_FINAL, Result(3, floating), (), NoAttrs(), 0)),
-        ),
-        LinearOp.ARG_REDUCE_INIT: LinearKernelIR(
-            (), (), 0,
-            (LinearInstr(0, LinearOp.ARG_REDUCE_INIT, None, (), ArgReduceInitAttrs(floating, float("-inf"), integer, 0, TieBreak.FIRST, (1,)), 0),
-             LinearInstr(1, LinearOp.LOOP_BEGIN, Result(1, integer), (), LoopBeginAttrs(1, 0, 1, 1)),
-             LinearInstr(2, LinearOp.CONST, Result(2, floating), (), ConstAttrs(1.0)),
-             LinearInstr(3, LinearOp.CONST, Result(3, integer), (), ConstAttrs(0)),
-             LinearInstr(4, LinearOp.ARG_REDUCE_UPDATE, None, (2, 3), NoAttrs(), 0),
-             LinearInstr(5, LinearOp.LOOP_END, None, (1,), NoAttrs()),
-             LinearInstr(6, LinearOp.ARG_REDUCE_FINAL, Result(4, integer), (), NoAttrs(), 0)),
-        ),
-        LinearOp.ARG_REDUCE_UPDATE: LinearKernelIR(
-            (), (), 0,
-            (LinearInstr(0, LinearOp.ARG_REDUCE_INIT, None, (), ArgReduceInitAttrs(floating, float("-inf"), integer, 0, TieBreak.FIRST, (1,)), 0),
-             LinearInstr(1, LinearOp.LOOP_BEGIN, Result(1, integer), (), LoopBeginAttrs(1, 0, 1, 1)),
-             LinearInstr(2, LinearOp.CONST, Result(2, floating), (), ConstAttrs(1.0)),
-             LinearInstr(3, LinearOp.CONST, Result(3, integer), (), ConstAttrs(0)),
-             LinearInstr(4, LinearOp.ARG_REDUCE_UPDATE, None, (2, 3), NoAttrs(), 0),
-             LinearInstr(5, LinearOp.LOOP_END, None, (1,), NoAttrs()),
-             LinearInstr(6, LinearOp.ARG_REDUCE_FINAL, Result(4, integer), (), NoAttrs(), 0)),
-        ),
-        LinearOp.ARG_REDUCE_FINAL: LinearKernelIR(
-            (), (), 0,
-            (LinearInstr(0, LinearOp.ARG_REDUCE_INIT, None, (), ArgReduceInitAttrs(floating, float("-inf"), integer, 0, TieBreak.FIRST, (1,)), 0),
-             LinearInstr(1, LinearOp.LOOP_BEGIN, Result(1, integer), (), LoopBeginAttrs(1, 0, 1, 1)),
-             LinearInstr(2, LinearOp.CONST, Result(2, floating), (), ConstAttrs(1.0)),
-             LinearInstr(3, LinearOp.CONST, Result(3, integer), (), ConstAttrs(0)),
-             LinearInstr(4, LinearOp.ARG_REDUCE_UPDATE, None, (2, 3), NoAttrs(), 0),
-             LinearInstr(5, LinearOp.LOOP_END, None, (1,), NoAttrs()),
-             LinearInstr(6, LinearOp.ARG_REDUCE_FINAL, Result(4, integer), (), NoAttrs(), 0)),
-        ),
         LinearOp.REDUCE_AXIS: LinearKernelIR(
             (), (), 0,
             (LinearInstr(0, LinearOp.CONST, Result(0, floating), (), ConstAttrs(1.0)),
@@ -563,7 +512,17 @@ def test_every_linear_op_has_a_bounded_generated_case() -> None:
              LinearInstr(3, LinearOp.ARG_REDUCE_AXIS, Result(3, integer), (1, 2), ArgReduceAxisAttrs(0, TieBreak.FIRST))),
         ),
     }
-    cases[LinearOp.LOOP_END] = cases[LinearOp.LOOP_BEGIN]
+    cases.update(
+        {
+            LinearOp.LOOP_END: cases[LinearOp.LOOP_BEGIN],
+            LinearOp.REDUCE_INIT: reduction_kernel,
+            LinearOp.REDUCE_UPDATE: reduction_kernel,
+            LinearOp.REDUCE_FINAL: reduction_kernel,
+            LinearOp.ARG_REDUCE_INIT: arg_reduction_kernel,
+            LinearOp.ARG_REDUCE_UPDATE: arg_reduction_kernel,
+            LinearOp.ARG_REDUCE_FINAL: arg_reduction_kernel,
+        }
+    )
     assert set(cases) == set(LinearOp)
     for op, kernel in cases.items():
         rendered = render_triton_kernel(kernel)
@@ -598,23 +557,6 @@ def test_masks_and_exact_memory_proofs_are_consumed() -> None:
     assert "mask=" in rendered.source
     assert "tl.store(out_100 +" in rendered.source
     assert "other=" in rendered.source
-
-
-def test_inherited_masks_parenthesize_each_boolean_term() -> None:
-    renderer = _Renderer(LinearKernelIR((), (), 0, ()), (), ())
-    renderer.value_masks[1] = "(v_left | v_branch)"
-    renderer.value_masks[2] = "v_tail"
-    instruction = LinearInstr(
-        0,
-        LinearOp.CONST,
-        Result(3, ValueType(np.dtype("float32"))),
-        (1, 2),
-        ConstAttrs(0.0),
-    )
-
-    renderer._inherit_mask(instruction)
-
-    assert renderer.value_masks[3] == "(((v_left | v_branch)) & (v_tail))"
 
 
 @pytest.mark.parametrize("operation", ["sum", "max"])
@@ -702,7 +644,7 @@ def test_shaped_fp32_reduce_final_cast_preserves_explicit_result_shape(dtype: st
     )
     assert f"(v_4).to(tl.{dtype})" in rendered.source
 
-    with pytest.raises(TritonCapabilityError, match="proof"):
+    with pytest.raises(ValueError, match="memory proofs must cover"):
         render_triton_kernel(
             replace(
                 linearize(
@@ -792,7 +734,9 @@ def test_tiny_gpu_gpt2_generated_sources_have_no_self_referential_ssa_masks() ->
     position = Tensor.input("render_gpt_position", (1,), dtype="int64", device="gpu")
     key_cache = Tensor.input("render_gpt_key_cache", (1, 2, 8, 4), dtype="float32", device="gpu")
     value_cache = Tensor.input("render_gpt_value_cache", (1, 2, 8, 4), dtype="float32", device="gpu")
-    schedule = create_schedule(block.forward_step(hidden, position, key_cache, value_cache)[0], use_cache=False)
+    schedule = create_schedule(
+        block.forward_step(hidden, position, key_cache, value_cache)[0]
+    )
     for kernel in schedule.kernels:
         planned = schedule_one(kernel, TritonSchedulePolicy(block_size=128))
         rendered = render_triton_kernel(linearize(planned)).source

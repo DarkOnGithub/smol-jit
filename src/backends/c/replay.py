@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import shutil
 import stat
@@ -126,10 +127,7 @@ def _source(plan: ExecutionPlan, symbol: str) -> str:
 def _metadata(schedule: Schedule, logical_id: int) -> CBufferMetadata:
     spec = schedule.buffers[logical_id].node.spec
     shape = tuple(spec.shape)
-    extent = 1
-    for item in shape:
-        extent *= item
-    return CBufferMetadata(logical_id, spec.dtype, shape=shape, extent=extent)
+    return CBufferMetadata(logical_id, spec.dtype, shape=shape, extent=math.prod(shape))
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,7 +245,7 @@ class CReplayResource:
                 resource = bundle.resource
                 if type(resource) is not CKernelResource:
                     raise ValueError("replay borrowed resource type mismatch")
-                checked = cast(CKernelResource, resource)
+                checked = resource
                 checked.validate()
                 if checked.artifact_identity != self.kernel_artifact_identities[index]:
                     raise ValueError("replay borrowed artifact identity mismatch")
@@ -270,17 +268,18 @@ class CReplayResource:
         self, plan: ExecutionPlan | None = None, compiled: tuple[CompiledProgram, ...] | None = None
     ) -> None:
         self.validate(compiled)
-        if plan is not None and self.manifest_signature != tuple(
+        if plan is None:
+            return
+        if self.manifest_signature != tuple(
             (item.program_id, item.input_buffer_ids, item.output_buffer_ids)
             for item in plan.compiled_programs
         ):
             raise ValueError("replay manifest identity does not match the execution plan")
-        if plan is not None:
-            captured_modes = self.input_binding_modes or (
-                InputBindingMode.STAGED,
-            ) * self.input_count
-            if captured_modes != plan.input_binding_modes:
-                raise ValueError("replay input binding modes do not match the execution plan")
+        captured_modes = self.input_binding_modes or (
+            InputBindingMode.STAGED,
+        ) * self.input_count
+        if captured_modes != plan.input_binding_modes:
+            raise ValueError("replay input binding modes do not match the execution plan")
 
 
 def build_c_replay(
@@ -326,7 +325,7 @@ def build_c_replay(
             bundle.resource.validate()
         except CResourceError as error:
             raise ReplayUnavailable("replay borrowed kernel resource validation failed") from error
-        kernel_resource = cast(CKernelResource, bundle.resource)
+        kernel_resource = bundle.resource
         configuration_matches = (
             kernel_resource.compiler_identity == compiler_identity
             and kernel_resource.target == first.target
@@ -339,12 +338,12 @@ def build_c_replay(
             )
     payload = _plan_payload(plan, compiled)
     plan_identity = json_identity(
-        (payload, probe.identity, _config_identity(options), REPLAY_ABI_VERSION)
+        (payload, probe.identity, expected_config, REPLAY_ABI_VERSION)
     )
     symbol = _REPLAY_SYMBOL + plan_identity[:24]
     source = _source(plan, symbol)
     artifact_identity = json_identity(
-        (source, plan_identity, probe.identity, _config_identity(options))
+        (source, plan_identity, probe.identity, expected_config)
     )
     directory = tempfile.mkdtemp(prefix="smol-c-replay-")
     resource: CReplayResource | None = None
@@ -404,7 +403,7 @@ def build_c_replay(
             compiler_identity=probe.identity,
             target=probe.target,
             fast_math=options.fast_math,
-            config_identity=_config_identity(options),
+            config_identity=expected_config,
             artifact_identity=artifact_identity,
             artifact_path=str(library_path),
             artifact_dir=directory,

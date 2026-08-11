@@ -12,7 +12,7 @@ import numpy as np
 
 from backends.backend import DeviceLike
 from core import Tensor
-from execution import InputBindingMode, prepare_program_set
+from execution import prepare_program_set
 from observability import progress, stage
 from schedule import KernelLimits
 
@@ -26,8 +26,7 @@ from ._runner_core import (
     _clear_unprepared,
     _constant_bindings,
     _cuda_tensor,
-    _GraphSpec,  # noqa: F401 - preserve the legacy module path
-    _node_name,  # noqa: F401 - preserve the legacy module path
+    _graph_binding_diagnostics,
     _ordered_stable_bindings,
     _owned_stream_scope,
     _parameter_array,
@@ -80,7 +79,7 @@ class GPT2Runner:
         self.dtype = _model_dtype(model.dtype)
         self.max_complexity = max_complexity
         self.replay = replay
-        self.device = cast(DeviceLike, device)
+        self.device = device
         self.runtime = runtime
         self.backend = backend
         self._owns_runtime = False
@@ -157,10 +156,10 @@ class GPT2Runner:
                     self.runtime = TorchCudaExecutionRuntime(error_checks=error_checks)
                     self._owns_runtime = True
                 self._torch = getattr(self.runtime, "_torch", None)
-                self._validate_backend_runtime()
-                self._initialize_gpu_storage(cache_shape)
 
             self._validate_backend_runtime()
+            if self.device == "gpu":
+                self._initialize_gpu_storage(cache_shape)
             with stage("gpt2.runner.compile", graphs=3):
                 self._compile_graphs(built)
         except Exception:
@@ -270,10 +269,6 @@ class GPT2Runner:
     def position(self) -> int:
         return self._position
 
-    @property
-    def block_parameter_names(self) -> tuple[str, ...]:
-        return self._block_parameter_names
-
     def _block_executable_for_layer(self, layer: int) -> GraphExecutable:
         executables = self.block_executables
         if not executables:
@@ -299,46 +294,7 @@ class GPT2Runner:
         """Small immutable-at-call-time snapshot for runner evidence."""
 
         def snapshot(executable: GraphExecutable) -> dict[str, object]:
-            replay = executable.executable
-            resource = getattr(replay, "_replay_resource", None)
-            staging = getattr(resource, "input_staging", ()) if resource is not None else ()
-            input_bytes = tuple(
-                int(
-                    np.prod(
-                        tuple(schedule_buffer.node.spec.shape),
-                        dtype=np.int64,
-                    )
-                    * np.dtype(schedule_buffer.node.spec.dtype).itemsize
-                )
-                for ref in executable.plan.inputs
-                for schedule_buffer in (
-                    executable.schedule.buffers[ref.logical_buffer_id],
-                )
-            )
-            modes = executable.plan.input_binding_modes
-            staged_count = sum(mode is InputBindingMode.STAGED for mode in modes)
-            stable_count = sum(mode is InputBindingMode.STABLE for mode in modes)
-            staged_bytes = sum(
-                nbytes for nbytes, mode in zip(input_bytes, modes, strict=True)
-                if mode is InputBindingMode.STAGED
-            )
-            stable_bytes = sum(
-                nbytes for nbytes, mode in zip(input_bytes, modes, strict=True)
-                if mode is InputBindingMode.STABLE
-            )
-            binding = getattr(resource, "binding_diagnostics", None)
-            if isinstance(binding, dict):
-                staged_count = int(binding.get("staged_input_count", staged_count))
-                staged_bytes = int(binding.get("staged_input_bytes", staged_bytes))
-                stable_count = int(binding.get("stable_input_count", stable_count))
-                stable_bytes = int(binding.get("stable_input_bytes", stable_bytes))
-            replay_staging_bytes = (
-                int(resource.replay_staging_bytes)
-                if resource is not None and hasattr(resource, "replay_staging_bytes")
-                else sum(int(getattr(item, "nbytes", 0)) for item in staging)
-                if resource is not None
-                else 0
-            )
+            bindings = _graph_binding_diagnostics(executable)
             resources = tuple(
                 getattr(bundle, "resource", None) for bundle in executable.compiled
             )
@@ -356,17 +312,7 @@ class GPT2Runner:
                     source = str(getattr(item, "source", ""))
                     if "tl.arange" in source:
                         vector_reduction_count += 1
-            return {
-                "replay_enabled": replay.replay_enabled,
-                "replay_reason": replay.replay_reason,
-                "input_binding_modes": tuple(mode.name for mode in modes),
-                "staged_input_count": staged_count,
-                "staged_input_bytes": staged_bytes,
-                "stable_input_count": stable_count,
-                "stable_input_bytes": stable_bytes,
-                "direct_input_count": stable_count,
-                "direct_input_bytes": stable_bytes,
-                "replay_staging_bytes": replay_staging_bytes,
+            bindings.update({
                 "generated_kernel_count": len(resources),
                 "reduction_kernel_count": reduction_count,
                 "vector_reduction_kernel_count": vector_reduction_count,
@@ -382,7 +328,8 @@ class GPT2Runner:
                     }
                     for item in resources
                 ),
-            }
+            })
+            return bindings
 
         graphs: dict[str, object] = {}
         embed = snapshot(self.embed_executable) if self.embed_executable is not None else None
@@ -517,7 +464,8 @@ class GPT2Runner:
         )
         self._block_cache_nodes = (key_cache.node, value_cache.node)
         layer_parameters: list[dict[str, np.ndarray]] = []
-        for index, layer in enumerate(configured_layers(self.model)):
+        for index, child in enumerate(self.model.transformer.h):
+            layer = cast(Block, child)
             current = tuple(layer.named_parameters())
             if tuple(name for name, _ in current) != self._block_parameter_names:
                 raise ValueError("GPT-2 layer parameter names do not match the block template")
@@ -735,8 +683,8 @@ class GPT2Runner:
             with _owned_stream_scope(self.runtime):
                 for cache in (*self.key_cache, *self.value_cache):
                     _cuda_tensor(cache, "cache").zero_()
-                _cuda_tensor(cast(object, self._token_buffer), "token").zero_()
-                _cuda_tensor(cast(object, self._position_buffer), "position").zero_()
+                _cuda_tensor(self._token_buffer, "token").zero_()
+                _cuda_tensor(self._position_buffer, "position").zero_()
             self._position = 0
             return
         for cache in (*self.key_cache, *self.value_cache):
@@ -773,6 +721,38 @@ class GPT2Runner:
             )
         return np.ascontiguousarray(values, dtype=np.int64)
 
+    def _commit_cpu_rows(self, rows: Sequence[tuple[np.ndarray, np.ndarray]]) -> None:
+        for cache, (key, _value) in zip(self.key_cache, rows, strict=True):
+            cache[:, :, self._position : self._position + 1, :] = key
+        for cache, (_key, value) in zip(self.value_cache, rows, strict=True):
+            cache[:, :, self._position : self._position + 1, :] = value
+        self._position += 1
+
+    def _commit_gpu_rows(self, logits: object) -> np.ndarray:
+        """Commit staged cache rows after a successful head run, then copy logits."""
+        with _owned_stream_scope(self.runtime):
+            for index, (cache, row) in enumerate(
+                zip(self.key_cache, self._transaction_rows, strict=True)
+            ):
+                _cuda_tensor(cache, "key cache")[
+                    :, :, self._position : self._position + 1, :
+                ].copy_(_cuda_tensor(row[0], "transaction key"), non_blocking=True)
+                _cuda_tensor(self.value_cache[index], "value cache")[
+                    :, :, self._position : self._position + 1, :
+                ].copy_(_cuda_tensor(row[1], "transaction value"), non_blocking=True)
+        synchronize = getattr(self.runtime, "synchronize", None)
+        if callable(synchronize):
+            synchronize()
+        tensor = _cuda_tensor(logits, "logits")
+        detached = (
+            tensor.detach() if callable(getattr(tensor, "detach", None)) else tensor
+        )
+        result = np.array(
+            detached.cpu().numpy(), dtype=self.dtype, copy=True, order="C"
+        )
+        self._position += 1
+        return result
+
     def profile_step(self, token_id: int | np.ndarray) -> ProfiledStep:
         """Profile one ordinary token step without changing generation state semantics.
 
@@ -784,326 +764,186 @@ class GPT2Runner:
         if token.shape == ():
             token = token.reshape(1)
         values = self._preflight_tokens(token)
-        return self._profile_step_validated(int(values[0]))
+        logits, profiles = self._execute_step(int(values[0]), profile=True)
+        return ProfiledStep(logits, profiles)
 
-    def _profile_step_validated(self, token: int) -> ProfiledStep:
-        if getattr(self, "device", "cpu") == "gpu":
-            return self._profile_step_gpu(token)
-        if self._position >= self.config.context_length:
-            raise ValueError("GPT-2 context length is exhausted")
+    def _execute_step_cpu(
+        self, token: int, *, profile: bool
+    ) -> tuple[np.ndarray, tuple[GraphProfile, ...]]:
         assert self.embed_executable is not None
         assert self.block_executables is not None
         assert self.head_executable is not None
         token_array = np.asarray([token], dtype=np.int64)
         position = np.asarray([self._position], dtype=np.int64)
-        profiles: list[GraphProfile] = []
-        embed_outputs, profile = self.embed_executable.run_profiled(
-            {
-                "token_ids": token_array,
-                "position": position,
-                "transformer.wte.weight": self._parameter_arrays["wte"],
-                "transformer.wpe.weight": self._parameter_arrays["wpe"],
-            }
-        )
-        profiles.append(GraphProfile("embed", profile))
+        profiles: list[GraphProfile] | None = [] if profile else None
+        bindings = {
+            "token_ids": token_array,
+            "position": position,
+            "transformer.wte.weight": self._parameter_arrays["wte"],
+            "transformer.wpe.weight": self._parameter_arrays["wpe"],
+        }
+        if profile:
+            embed_outputs, result = self.embed_executable.run_profiled(bindings)
+            assert profiles is not None
+            profiles.append(GraphProfile("embed", result))
+        else:
+            embed_outputs = self.embed_executable.run(bindings)
         hidden = embed_outputs[0]
-        expected_row_shape = (
-            1, self.config.num_heads, 1, self.config.embd_size // self.config.num_heads
-        )
-        new_rows: list[tuple[np.ndarray, np.ndarray]] = []
-        for layer, parameters in enumerate(self._layer_parameters):
-            outputs, profile = self._block_executable_for_layer(layer).run_profiled(
-                {
-                    "hidden": hidden,
-                    "position": position,
-                    "key_cache": self.key_cache[layer],
-                    "value_cache": self.value_cache[layer],
-                    **parameters,
-                }
-            )
-            profiles.append(GraphProfile(f"block_{layer}", profile))
-            hidden = outputs[0]
-            key_row = np.asarray(outputs[1])
-            value_row = np.asarray(outputs[2])
-            if key_row.shape != expected_row_shape or value_row.shape != expected_row_shape:
-                raise ValueError(f"block {layer} returned a K/V row with the wrong shape")
-            new_rows.append(
-                (
-                    np.array(key_row, dtype=self.dtype, copy=True, order="C"),
-                    np.array(value_row, dtype=self.dtype, copy=True, order="C"),
-                )
-            )
-        logits_output, profile = self.head_executable.run_profiled(
-            {
-                "hidden": hidden,
-                "transformer.ln_f.weight": self._parameter_arrays["ln_f.weight"],
-                "transformer.ln_f.bias": self._parameter_arrays["ln_f.bias"],
-                "lm_head.weight": self._parameter_arrays["lm_head"],
-            }
-        )
-        profiles.append(GraphProfile("head", profile))
-        logits_array = np.asarray(logits_output[0])
-        if logits_array.shape != (1, self.config.vocab_size):
-            raise ValueError("GPT-2 head returned logits with the wrong shape")
-        logits = np.array(logits_array, dtype=self.dtype, copy=True, order="C")
-        for cache, (key, _value) in zip(self.key_cache, new_rows, strict=True):
-            cache[:, :, self._position : self._position + 1, :] = key
-        for cache, (_key, value) in zip(self.value_cache, new_rows, strict=True):
-            cache[:, :, self._position : self._position + 1, :] = value
-        self._position += 1
-        return ProfiledStep(logits, tuple(profiles))
-
-    def _profile_step_gpu(self, token: int) -> ProfiledStep:
-        if self._position >= self.config.context_length:
-            raise ValueError("GPT-2 context length is exhausted")
-        assert self.embed_executable is not None
-        assert self.block_executables is not None
-        assert self.head_executable is not None
-        assert self._token_buffer is not None and self._position_buffer is not None
-        profiles: list[GraphProfile] = []
-        with _owned_stream_scope(self.runtime):
-            _cuda_tensor(self._token_buffer, "token").fill_(int(token))
-            _cuda_tensor(self._position_buffer, "position").fill_(int(self._position))
-
-        embed_outputs, profile = self.embed_executable.run_profiled(
-            {
-                "token_ids": self._token_buffer,
-                "position": self._position_buffer,
-                "transformer.wte.weight": self._parameter_buffers["wte"],
-                "transformer.wpe.weight": self._parameter_buffers["wpe"],
-            }
-        )
-        profiles.append(GraphProfile("embed", profile))
-        hidden = embed_outputs[0]
-        expected_row_shape = (
-            1, self.config.num_heads, 1, self.config.embd_size // self.config.num_heads
-        )
-        for layer, parameters in enumerate(self._layer_parameter_bindings):
-            outputs, profile = self._block_executable_for_layer(layer).run_profiled(
-                {
-                    "hidden": hidden,
-                    "position": self._position_buffer,
-                    "key_cache": self.key_cache[layer],
-                    "value_cache": self.value_cache[layer],
-                    **parameters,
-                }
-            )
-            profiles.append(GraphProfile(f"block_{layer}", profile))
-            hidden = outputs[0]
-            key_row, value_row = outputs[1], outputs[2]
-            if (
-                key_row.shape != expected_row_shape
-                or value_row.shape != expected_row_shape
-                or key_row.dtype != self.dtype
-                or value_row.dtype != self.dtype
-                or key_row.device != "gpu"
-                or value_row.device != "gpu"
-            ):
-                raise ValueError(f"block {layer} returned a K/V row with the wrong shape")
-            row_key, row_value = self._transaction_rows[layer]
-            with _owned_stream_scope(self.runtime):
-                _cuda_tensor(row_key, "transaction key").copy_(
-                    _cuda_tensor(key_row, "key row"), non_blocking=True
-                )
-                _cuda_tensor(row_value, "transaction value").copy_(
-                    _cuda_tensor(value_row, "value row"), non_blocking=True
-                )
-
-        logits_buffer, profile = self.head_executable.run_profiled(
-            {
-                "hidden": hidden,
-                "transformer.ln_f.weight": self._parameter_buffers["ln_f.weight"],
-                "transformer.ln_f.bias": self._parameter_buffers["ln_f.bias"],
-                "lm_head.weight": self._parameter_buffers["lm_head"],
-            }
-        )
-        profiles.append(GraphProfile("head", profile))
-        output = logits_buffer[0]
-        if (
-            output.shape != (1, self.config.vocab_size)
-            or output.dtype != self.dtype
-            or output.device != "gpu"
-        ):
-            raise ValueError("GPT-2 head returned logits with the wrong shape")
-        with _owned_stream_scope(self.runtime):
-            for index, (cache, row_value) in enumerate(
-                zip(self.key_cache, self._transaction_rows, strict=True)
-            ):
-                _cuda_tensor(cache, "key cache")[:, :, self._position : self._position + 1, :].copy_(
-                    _cuda_tensor(row_value[0], "transaction key"), non_blocking=True
-                )
-                _cuda_tensor(self.value_cache[index], "value cache")[:, :, self._position : self._position + 1, :].copy_(
-                    _cuda_tensor(row_value[1], "transaction value"), non_blocking=True
-                )
-        synchronize = getattr(self.runtime, "synchronize", None)
-        if callable(synchronize):
-            synchronize()
-        logits_tensor = _cuda_tensor(output, "logits")
-        detached = logits_tensor.detach() if callable(getattr(logits_tensor, "detach", None)) else logits_tensor
-        logits = np.array(detached.cpu().numpy(), dtype=self.dtype, copy=True, order="C")
-        self._position += 1
-        return ProfiledStep(logits, tuple(profiles))
-
-    def _step_gpu(self, token: int) -> np.ndarray:
-        if self._position >= self.config.context_length:
-            raise ValueError("GPT-2 context length is exhausted")
-        assert self.embed_executable is not None
-        assert self.block_executables is not None
-        assert self.head_executable is not None
-        assert self._token_buffer is not None and self._position_buffer is not None
-        with _owned_stream_scope(self.runtime):
-            _cuda_tensor(self._token_buffer, "token").fill_(int(token))
-            _cuda_tensor(self._position_buffer, "position").fill_(int(self._position))
-
-        hidden = self.embed_executable.run(
-            {
-                "token_ids": self._token_buffer,
-                "position": self._position_buffer,
-                "transformer.wte.weight": self._parameter_buffers["wte"],
-                "transformer.wpe.weight": self._parameter_buffers["wpe"],
-            }
-        )[0]
-        expected_row_shape = (
-            1, self.config.num_heads, 1, self.config.embd_size // self.config.num_heads
-        )
-        for layer, parameters in enumerate(self._layer_parameter_bindings):
-            bindings: dict[str, object] = {
-                "hidden": hidden,
-                "position": self._position_buffer,
-                "key_cache": self.key_cache[layer],
-                "value_cache": self.value_cache[layer],
-            }
-            bindings.update(parameters)
-            outputs = self._block_executable_for_layer(layer).run(bindings)
-            hidden = outputs[0]
-            key_row, value_row = outputs[1], outputs[2]
-            if not hasattr(key_row, "shape") or not hasattr(value_row, "shape"):
-                raise TypeError("GPU block outputs must be TorchCudaBuffer adapters")
-            if (
-                key_row.shape != expected_row_shape
-                or value_row.shape != expected_row_shape
-                or key_row.dtype != self.dtype
-                or value_row.dtype != self.dtype
-                or key_row.device != "gpu"
-                or value_row.device != "gpu"
-            ):
-                raise ValueError(f"block {layer} returned a K/V row with the wrong shape")
-            row_key, row_value = self._transaction_rows[layer]
-            with _owned_stream_scope(self.runtime):
-                _cuda_tensor(row_key, "transaction key").copy_(
-                    _cuda_tensor(key_row, "key row"), non_blocking=True
-                )
-                _cuda_tensor(row_value, "transaction value").copy_(
-                    _cuda_tensor(value_row, "value row"), non_blocking=True
-                )
-
-        logits_buffer = self.head_executable.run(
-            {
-                "hidden": hidden,
-                "transformer.ln_f.weight": self._parameter_buffers["ln_f.weight"],
-                "transformer.ln_f.bias": self._parameter_buffers["ln_f.bias"],
-                "lm_head.weight": self._parameter_buffers["lm_head"],
-            }
-        )[0]
-        if (
-            getattr(logits_buffer, "shape", None) != (1, self.config.vocab_size)
-            or getattr(logits_buffer, "dtype", None) != self.dtype
-            or getattr(logits_buffer, "device", None) != "gpu"
-        ):
-            raise ValueError("GPT-2 head returned logits with the wrong shape")
-
-        # Commit only after the head has succeeded.  All copies remain on the
-        # runtime's stream; the only host transfer in a GPU step is logits.
-        with _owned_stream_scope(self.runtime):
-            for index, (cache, row_value) in enumerate(
-                zip(self.key_cache, self._transaction_rows, strict=True)
-            ):
-                _cuda_tensor(cache, "key cache")[:, :, self._position : self._position + 1, :].copy_(
-                    _cuda_tensor(row_value[0], "transaction key"), non_blocking=True
-                )
-                _cuda_tensor(self.value_cache[index], "value cache")[:, :, self._position : self._position + 1, :].copy_(
-                    _cuda_tensor(row_value[1], "transaction value"), non_blocking=True
-                )
-        synchronize = getattr(self.runtime, "synchronize", None)
-        if callable(synchronize):
-            synchronize()
-        logits_tensor = _cuda_tensor(logits_buffer, "logits")
-        detached = logits_tensor.detach() if callable(getattr(logits_tensor, "detach", None)) else logits_tensor
-        host = detached.cpu().numpy()
-        logits = np.array(host, dtype=self.dtype, copy=True, order="C")
-        self._position += 1
-        return logits
-
-    def _step_validated(self, token: int) -> np.ndarray:
-        """Execute one token already covered by a complete preflight."""
-        if getattr(self, "device", "cpu") == "gpu":
-            return self._step_gpu(token)
-        if self._position >= self.config.context_length:
-            raise ValueError("GPT-2 context length is exhausted")
-        token_array = np.asarray([token], dtype=np.int64)
-        position = np.asarray([self._position], dtype=np.int64)
-        assert self.embed_executable is not None
-        assert self.block_executables is not None
-        assert self.head_executable is not None
         expected_row_shape = (
             1,
             self.config.num_heads,
             1,
             self.config.embd_size // self.config.num_heads,
         )
-        hidden = self.embed_executable.run(
-            {
-                "token_ids": token_array,
-                "position": position,
-                "transformer.wte.weight": self._parameter_arrays["wte"],
-                "transformer.wpe.weight": self._parameter_arrays["wpe"],
-            }
-        )[0]
         new_rows: list[tuple[np.ndarray, np.ndarray]] = []
         for layer, parameters in enumerate(self._layer_parameters):
-            bindings: dict[str, object] = {
+            executable = self._block_executable_for_layer(layer)
+            bindings = {
                 "hidden": hidden,
                 "position": position,
                 "key_cache": self.key_cache[layer],
                 "value_cache": self.value_cache[layer],
+                **parameters,
             }
-            bindings.update(parameters)
-            outputs = self._block_executable_for_layer(layer).run(bindings)
+            if profile:
+                outputs, result = executable.run_profiled(bindings)
+                assert profiles is not None
+                profiles.append(GraphProfile(f"block_{layer}", result))
+            else:
+                outputs = executable.run(bindings)
             hidden = outputs[0]
             key_row = np.asarray(outputs[1])
             value_row = np.asarray(outputs[2])
-            if key_row.shape != expected_row_shape or value_row.shape != expected_row_shape:
-                raise ValueError(f"block {layer} returned a K/V row with the wrong shape")
+            if (
+                key_row.shape != expected_row_shape
+                or value_row.shape != expected_row_shape
+            ):
+                raise ValueError(
+                    f"block {layer} returned a K/V row with the wrong shape"
+                )
             new_rows.append(
                 (
                     np.array(key_row, dtype=self.dtype, copy=True, order="C"),
                     np.array(value_row, dtype=self.dtype, copy=True, order="C"),
                 )
             )
-        logits_array = np.asarray(
-            self.head_executable.run(
-                {
-                    "hidden": hidden,
-                    "transformer.ln_f.weight": self._parameter_arrays["ln_f.weight"],
-                    "transformer.ln_f.bias": self._parameter_arrays["ln_f.bias"],
-                    "lm_head.weight": self._parameter_arrays["lm_head"],
-                }
-            )[0]
-        )
+        bindings = {
+            "hidden": hidden,
+            "transformer.ln_f.weight": self._parameter_arrays["ln_f.weight"],
+            "transformer.ln_f.bias": self._parameter_arrays["ln_f.bias"],
+            "lm_head.weight": self._parameter_arrays["lm_head"],
+        }
+        if profile:
+            logits_output, result = self.head_executable.run_profiled(bindings)
+            assert profiles is not None
+            profiles.append(GraphProfile("head", result))
+        else:
+            logits_output = self.head_executable.run(bindings)
+        logits_array = np.asarray(logits_output[0])
         if logits_array.shape != (1, self.config.vocab_size):
             raise ValueError("GPT-2 head returned logits with the wrong shape")
-        logits = np.array(
-            logits_array,
-            dtype=self.dtype,
-            copy=True,
-            order="C",
+        logits = np.array(logits_array, dtype=self.dtype, copy=True, order="C")
+        self._commit_cpu_rows(new_rows)
+        return logits, () if profiles is None else tuple(profiles)
+
+    def _execute_step_gpu(
+        self, token: int, *, profile: bool
+    ) -> tuple[np.ndarray, tuple[GraphProfile, ...]]:
+        assert self.embed_executable is not None
+        assert self.block_executables is not None
+        assert self.head_executable is not None
+        assert self._token_buffer is not None and self._position_buffer is not None
+        profiles: list[GraphProfile] | None = [] if profile else None
+        with _owned_stream_scope(self.runtime):
+            _cuda_tensor(self._token_buffer, "token").fill_(int(token))
+            _cuda_tensor(self._position_buffer, "position").fill_(int(self._position))
+
+        bindings = {
+            "token_ids": self._token_buffer,
+            "position": self._position_buffer,
+            "transformer.wte.weight": self._parameter_buffers["wte"],
+            "transformer.wpe.weight": self._parameter_buffers["wpe"],
+        }
+        if profile:
+            embed_outputs, result = self.embed_executable.run_profiled(bindings)
+            assert profiles is not None
+            profiles.append(GraphProfile("embed", result))
+        else:
+            embed_outputs = self.embed_executable.run(bindings)
+        hidden = embed_outputs[0]
+        expected_row_shape = (
+            1,
+            self.config.num_heads,
+            1,
+            self.config.embd_size // self.config.num_heads,
         )
-        for cache, (key, _value) in zip(self.key_cache, new_rows, strict=True):
-            cache[:, :, self._position : self._position + 1, :] = key
-        for cache, (_key, value) in zip(self.value_cache, new_rows, strict=True):
-            cache[:, :, self._position : self._position + 1, :] = value
-        self._position += 1
-        return logits
+        for layer, parameters in enumerate(self._layer_parameter_bindings):
+            executable = self._block_executable_for_layer(layer)
+            bindings = {
+                "hidden": hidden,
+                "position": self._position_buffer,
+                "key_cache": self.key_cache[layer],
+                "value_cache": self.value_cache[layer],
+                **parameters,
+            }
+            if profile:
+                outputs, result = executable.run_profiled(bindings)
+                assert profiles is not None
+                profiles.append(GraphProfile(f"block_{layer}", result))
+            else:
+                outputs = executable.run(bindings)
+            hidden = outputs[0]
+            key_row, value_row = outputs[1], outputs[2]
+            if (
+                getattr(key_row, "shape", None) != expected_row_shape
+                or getattr(value_row, "shape", None) != expected_row_shape
+                or getattr(key_row, "dtype", None) != self.dtype
+                or getattr(value_row, "dtype", None) != self.dtype
+                or getattr(key_row, "device", None) != "gpu"
+                or getattr(value_row, "device", None) != "gpu"
+            ):
+                raise ValueError(
+                    f"block {layer} returned a K/V row with the wrong shape"
+                )
+            row_key, row_value = self._transaction_rows[layer]
+            with _owned_stream_scope(self.runtime):
+                _cuda_tensor(row_key, "transaction key").copy_(
+                    _cuda_tensor(key_row, "key row"), non_blocking=True
+                )
+                _cuda_tensor(row_value, "transaction value").copy_(
+                    _cuda_tensor(value_row, "value row"), non_blocking=True
+                )
+
+        bindings = {
+            "hidden": hidden,
+            "transformer.ln_f.weight": self._parameter_buffers["ln_f.weight"],
+            "transformer.ln_f.bias": self._parameter_buffers["ln_f.bias"],
+            "lm_head.weight": self._parameter_buffers["lm_head"],
+        }
+        if profile:
+            logits_outputs, result = self.head_executable.run_profiled(bindings)
+            assert profiles is not None
+            profiles.append(GraphProfile("head", result))
+        else:
+            logits_outputs = self.head_executable.run(bindings)
+        output = logits_outputs[0]
+        if (
+            getattr(output, "shape", None) != (1, self.config.vocab_size)
+            or getattr(output, "dtype", None) != self.dtype
+            or getattr(output, "device", None) != "gpu"
+        ):
+            raise ValueError("GPT-2 head returned logits with the wrong shape")
+        logits = self._commit_gpu_rows(output)
+        return logits, () if profiles is None else tuple(profiles)
+
+    def _execute_step(
+        self, token: int, *, profile: bool
+    ) -> tuple[np.ndarray, tuple[GraphProfile, ...]]:
+        if self._position >= self.config.context_length:
+            raise ValueError("GPT-2 context length is exhausted")
+        if getattr(self, "device", "cpu") == "gpu":
+            return self._execute_step_gpu(token, profile=profile)
+        return self._execute_step_cpu(token, profile=profile)
 
     def step(self, token_id: int | np.ndarray) -> np.ndarray:
         self._check_open()
@@ -1111,13 +951,13 @@ class GPT2Runner:
         if token.shape == ():
             token = token.reshape(1)
         values = self._preflight_tokens(token)
-        return self._step_validated(int(values[0]))
+        return self._execute_step(int(values[0]), profile=False)[0]
 
     def _prefill_validated(self, values: np.ndarray) -> np.ndarray:
         logits: np.ndarray | None = None
         total = len(values)
         for index, token in enumerate(values, start=1):
-            logits = self._step_validated(int(token))
+            logits = self._execute_step(int(token), profile=False)[0]
             progress("gpt2.generation.prefill", index, total)
         assert logits is not None
         return logits
@@ -1226,11 +1066,6 @@ class GPT2Runner:
 
     def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
         self.close()
-
-
-def configured_layers(model: GPT) -> tuple[Block, ...]:
-    return tuple(cast(Block, layer) for layer in model.transformer.h)
-
 
 __all__ = [
     "GPT2Runner",

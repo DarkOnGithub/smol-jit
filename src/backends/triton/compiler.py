@@ -27,6 +27,8 @@ from backends._shared import IDENTITY as _IDENTITY
 from backends._shared import SYMBOL as _SYMBOL
 from backends._shared import json_identity as _json_identity
 
+from .render import RenderedTritonKernel, TritonLoweringDiagnostic
+from .render import TritonBufferMetadata as RenderBufferMetadata
 from .render import TritonCapabilityError as RenderTritonCapabilityError
 from .render import render_triton_kernel as _render_triton_kernel
 
@@ -78,14 +80,6 @@ class TritonResourceError(TritonBackendError):
     """A Triton resource is closed, malformed, or has the wrong ABI."""
 
 
-# These names are useful to clients which use the same terminology as the C
-# backend.  They remain aliases, rather than a second exception hierarchy.
-TritonCompilerError = TritonCompilationError
-TritonVersionCapabilityError = TritonVersionError
-TritonAvailabilityError = TritonCapabilityError
-TritonResourceValidationError = TritonResourceError
-
-
 @dataclass(frozen=True, slots=True)
 class TritonOptions:
     """Small, immutable policy surface for the initial Triton backend."""
@@ -123,10 +117,6 @@ class TritonRuntimeIdentity:
         return _json_identity(self)
 
 
-# Shorter spelling retained as part of the public compiler API.
-TritonIdentity = TritonRuntimeIdentity
-
-
 @dataclass(frozen=True, slots=True)
 class TritonConfigSpec:
     """One of the deliberately bounded, immutable launch configurations."""
@@ -161,7 +151,6 @@ _CONFIGS = (
     TritonConfigSpec((), 4, 2, 1),
     TritonConfigSpec((), 8, 3, 1),
 )
-TRITON_CONFIG_CHOICES = _CONFIGS
 
 
 @dataclass(frozen=True, slots=True)
@@ -367,12 +356,6 @@ def select_triton_config(
     return _CONFIGS[1]
 
 
-def _field(record: object, name: str, default: object = None) -> object:
-    if isinstance(record, Mapping):
-        return record.get(name, default)
-    return getattr(record, name, default)
-
-
 def _render(kernel: object, options: TritonOptions) -> object:
     """Compiler seam around the in-repository renderer."""
     try:
@@ -386,23 +369,11 @@ def render_triton_kernel(kernel: object, options: TritonOptions | None = None) -
     return _render(kernel, TritonOptions() if options is None else options)
 
 
-def _metadata(value: object, fallback_id: int) -> TritonBufferMetadata:
-    if isinstance(value, TritonBufferMetadata):
-        return value
-    buffer_id = _field(value, "buffer_id", fallback_id)
-    dtype = _field(value, "dtype", None)
-    shape_value = _field(value, "shape", None)
-    shape = None if shape_value is None else cast(tuple[int, ...], shape_value)
-    extent = _field(value, "extent", None)
-    nbytes = _field(value, "nbytes", None)
-    storage_dtype = _field(value, "storage_dtype", _field(value, "storage", None))
+def _metadata(value: RenderBufferMetadata) -> TritonBufferMetadata:
     return TritonBufferMetadata(
-        cast(int, buffer_id),
-        cast(np.dtype | None, dtype),
-        shape,
-        cast(int | None, nbytes),
-        cast(np.dtype | None, storage_dtype),
-        cast(int | None, extent),
+        value.buffer_id,
+        value.dtype,
+        storage_extent=value.extent,
     )
 
 
@@ -611,69 +582,113 @@ class TritonKernelResource:
             object.__setattr__(self, "_tempdir", None)
 
 
-def _normalise_rendered(kernel: object, rendered: object, options: TritonOptions) -> dict[str, object]:
-    source = _field(rendered, "source", None)
-    symbol = _field(rendered, "symbol", None)
-    if not isinstance(source, str) or not source.strip() or not isinstance(symbol, str) or not _SYMBOL.fullmatch(symbol):
-        raise TritonCapabilityError("Triton renderer returned invalid source or symbol")
-    input_ids = tuple(getattr(kernel, "input_buffer_ids", ()))
-    output_ids = tuple(getattr(kernel, "output_buffer_ids", ()))
-    raw_inputs = tuple(cast(Sequence[object], _field(rendered, "input_buffers", ())))
-    raw_outputs = tuple(cast(Sequence[object], _field(rendered, "output_buffers", ())))
-    if len(raw_inputs) != len(input_ids) or len(raw_outputs) != len(output_ids):
-        raise TritonCapabilityError("Triton renderer buffer metadata count does not match the kernel")
-    inputs = tuple(_metadata(item, buffer_id) for item, buffer_id in zip(raw_inputs, input_ids))
-    outputs = tuple(_metadata(item, buffer_id) for item, buffer_id in zip(raw_outputs, output_ids))
-    if tuple(item.buffer_id for item in inputs) != input_ids or tuple(item.buffer_id for item in outputs) != output_ids:
-        raise TritonCapabilityError("Triton renderer buffer metadata is not in kernel order")
-    extents = tuple(cast(Sequence[int], _field(rendered, "program_extents", getattr(kernel, "program_extents", ()))))
-    rank = int(cast(int, _field(rendered, "program_rank", getattr(kernel, "program_rank", len(extents)))))
-    if len(extents) != rank or any(type(item) is not int or item <= 0 for item in extents):
-        raise TritonCapabilityError("Triton renderer returned invalid program extents")
-    lane_block = int(cast(int, _field(rendered, "lane_block", _field(rendered, "block_size", 128))))
-    grid = tuple(cast(Sequence[int], _field(rendered, "grid", extents if extents else (1,))))
-    if grid != (extents if extents else (1,)):
-        raise TritonCapabilityError("Triton renderer grid does not match program extents")
-    dot_selected = _field(rendered, "dot_selected", False)
-    if type(dot_selected) is not bool:
-        raise TritonCapabilityError("Triton renderer dot_selected must be a bool")
-    raw_reason = _field(rendered, "dot_reason", "fallback")
-    raw_diagnostic = _field(rendered, "diagnostics", _field(rendered, "diagnostic", ""))
-    if not isinstance(raw_reason, str):
-        raise TritonCapabilityError("Triton renderer dot diagnostics must be a stable string")
-    if not isinstance(raw_diagnostic, str):
-        diagnostic_reason = _field(raw_diagnostic, "dot_reason", raw_reason)
-        lowering = _field(raw_diagnostic, "lowering", "ordinary")
-        if not isinstance(diagnostic_reason, str) or not isinstance(lowering, str):
-            raise TritonCapabilityError("Triton renderer diagnostics must be stable strings")
-        raw_diagnostic = f"lowering={lowering}; dot={diagnostic_reason}"
-    if not isinstance(raw_diagnostic, str):
-        raise TritonCapabilityError("Triton renderer diagnostics must be stable strings")
-    dot_reason = raw_reason
-    diagnostic = raw_diagnostic
-    error_capable = _field(rendered, "error_capable", True)
-    if type(error_capable) is not bool:
-        raise TritonCapabilityError("Triton renderer error_capable must be a bool")
-    recognized = _field(rendered, "recognized_matmul", None)
-    if recognized is not None and not isinstance(recognized, str):
-        raise TritonCapabilityError("Triton renderer matmul metadata must be a stable string")
-    config = select_triton_config(extents, lane_block, tuple(item.dtype for item in (*inputs, *outputs) if item.dtype is not None), dot_selected=dot_selected and options.enable_dot)
-    return {
-        "source": source,
-        "symbol": symbol,
-        "inputs": inputs,
-        "outputs": outputs,
-        "program_extents": extents,
-        "program_rank": rank,
-        "lane_block": lane_block,
-        "grid": grid,
-        "dot_selected": bool(dot_selected and options.enable_dot),
-        "dot_reason": dot_reason if options.enable_dot else "dot-disabled-by-options",
-        "diagnostics": diagnostic,
-        "error_capability": error_capable,
-        "recognized_matmul": cast(str | None, recognized),
-        "config": config,
-    }
+def _normalise_rendered(
+    kernel: object, rendered: object, options: TritonOptions
+) -> tuple[
+    RenderedTritonKernel,
+    tuple[TritonBufferMetadata, ...],
+    tuple[TritonBufferMetadata, ...],
+    TritonConfigSpec,
+    bool,
+    str,
+]:
+    if type(rendered) is not RenderedTritonKernel:
+        raise TritonCapabilityError(
+            "Triton renderer returned a non-canonical rendered kernel"
+        )
+    checked = cast(RenderedTritonKernel, rendered)
+    extents = checked.program_extents
+    rank = getattr(kernel, "program_rank", None)
+    diagnostic = checked.diagnostic
+    typed_fields = (
+        (checked.source, str),
+        (checked.symbol, str),
+        (checked.input_buffers, tuple),
+        (checked.output_buffers, tuple),
+        (extents, tuple),
+        (checked.grid, tuple),
+        (checked.lane_block, int),
+        (checked.error_capable, bool),
+        (checked.dot_selected, bool),
+        (checked.dot_reason, str),
+        (diagnostic, TritonLoweringDiagnostic),
+        (checked.precision, str),
+    )
+    if (
+        any(type(value) is not expected for value, expected in typed_fields)
+        or not checked.source.strip()
+        or not _SYMBOL.fullmatch(checked.symbol)
+        or type(rank) is not int
+        or extents != getattr(kernel, "program_extents", None)
+        or len(extents) != rank
+        or any(type(extent) is not int or extent <= 0 for extent in extents)
+        or checked.grid != (extents or (1,))
+        or checked.lane_block <= 0
+        or type(diagnostic.dot_selected) is not bool
+        or type(diagnostic.dot_reason) is not str
+        or type(diagnostic.lowering) is not str
+        or diagnostic.dot_selected != checked.dot_selected
+        or diagnostic.dot_reason != checked.dot_reason
+        or checked.precision != options.precision
+        or (
+            checked.recognized_matmul is not None
+            and not isinstance(checked.recognized_matmul, str)
+        )
+    ):
+        raise TritonCapabilityError("Triton renderer returned invalid closed metadata")
+    if any(
+        type(item) is not RenderBufferMetadata
+        for item in (*checked.input_buffers, *checked.output_buffers)
+    ):
+        raise TritonCapabilityError(
+            "Triton renderer returned non-canonical buffer metadata"
+        )
+    if any(
+        type(item.buffer_id) is not int
+        or item.buffer_id < 0
+        or not isinstance(item.dtype, np.dtype)
+        or type(item.extent) is not int
+        or item.extent < 0
+        for item in (*checked.input_buffers, *checked.output_buffers)
+    ):
+        raise TritonCapabilityError("Triton renderer returned invalid buffer metadata")
+
+    try:
+        inputs = tuple(_metadata(item) for item in checked.input_buffers)
+        outputs = tuple(_metadata(item) for item in checked.output_buffers)
+    except (TypeError, ValueError) as error:
+        raise TritonCapabilityError(
+            "Triton renderer returned invalid buffer metadata"
+        ) from error
+    if (
+        tuple(item.buffer_id for item in inputs)
+        != tuple(getattr(kernel, "input_buffer_ids", ()))
+        or tuple(item.buffer_id for item in outputs)
+        != tuple(getattr(kernel, "output_buffer_ids", ()))
+    ):
+        raise TritonCapabilityError(
+            "Triton renderer buffer metadata is not in kernel order"
+        )
+
+    dot_selected = checked.dot_selected and options.enable_dot
+    config = select_triton_config(
+        extents,
+        checked.lane_block,
+        tuple(
+            item.dtype
+            for item in (*inputs, *outputs)
+            if item.dtype is not None
+        ),
+        dot_selected=dot_selected,
+    )
+    return (
+        checked,
+        inputs,
+        outputs,
+        config,
+        dot_selected,
+        checked.dot_reason if options.enable_dot else "dot-disabled-by-options",
+    )
 
 
 class TritonCompiler:
@@ -699,16 +714,16 @@ class TritonCompiler:
         validate = getattr(kernel, "validate", None)
         if not callable(validate):
             raise TypeError("kernel must provide LinearKernelIR.validate()")
-        validate()
-        rendered = _normalise_rendered(kernel, _render(kernel, self.options), self.options)
-        config = cast(TritonConfigSpec, rendered["config"])
+        rendered, inputs, outputs, config, dot_selected, dot_reason = (
+            _normalise_rendered(kernel, _render(kernel, self.options), self.options)
+        )
         identity_payload = {
             "abi": TRITON_ABI_VERSION,
             "kernel": cast(Any, kernel).render() if callable(getattr(kernel, "render", None)) else kernel,
-            "program_extents": rendered["program_extents"],
-            "inputs": rendered["inputs"],
-            "outputs": rendered["outputs"],
-            "source": _source_identity(cast(str, rendered["source"]), cast(str, rendered["symbol"])),
+            "program_extents": rendered.program_extents,
+            "inputs": inputs,
+            "outputs": outputs,
+            "source": _source_identity(rendered.source, rendered.symbol),
             "identity": self.identity,
             "options": self.options,
             "config": config,
@@ -720,7 +735,7 @@ class TritonCompiler:
         module: ModuleType | None = None
         resource: TritonKernelResource | None = None
         try:
-            source_path.write_text(cast(str, rendered["source"]), encoding="utf-8", newline="\n")
+            source_path.write_text(rendered.source, encoding="utf-8", newline="\n")
             spec = importlib.util.spec_from_file_location(module_name, source_path)
             if spec is None or spec.loader is None:
                 raise TritonCompilationError("could not create an import spec for generated Triton module")
@@ -743,10 +758,10 @@ class TritonCompiler:
                         sys.modules.pop(name, None)
                     else:
                         sys.modules[name] = cast(ModuleType, previous)
-            function = getattr(module, cast(str, rendered["symbol"]), None)
+            function = getattr(module, rendered.symbol, None)
             if not callable(function):
                 raise TritonCompilationError(
-                    f"generated Triton module does not export {rendered['symbol']}"
+                    f"generated Triton module does not export {rendered.symbol}"
                 )
             resource = TritonKernelResource(
                 triton_version=self.identity.triton_version,
@@ -754,15 +769,15 @@ class TritonCompiler:
                 cuda_version=self.identity.cuda_version,
                 device_name=self.identity.device_name,
                 compute_capability=self.identity.compute_capability,
-                input_buffers=cast(tuple[TritonBufferMetadata, ...], rendered["inputs"]),
-                output_buffers=cast(tuple[TritonBufferMetadata, ...], rendered["outputs"]),
-                program_extents=cast(tuple[int, ...], rendered["program_extents"]),
-                program_rank=cast(int, rendered["program_rank"]),
-                lane_block=cast(int, rendered["lane_block"]),
-                grid=cast(tuple[int, ...], rendered["grid"]),
-                symbol=cast(str, rendered["symbol"]),
-                source=cast(str, rendered["source"]),
-                source_identity=_source_identity(cast(str, rendered["source"]), cast(str, rendered["symbol"])),
+                input_buffers=inputs,
+                output_buffers=outputs,
+                program_extents=rendered.program_extents,
+                program_rank=len(rendered.program_extents),
+                lane_block=rendered.lane_block,
+                grid=rendered.grid,
+                symbol=rendered.symbol,
+                source=rendered.source,
+                source_identity=_source_identity(rendered.source, rendered.symbol),
                 artifact_identity=artifact_identity,
                 config_kwargs=config.kwargs,
                 num_warps=config.num_warps,
@@ -771,11 +786,11 @@ class TritonCompiler:
                 precision=self.options.precision,
                 enable_dot=self.options.enable_dot,
                 error_checks=self.options.error_checks,
-                dot_selected=cast(bool, rendered["dot_selected"]),
-                dot_reason=cast(str, rendered["dot_reason"]),
-                diagnostics=cast(str, rendered["diagnostics"]),
-                error_capability=cast(bool, rendered["error_capability"]),
-                recognized_matmul=cast(str | None, rendered["recognized_matmul"]),
+                dot_selected=dot_selected,
+                dot_reason=dot_reason,
+                diagnostics=rendered.diagnostics,
+                error_capability=rendered.error_capable,
+                recognized_matmul=rendered.recognized_matmul,
                 artifact_path=str(source_path),
                 artifact_dir=str(tempdir),
                 _module=module,
@@ -818,28 +833,22 @@ def compile_triton_kernel(
 __all__ = [
     "TARGET_DEVICE",
     "TRITON_ABI_VERSION",
-    "TRITON_CONFIG_CHOICES",
     "TRITON_MAX_VERSION",
     "TritonAPIError",
-    "TritonAvailabilityError",
     "TritonBackendError",
     "TritonBufferMetadata",
     "TritonCUDAError",
     "TritonCapabilityError",
     "TritonCompilationError",
     "TritonCompiler",
-    "TritonCompilerError",
     "TritonConfigSpec",
     "TritonDependencyError",
     "TritonDeviceError",
-    "TritonIdentity",
     "TritonKernelResource",
     "TritonMissingDependencyError",
     "TritonOptions",
     "TritonResourceError",
-    "TritonResourceValidationError",
     "TritonRuntimeIdentity",
-    "TritonVersionCapabilityError",
     "TritonVersionError",
     "compile_triton_kernel",
     "render_triton_kernel",

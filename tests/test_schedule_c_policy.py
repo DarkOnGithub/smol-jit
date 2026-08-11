@@ -143,7 +143,9 @@ def test_c_policy_rejects_reductions_and_arg_reductions(method) -> None:
 
 
 def test_c_policy_rejects_casts_and_integer_division_or_modulo() -> None:
-    cast_value = Tensor.input("c_policy_cast", (8,), dtype="float32").cast("int64")
+    cast_value = Tensor.input(
+        "c_policy_cast", (c_schedule.C_OPENMP_MIN_WORK,), dtype="float32"
+    ).cast("int64")
     assert not CSchedulePolicy().plan_axes(single_kernel(cast_value)).axes[0].parallel_candidate
 
     source = Tensor.input("c_policy_integer_ops", (8,), dtype="int64")

@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 from nn.models import Qwen35Config
-from nn.models.qwen import QWEN_RECURRENT_STATE_DTYPE, QWEN_SUPPORTED_EXECUTION_DTYPES
 
 FIXTURE = Path(__file__).parent / "fixtures" / "qwen35_0.8b_config.json"
 ENGINE_CONFIG = FIXTURE.parents[2] / "src" / "nn" / "models" / "qwen.py"
@@ -77,35 +76,13 @@ def test_live_qwen35_0_8b_contract_and_state_shapes() -> None:
     assert config.intermediate_size == 3584
     assert config.vocab_size == 248320
     assert config.max_position_embeddings == 262144
-    assert config.context_length == config.max_context == config.semantic_max_context == 262144
     assert config.rotary_dim == 64
     assert config.rms_norm_eps == 1e-6
-    assert config.torch_dtype == "bfloat16"
-    assert config.dtype == "bfloat16"
-    assert config.attention_dropout == 0
-    assert config.attn_output_gate is True
-    assert config.full_attention_interval == 4
-    assert config.mlp_only_layers == ()
-    assert not hasattr(config, "mamba_ssm_dtype")
-    assert not hasattr(config, "mamba_dtype")
-    assert config.mrope_interleaved is True
-    assert config.mrope_section == (11, 11, 10)
-    assert config.mtp_num_hidden_layers == 1
-    assert config.mtp_use_dedicated_embeddings is False
-    assert config.mtp_metadata_keys == (
-        "mtp_num_hidden_layers",
-        "mtp_use_dedicated_embeddings",
-    )
     assert config.tie_word_embeddings is True
-    assert config.use_cache is True
-    assert config.eos_token_id == 248044
-    assert config.initializer_range == 0.02
-    assert config.transformers_version == "4.57.0.dev0"
 
-    assert config.full_attention_kv_shape == (1, 2, 262144, 256)
     assert config.full_attention_kv_shape_for(32) == (1, 2, 32, 256)
-    assert config.delta_state_shape == (1, 16, 128, 128)
-    assert config.conv_history_shape == (1, 6144, 3)
+    assert config.delta_state_shape_for() == (1, 16, 128, 128)
+    assert config.conv_history_shape_for() == (1, 6144, 3)
 
     with pytest.raises(ValueError, match="cache_capacity"):
         config.full_attention_kv_shape_for(262145)
@@ -131,19 +108,15 @@ def test_unmodified_checked_live_config_object_parses_directly() -> None:
     assert "num_nextn_predict_layers" not in raw["text_config"]
     assert "mamba_dtype" not in raw["text_config"]
     assert config.rotary_dim == 64
-    assert config.mrope_section == (11, 11, 10)
-    section = config.mrope_section
-    assert section is not None
-    assert 2 * sum(section) == config.rotary_dim
 
 
 def test_tiny_config_parses_aliases_and_normalizes_layers(tmp_path: Path) -> None:
     values = _tiny_config_dict()
-    config = Qwen35Config.from_hf_config(values)
+    config = Qwen35Config.from_dict(values)
 
     assert isinstance(config.layer_types, tuple)
-    assert config.delta_state_shape == (1, 4, 4, 6)
-    assert config.conv_history_shape == (1, 40, 2)
+    assert config.delta_state_shape_for() == (1, 4, 4, 6)
+    assert config.conv_history_shape_for() == (1, 40, 2)
     assert config.rotary_dim == 4
 
     config_path = tmp_path / "qwen_tiny_config.json"
@@ -219,23 +192,6 @@ def test_duplicate_rope_fields_must_agree(field: str) -> None:
         Qwen35Config.from_dict(values)
 
 
-def test_execution_dtype_contract_is_narrow_and_backend_selected() -> None:
-    config = _live_config()
-    assert QWEN_SUPPORTED_EXECUTION_DTYPES == {"float16", "float32", "bfloat16"}
-    assert QWEN_RECURRENT_STATE_DTYPE == "float32"
-    assert config.resolve_execution_dtype() == "bfloat16"
-    assert config.kv_cache_dtype() == "bfloat16"
-    assert config.conv_history_dtype() == "bfloat16"
-    assert config.recurrent_state_dtype == "float32"
-
-    assert config.resolve_execution_dtype("float32") == "float32"
-    assert config.kv_cache_dtype("float32") == "float32"
-    assert config.conv_history_dtype("float32") == "float32"
-    assert config.recurrent_state_dtype == "float32"
-    with pytest.raises(ValueError, match="execution dtype"):
-        config.resolve_execution_dtype("float64")
-
-
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [
@@ -246,11 +202,10 @@ def test_execution_dtype_contract_is_narrow_and_backend_selected() -> None:
         ("attn_output_gate", False, "attn_output_gate"),
         ("full_attention_interval", 3, "full_attention_interval"),
         ("mlp_only_layers", [0], "mlp_only_layers"),
-        (
-            "mtp_use_dedicated_embeddings",
-            True,
-            "dedicated MTP embeddings",
-        ),
+        ("mlp_only_layers", None, "mlp_only_layers"),
+        ("mtp_use_dedicated_embeddings", True, "dedicated MTP embeddings"),
+        ("torch_dtype", "float64", "dtype"),
+        ("use_cache", False, "use_cache"),
         ("layer_types", ["linear_attention"], "exactly one entry"),
         ("layer_types", ["sparse_attention"] * 4, "exactly 'full_attention'"),
         ("partial_rotary_factor", 0.625, "even rotary dimension"),
@@ -315,12 +270,14 @@ def test_present_model_identity_must_be_qwen35(location: str, value: str) -> Non
 @pytest.mark.parametrize(
     "mutation",
     [
-        lambda rope: rope.update({"mrope_section": [16, 24, 25]}),
+        lambda rope: rope.update({"mrope_section": [1, 1, 1]}),
         lambda rope: rope.update({"mrope_interleaved": False}),
-        lambda rope: rope.update({"mrope_section": [32, 32]}),
+        lambda rope: rope.update(
+            {"mrope_interleaved": True, "mrope_section": [1, 1, 1]}
+        ),
     ],
 )
-def test_mrope_metadata_must_be_complete_and_rotary_compatible(mutation) -> None:
+def test_mrope_metadata_must_be_complete_and_cover_rotary_dimension(mutation) -> None:
     values = _tiny_config_dict()
     rope = values["rope_parameters"]
     assert isinstance(rope, dict)
@@ -329,28 +286,33 @@ def test_mrope_metadata_must_be_complete_and_rotary_compatible(mutation) -> None
         Qwen35Config.from_dict(values)
 
 
-def test_mtp_metadata_cannot_replace_main_text_stack() -> None:
+def test_mtp_metadata_cannot_replace_the_text_stack() -> None:
     values = _tiny_config_dict()
-    values["mtp_config"] = {"hidden_size": 999}
+    values["mtp_config"] = {"hidden_size": 99}
     with pytest.raises(ValueError, match="main text stack"):
         Qwen35Config.from_dict(values)
 
 
 @pytest.mark.parametrize("value", ["float32", "", "bfloat16", 32])
-def test_mamba_ssm_dtype_is_compatibility_metadata_only(value: object) -> None:
+def test_mamba_ssm_dtype_is_validated_compatibility_metadata(value: object) -> None:
     values = _tiny_config_dict()
     values["mamba_ssm_dtype"] = value
     if value == "float32":
-        config = Qwen35Config.from_dict(values)
-        assert not hasattr(config, "mamba_ssm_dtype")
-        assert not hasattr(config, "mamba_dtype")
+        assert not hasattr(Qwen35Config.from_dict(values), "mamba_ssm_dtype")
     else:
-        with pytest.raises((TypeError, ValueError), match="mamba_ssm_dtype"):
+        with pytest.raises(ValueError, match="mamba_ssm_dtype"):
             Qwen35Config.from_dict(values)
 
 
-def test_stale_mamba_dtype_alias_is_rejected() -> None:
-    values = _tiny_config_dict()
-    values["mamba_dtype"] = "float32"
+@pytest.mark.parametrize("location", ["outer", "text"])
+def test_stale_mamba_dtype_alias_is_rejected(location: str) -> None:
+    values: dict[str, object] = {
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "model_type": "qwen3_5",
+        "text_config": _tiny_config_dict(),
+    }
+    target = values if location == "outer" else values["text_config"]
+    assert isinstance(target, dict)
+    target["mamba_dtype"] = "float32"
     with pytest.raises(ValueError, match="mamba_ssm_dtype"):
         Qwen35Config.from_dict(values)

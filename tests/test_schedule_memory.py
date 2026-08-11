@@ -192,13 +192,8 @@ def test_empty_schedule_and_mixed_devices_are_rejected() -> None:
         plan_memory(mixed, constraints=MemoryConstraints(1))
 
 
-class _Policy:
-    def constraints_for(self, spec):
-        return MemoryConstraints(8 if spec.shape == (4,) else 1)
-
-
-def test_policy_alignments_are_applied_only_to_owned_values() -> None:
-    plan = plan_memory(_chain(), constraints=_Policy())
+def test_configured_alignment_is_applied_to_owned_values() -> None:
+    plan = plan_memory(_chain(), constraints=MemoryConstraints(8))
     assert plan.arena.alignment == 8
     assert all(item.alignment == 8 for item in plan.lifetimes)
 
@@ -286,16 +281,12 @@ def test_alignment_padding_skips_a_too_small_reusable_gap() -> None:
         (),
     )
 
-    class GapPolicy:
-        def constraints_for(self, spec):
-            return MemoryConstraints(128 if spec.shape == (25,) else 1)
-
-    plan = plan_memory(schedule, constraints=GapPolicy())
+    plan = plan_memory(schedule, constraints=MemoryConstraints(128))
     assert [(item.buffer_id, item.offset) for item in plan.placements] == [
         (0, 0),
         (1, 128),
         (2, 0),
-        (3, 228),
+        (3, 256),
     ]
     assert plan.arena.alignment == 128
     assert plan.arena.size_bytes == 384
@@ -457,11 +448,7 @@ def test_plan_memory_uses_descending_ties_and_packs_a_differently_sized_gap() ->
         (),
     )
 
-    class GapPolicy:
-        def constraints_for(self, spec):
-            return MemoryConstraints(128 if spec.shape == (25,) else 1)
-
-    plan = plan_memory(schedule, constraints=GapPolicy())
+    plan = plan_memory(schedule, constraints=MemoryConstraints(128))
     assert [(item.buffer_id, item.size_bytes, item.first_use, item.last_use) for item in plan.lifetimes] == [
         (0, 100, 0, 2),
         (1, 100, 0, 2),
@@ -472,7 +459,7 @@ def test_plan_memory_uses_descending_ties_and_packs_a_differently_sized_gap() ->
         (0, 0, 100),
         (1, 128, 100),
         (2, 0, 0),
-        (3, 100, 16),
+        (3, 256, 16),
     ]
     assert plan.arena.alignment == 128
-    assert plan.arena.size_bytes == 256
+    assert plan.arena.size_bytes == 384

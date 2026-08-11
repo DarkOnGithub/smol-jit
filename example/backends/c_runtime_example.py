@@ -17,21 +17,21 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
-from backends.c import (  # noqa: E402
+from backends.c import (
     CBackend,
     CExecutionRuntime,
     COptions,
     CToolchainError,
     discover_clang,
 )
-from example.kernels import CASES  # noqa: E402
-from execution import (  # noqa: E402
+from example.kernels import CASES
+from execution import (
     ExecutionPlan,
     build_execution_plan,
     compile_schedule,
     prepare,
 )
-from schedule import Schedule, create_schedule, plan_memory  # noqa: E402
+from schedule import Schedule, create_schedule, plan_memory
 
 
 def _inputs(plan: ExecutionPlan, schedule: Schedule) -> tuple[np.ndarray, ...]:
@@ -155,7 +155,7 @@ def _run_case(
     executable = None
     try:
         outputs = builder()
-        schedule = create_schedule(outputs, use_cache=False)
+        schedule = create_schedule(outputs)
         memory_plan = plan_memory(schedule)
         backend = CBackend(COptions(clang_path=clang_path, replay="off"))
         compiled = compile_schedule(schedule, backend=backend)
@@ -183,7 +183,7 @@ def _run_case(
             actual, profile = executable.run_profiled(values)
             kernel_timings = tuple(
                 (timing.program, timing.duration_ns)
-                for timing in profile.kernel_timings
+                for timing in profile.kernel_ns
             )
             _validate_outputs(name, actual, expected)
             for index, output in enumerate(actual):
@@ -228,10 +228,10 @@ def main() -> int:
         timings[name] = kernel_timings
 
     print("\n=== Summary ===")
-    for status in results:
-        names = ", ".join(results[status]) or "none"
-        print(f"{status}: {len(results[status])} ({names})")
-        for name in results[status]:
+    for status, case_names in results.items():
+        names = ", ".join(case_names) or "none"
+        print(f"{status}: {len(case_names)} ({names})")
+        for name in case_names:
             for program, duration_ns in timings[name]:
                 print(f"  {name} kernel[{program}]: {duration_ns / 1_000:.3f} us")
     return 1 if results["FAIL"] else 0

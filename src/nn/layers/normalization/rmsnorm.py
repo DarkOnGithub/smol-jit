@@ -20,19 +20,8 @@ def _validate_eps(eps: float) -> float:
     return float(eps)
 
 
-def _normalize_fp32(input: Tensor, normalized_shape: tuple[int, ...], eps: float) -> Tensor:
-    if input.shape[-len(normalized_shape) :] != normalized_shape:
-        raise ValueError(
-            f"input trailing shape {input.shape} does not match {normalized_shape}"
-        )
-    source = input if input.dtype == np.dtype(np.float32) else input.cast(np.float32)
-    axes = tuple(range(source.ndim - len(normalized_shape), source.ndim))
-    mean_square = (source * source).mean(axis=axes, keepdims=True)
-    return source * (mean_square + eps).rsqrt()
-
-
-class RMSNorm(Module):
-    """RMS normalization with a one-initialized scale parameter."""
+class _RMSNorm(Module):
+    _initial_weight = 1.0
 
     def __init__(
         self,
@@ -47,18 +36,40 @@ class RMSNorm(Module):
         self.eps = _validate_eps(eps)
         dtype = _validate_float_dtype(dtype)
         self.weight = Tensor.tensor(
-            np.ones(self.normalized_shape, dtype=dtype), dtype=dtype, device=device
+            np.full(self.normalized_shape, self._initial_weight, dtype=dtype),
+            dtype=dtype,
+            device=device,
         )
 
+    def _normalize(self, input: Tensor) -> Tensor:
+        if input.shape[-len(self.normalized_shape) :] != self.normalized_shape:
+            raise ValueError(
+                f"input trailing shape {input.shape} does not match "
+                f"{self.normalized_shape}"
+            )
+        source = input if input.dtype == np.dtype(np.float32) else input.cast(np.float32)
+        axes = tuple(range(source.ndim - len(self.normalized_shape), source.ndim))
+        mean_square = (source * source).mean(axis=axes, keepdims=True)
+        return source * (mean_square + self.eps).rsqrt()
+
+    @staticmethod
+    def _restore_dtype(input: Tensor, result: Tensor) -> Tensor:
+        return result if input.dtype == np.dtype(np.float32) else result.cast(input.dtype)
+
+
+class RMSNorm(_RMSNorm):
+    """RMS normalization with a one-initialized scale parameter."""
+
     def forward(self, input: Tensor) -> Tensor:
-        output_dtype = input.dtype
-        normalized = _normalize_fp32(input, self.normalized_shape, self.eps)
+        normalized = self._normalize(input)
         result = normalized * self.weight.cast(np.float32)
-        return result if output_dtype == np.dtype(np.float32) else result.cast(output_dtype)
+        return self._restore_dtype(input, result)
 
 
-class GemmaRMSNorm(Module):
+class GemmaRMSNorm(_RMSNorm):
     """Gemma RMS normalization with zero-offset weight semantics."""
+
+    _initial_weight = 0.0
 
     def __init__(
         self,
@@ -68,43 +79,25 @@ class GemmaRMSNorm(Module):
         dtype: Any = np.float32,
         device: DeviceLike = "cpu",
     ) -> None:
-        super().__init__()
-        self.normalized_shape = _validate_normalized_shape(normalized_shape)
-        self.eps = _validate_eps(eps)
-        dtype = _validate_float_dtype(dtype)
-        self.weight = Tensor.tensor(
-            np.zeros(self.normalized_shape, dtype=dtype), dtype=dtype, device=device
+        super().__init__(
+            normalized_shape,
+            eps,
+            dtype=dtype,
+            device=device,
         )
 
     def forward(self, input: Tensor) -> Tensor:
-        output_dtype = input.dtype
-        normalized = _normalize_fp32(input, self.normalized_shape, self.eps)
+        normalized = self._normalize(input)
         result = normalized * (1 + self.weight.cast(np.float32))
-        return result if output_dtype == np.dtype(np.float32) else result.cast(output_dtype)
+        return self._restore_dtype(input, result)
 
 
-class RMSNormGated(Module):
+class RMSNormGated(_RMSNorm):
     """RMS normalization gated by a separate SiLU activation."""
-
-    def __init__(
-        self,
-        normalized_shape: int | Sequence[int],
-        eps: float = 1e-5,
-        *,
-        dtype: Any = np.float32,
-        device: DeviceLike = "cpu",
-    ) -> None:
-        super().__init__()
-        self.normalized_shape = _validate_normalized_shape(normalized_shape)
-        self.eps = _validate_eps(eps)
-        dtype = _validate_float_dtype(dtype)
-        self.weight = Tensor.tensor(
-            np.ones(self.normalized_shape, dtype=dtype), dtype=dtype, device=device
-        )
 
     def forward(self, input: Tensor, gate: Tensor) -> Tensor:
         output_dtype = input.dtype
-        normalized = _normalize_fp32(input, self.normalized_shape, self.eps)
+        normalized = self._normalize(input)
         scaled = normalized.cast(output_dtype) * self.weight.cast(output_dtype)
         result = scaled.cast(np.float32) * gate.cast(np.float32).silu()
-        return result if output_dtype == np.dtype(np.float32) else result.cast(output_dtype)
+        return self._restore_dtype(input, result)

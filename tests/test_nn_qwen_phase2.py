@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import shutil
 import sys
 from pathlib import Path
 from typing import Any, cast
@@ -9,123 +8,44 @@ import numpy as np
 import pytest
 import torch
 
-from backends.c import CBackend, CExecutionRuntime, COptions
 from core import Tensor
-from execution import build_execution_plan, compile_schedule, prepare
 from nn.models.qwen import (
     Qwen35,
     Qwen35Config,
     _Qwen35LinearBlock,
     _stable_softplus,
 )
-from schedule import create_schedule, plan_memory
-from schedule.memory import MemoryConstraints
+from schedule import create_schedule
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-CLANG = shutil.which("clang")
 
-from references.models.qwen35.model import InferenceCache, ModelConfig, Qwen3_5
+from _qwen_helpers import (
+    CLANG,
+    qwen_config,
+    qwen_reference,
+    run_c_graph_or_skip,
+    transfer_qwen_weights,
+)
+
+from references.models.qwen35.model import InferenceCache, Qwen3_5
 
 
 def _config() -> Qwen35Config:
-    return Qwen35Config.from_dict(
-        {
-            "architectures": ["Qwen3_5ForCausalLM"],
-            "model_type": "qwen3_5_text",
-            "hidden_size": 12,
-            "num_attention_heads": 3,
-            "num_key_value_heads": 1,
-            "num_hidden_layers": 2,
-            "intermediate_size": 20,
-            "vocab_size": 24,
-            "max_position_embeddings": 16,
-            "head_dim": 8,
-            "layer_types": ["linear_attention", "full_attention"],
-            "tie_word_embeddings": True,
-            "rope_theta": 1000.0,
-            "partial_rotary_factor": 0.5,
-            "rms_norm_eps": 1e-6,
-            "linear_num_key_heads": 2,
-            "linear_num_value_heads": 4,
-            "linear_key_head_dim": 3,
-            "linear_value_head_dim": 2,
-            "linear_conv_kernel_dim": 4,
-        }
-    )
-
-
-def _reference(config: Qwen35Config) -> Qwen3_5:
-    return Qwen3_5(
-        ModelConfig(
-            n_embed=config.hidden_size,
-            n_heads=config.num_attention_heads,
-            n_kv_heads=config.num_key_value_heads,
-            n_layer=config.num_hidden_layers,
-            n_mlp=config.intermediate_size,
-            n_vocab=config.vocab_size,
-            rope_theta=config.rope_theta,
-            rms_norm_eps=config.rms_norm_eps,
-            d_head=config.head_dim,
-            layer_types=list(config.layer_types),
-            partial_rotary_factor=config.partial_rotary_factor,
-            n_linear_k_heads=config.linear_num_key_heads,
-            n_linear_v_heads=config.linear_num_value_heads,
-            d_linear_k=config.linear_key_head_dim,
-            d_linear_v=config.linear_value_head_dim,
-            linear_conv_kernel=cast(int, config.linear_conv_kernel_dim),
-        )
+    return qwen_config(
+        ["linear_attention", "full_attention"]
     )
 
 
 def _transfer_weights(engine: Qwen35, reference: Qwen3_5) -> None:
-    rng = np.random.default_rng(7102)
-    state: dict[str, np.ndarray] = {}
-    with torch.no_grad():
-        for name, parameter in reference.named_parameters():
-            values = rng.normal(0.0, 0.07, parameter.numel()).reshape(parameter.shape)
-            state[name.removeprefix("model.language_model.")] = values.astype(np.float32)
-            parameter.copy_(torch.from_numpy(state[name.removeprefix("model.language_model.")]))
-    engine.load_state_dict(state)
-
-
-def _run_c_graph(
-    outputs: tuple[Tensor, ...], values: dict[str, np.ndarray]
-) -> tuple[np.ndarray, ...]:
-    if CLANG is None:
-        pytest.skip("requires clang for native Qwen Phase 2 evidence")
-    schedule = create_schedule(outputs, use_cache=False)
-    memory_plan = plan_memory(schedule, constraints=MemoryConstraints(alignment=16))
-    backend = CBackend(COptions(clang_path=CLANG, replay="off"))
-    compiled = compile_schedule(schedule, backend=backend)
-    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
-    constants = tuple(
-        np.asarray(schedule.buffers[index].node.attrs["value"])
-        for index in memory_plan.external_constant_buffer_ids
+    transfer_qwen_weights(
+        engine, reference, seed=7102, standard_deviation=0.07
     )
-    executable = prepare(
-        plan,
-        schedule=schedule,
-        memory_plan=memory_plan,
-        runtime=CExecutionRuntime(),
-        compiled=compiled,
-        backend=backend,
-        constants=constants,
-    )
-    inputs = []
-    for index in memory_plan.external_input_buffer_ids:
-        name = schedule.buffers[index].node.name
-        assert name in values
-        inputs.append(values[name])
-    try:
-        return tuple(np.asarray(value) for value in executable.run(tuple(inputs)))
-    finally:
-        executable.clear()
 
 
 def test_stable_softplus_extremes_use_existing_tensor_composites() -> None:
     values = np.asarray([-1000.0, -100.0, -1.0, 0.0, 1.0, 1000.0], dtype=np.float32)
-    output = _run_c_graph(
+    output = run_c_graph_or_skip(
         (_stable_softplus(Tensor.input("softplus", values.shape)),),
         {"softplus": values},
     )[0]
@@ -157,13 +77,13 @@ def test_phase2_parameter_names_shapes_and_engine_is_reference_free() -> None:
 def test_phase2_linear_block_matches_reference_state_and_history() -> None:
     config = _config()
     model = Qwen35(config, cache_capacity=5)
-    reference = _reference(config)
+    reference = qwen_reference(config)
     _transfer_weights(model, reference)
     block = cast(_Qwen35LinearBlock, model.layers[0])
     hidden = np.linspace(-0.2, 0.2, 12, dtype=np.float32).reshape(1, 12)
     state = np.zeros((1, 4, 3, 2), dtype=np.float32)
     history = np.zeros((1, 20, 3), dtype=np.float32)
-    block_output, block_state, block_history = _run_c_graph(
+    block_output, block_state, block_history = run_c_graph_or_skip(
         block.forward_step(
             Tensor.input("hidden", (1, 12)),
             Tensor.input("state", (1, 4, 3, 2), dtype=np.float32),
@@ -193,7 +113,7 @@ def test_phase2_linear_block_matches_reference_state_and_history() -> None:
 def test_phase2_mixed_logits_and_every_state_proposal_match_for_two_tokens() -> None:
     config = _config()
     model = Qwen35(config, cache_capacity=5)
-    reference = _reference(config)
+    reference = qwen_reference(config)
     _transfer_weights(model, reference)
     engine_keys = np.zeros((1, 1, 5, 8), dtype=np.float32)
     engine_values = np.zeros_like(engine_keys)
@@ -224,7 +144,7 @@ def test_phase2_mixed_logits_and_every_state_proposal_match_for_two_tokens() -> 
         graph_result[4][0],
     )
     for index, token_id in enumerate((3, 7)):
-        engine_output = _run_c_graph(
+        engine_output = run_c_graph_or_skip(
             graph_outputs,
             {
                 "token": np.asarray([token_id], dtype=np.int64),
@@ -280,7 +200,6 @@ def test_phase2_gpu_mixed_graph_construction_and_schedule() -> None:
             outputs[2][0],
             outputs[3][0],
             outputs[4][0],
-        ),
-        use_cache=False,
+        )
     )
     schedule.validate()

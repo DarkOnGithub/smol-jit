@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from math import lcm
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 
@@ -23,7 +23,6 @@ from .ir import (
 
 if TYPE_CHECKING:
     from backends.backend import DeviceLike
-    from core.tensor.tensor import TensorSpec
 
 
 BufferId = int
@@ -81,6 +80,20 @@ def _ranges_overlap(left: BufferPlacement, right: BufferPlacement) -> bool:
     )
 
 
+def _peak_live_bytes(lifetimes: Sequence[BufferLifetime], kernel_count: int) -> int:
+    return max(
+        (
+            sum(
+                item.size_bytes
+                for item in lifetimes
+                if item.first_use <= event <= item.last_use
+            )
+            for event in range(kernel_count + 1)
+        ),
+        default=0,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class MemoryConstraints:
     """Per-value requirements supplied to the static planner.
@@ -97,17 +110,7 @@ class MemoryConstraints:
         object.__setattr__(self, "alignment", _alignment(self.alignment))
 
 
-class MemoryPlanningPolicy(Protocol):
-    """Policy for deterministic constraints for a concrete tensor spec.
-
-    ``constraints_for`` must return the same exact ``MemoryConstraints`` record
-    for repeated calls with an equivalent spec.  ``plan_memory`` calls this
-    method twice per owned buffer and rejects a non-deterministic result.
-    """
-
-    def constraints_for(self, spec: TensorSpec) -> MemoryConstraints:
-        """Return the deterministic, exact constraints for ``spec``."""
-        ...
+_DEFAULT_CONSTRAINTS = MemoryConstraints()
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,9 +128,7 @@ class BufferLifetime:
     def __post_init__(self) -> None:
         object.__setattr__(self, "buffer_id", _integer(self.buffer_id, "buffer_id"))
         object.__setattr__(self, "owner", _integer(self.owner, "owner"))
-        object.__setattr__(
-            self, "first_use", _integer(self.first_use, "first_use")
-        )
+        object.__setattr__(self, "first_use", _integer(self.first_use, "first_use"))
         object.__setattr__(self, "last_use", _integer(self.last_use, "last_use"))
         if self.first_use != self.owner:
             raise ValueError("first_use must equal owner")
@@ -165,9 +166,7 @@ class BufferPlacement:
     def __post_init__(self) -> None:
         object.__setattr__(self, "buffer_id", _integer(self.buffer_id, "buffer_id"))
         object.__setattr__(self, "offset", _integer(self.offset, "offset"))
-        object.__setattr__(
-            self, "size_bytes", _integer(self.size_bytes, "size_bytes")
-        )
+        object.__setattr__(self, "size_bytes", _integer(self.size_bytes, "size_bytes"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,8 +200,12 @@ class MemoryPlan:
     peak_live_bytes: int
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "kernel_count", _integer(self.kernel_count, "kernel_count"))
-        object.__setattr__(self, "buffer_count", _integer(self.buffer_count, "buffer_count"))
+        object.__setattr__(
+            self, "kernel_count", _integer(self.kernel_count, "kernel_count")
+        )
+        object.__setattr__(
+            self, "buffer_count", _integer(self.buffer_count, "buffer_count")
+        )
         object.__setattr__(self, "device", _device(self.device))
         for name in (
             "external_input_buffer_ids",
@@ -214,7 +217,9 @@ class MemoryPlan:
         object.__setattr__(self, "placements", tuple(self.placements))
         if not isinstance(self.arena, MemoryArena):
             raise TypeError("arena must be a MemoryArena")
-        object.__setattr__(self, "logical_bytes", _integer(self.logical_bytes, "logical_bytes"))
+        object.__setattr__(
+            self, "logical_bytes", _integer(self.logical_bytes, "logical_bytes")
+        )
         object.__setattr__(
             self, "peak_live_bytes", _integer(self.peak_live_bytes, "peak_live_bytes")
         )
@@ -239,7 +244,7 @@ def validate_memory_plan(plan: MemoryPlan) -> None:
     if plan.arena.device != device:
         raise ValueError("plan device must equal arena device")
 
-    def ids(values: object, name: str) -> tuple[int, ...]:
+    def buffer_ids(values: object, name: str) -> tuple[int, ...]:
         try:
             items = tuple(cast(Iterable[object], values))
         except TypeError as error:
@@ -252,9 +257,11 @@ def validate_memory_plan(plan: MemoryPlan) -> None:
             raise ValueError(f"{name} must contain unique buffer IDs")
         return result
 
-    external_inputs = ids(plan.external_input_buffer_ids, "external inputs")
-    external_constants = ids(plan.external_constant_buffer_ids, "external constants")
-    requested = ids(plan.requested_output_buffer_ids, "requested outputs")
+    external_inputs = buffer_ids(plan.external_input_buffer_ids, "external inputs")
+    external_constants = buffer_ids(
+        plan.external_constant_buffer_ids, "external constants"
+    )
+    requested = buffer_ids(plan.requested_output_buffer_ids, "requested outputs")
     if set(external_inputs) & set(external_constants):
         raise ValueError("external input and constant IDs must be disjoint")
 
@@ -285,9 +292,13 @@ def validate_memory_plan(plan: MemoryPlan) -> None:
         _integer(placement.size_bytes, "placement size_bytes")
     lifetime_ids = tuple(item.buffer_id for item in lifetimes)
     placement_ids = tuple(item.buffer_id for item in placements)
-    if lifetime_ids != tuple(sorted(lifetime_ids)) or len(set(lifetime_ids)) != len(lifetime_ids):
+    if lifetime_ids != tuple(sorted(lifetime_ids)) or len(set(lifetime_ids)) != len(
+        lifetime_ids
+    ):
         raise ValueError("lifetimes must be unique and sorted by buffer ID")
-    if placement_ids != tuple(sorted(placement_ids)) or len(set(placement_ids)) != len(placement_ids):
+    if placement_ids != tuple(sorted(placement_ids)) or len(set(placement_ids)) != len(
+        placement_ids
+    ):
         raise ValueError("placements must be unique and sorted by buffer ID")
     if any(item.last_use > kernel_count for item in lifetimes):
         raise ValueError("lifetime last_use must not exceed kernel_count")
@@ -304,7 +315,8 @@ def validate_memory_plan(plan: MemoryPlan) -> None:
         raise ValueError("requested outputs must be owned buffers")
     if any(value not in owned for value in requested):
         raise ValueError("requested outputs must reference declared lifetimes")
-    if any(lifetimes[lifetime_ids.index(value)].last_use != kernel_count for value in requested):
+    lifetimes_by_id = {item.buffer_id: item for item in lifetimes}
+    if any(lifetimes_by_id[value].last_use != kernel_count for value in requested):
         raise ValueError("requested output lifetimes must end at kernel_count")
 
     placements_by_id = {item.buffer_id: item for item in placements}
@@ -342,57 +354,26 @@ def validate_memory_plan(plan: MemoryPlan) -> None:
     logical_bytes = sum(item.size_bytes for item in lifetimes)
     if plan.logical_bytes != logical_bytes:
         raise ValueError("logical_bytes does not match lifetimes")
-    peak_live = max(
-        (
-            sum(
-                item.size_bytes
-                for item in lifetimes
-                if item.first_use <= event <= item.last_use
-            )
-            for event in range(kernel_count + 1)
-        ),
-        default=0,
-    )
+    peak_live = _peak_live_bytes(lifetimes, kernel_count)
     if plan.peak_live_bytes != peak_live:
         raise ValueError("peak_live_bytes does not match lifetimes")
-
-
-def _constraints_for(
-    constraints: MemoryConstraints | MemoryPlanningPolicy,
-    spec: TensorSpec,
-) -> MemoryConstraints:
-    if type(constraints) is MemoryConstraints:
-        return constraints
-    method = getattr(constraints, "constraints_for", None)
-    if not callable(method):
-        raise TypeError("constraints must be MemoryConstraints or a planning policy")
-    result = method(spec)
-    if type(result) is not MemoryConstraints:
-        raise TypeError("planning policy must return an exact MemoryConstraints record")
-    # A policy is required to be stable for a concrete spec.  Call it twice so
-    # a stateful policy cannot silently produce a non-deterministic layout.
-    repeat = method(spec)
-    if type(repeat) is not MemoryConstraints or repeat != result:
-        raise ValueError("planning policy returned non-deterministic constraints")
-    return result
 
 
 def _plan_memory(
     schedule: Schedule,
     *,
-    constraints: MemoryConstraints | MemoryPlanningPolicy = MemoryConstraints(),  # noqa: B008
+    constraints: MemoryConstraints = _DEFAULT_CONSTRAINTS,
 ) -> MemoryPlan:
     """Derive lifetimes and deterministic arena offsets from ``schedule``."""
     if not isinstance(schedule, Schedule):
         raise TypeError("schedule must be a Schedule")
     schedule.validate()
 
-    if type(constraints) is MemoryConstraints:
-        # Construction normally performs this check; retain it at the public
-        # boundary for records made through unusual object construction.
-        _alignment(constraints.alignment)
-    elif not callable(getattr(constraints, "constraints_for", None)):
-        raise TypeError("constraints must be MemoryConstraints or a planning policy")
+    if type(constraints) is not MemoryConstraints:
+        raise TypeError("constraints must be an exact MemoryConstraints record")
+    # Construction normally performs this check; retain it at the public
+    # boundary for records made through unusual object construction.
+    _alignment(constraints.alignment)
 
     for index, kernel in enumerate(schedule.kernels):
         if not kernel.outputs:
@@ -416,22 +397,26 @@ def _plan_memory(
         if kernel.outputs[0].spec.device != common_device:
             raise ValueError(f"kernel {index} device differs from common device")
 
-    requested_nodes = tuple(
-        boundary.node
+    buffer_ids_by_node = {
+        id(buffer.node): buffer_id for buffer_id, buffer in enumerate(schedule.buffers)
+    }
+    requested_ids = [
+        buffer_ids_by_node[id(boundary.node)]
         for boundary in schedule.boundaries
         if boundary.reason is MaterializationReason.REQUESTED_OUTPUT
-    )
-    requested_ids: list[int] = []
-    for node in requested_nodes:
-        buffer_id = next(
-            (index for index, buffer in enumerate(schedule.buffers) if buffer.node is node),
-            None,
-        )
-        if buffer_id is None:
-            raise ValueError(
-                "requested output boundary node is not represented by schedule buffers"
-            )
-        requested_ids.append(buffer_id)
+    ]
+    requested_id_set = set(requested_ids)
+
+    last_uses = {
+        buffer_id: buffer.owner
+        for buffer_id, buffer in enumerate(schedule.buffers)
+        if buffer.owner is not None
+    }
+    for kernel_index, kernel in enumerate(schedule.kernels):
+        for input_node in kernel.inputs:
+            buffer_id = buffer_ids_by_node.get(id(input_node))
+            if buffer_id in last_uses:
+                last_uses[buffer_id] = max(last_uses[buffer_id], kernel_index)
 
     external_inputs: list[int] = []
     external_constants: list[int] = []
@@ -448,12 +433,8 @@ def _plan_memory(
             continue
 
         spec = buffer.node.spec
-        required = _constraints_for(constraints, spec)
-        last_use = buffer.owner
-        for kernel_index, kernel in enumerate(schedule.kernels):
-            if any(input_node is buffer.node for input_node in kernel.inputs):
-                last_use = max(last_use, kernel_index)
-        if buffer_id in requested_ids:
+        last_use = last_uses[buffer_id]
+        if buffer_id in requested_id_set:
             last_use = len(schedule.kernels)
         lifetimes.append(
             BufferLifetime(
@@ -464,7 +445,7 @@ def _plan_memory(
                 spec.shape,
                 spec.dtype,
                 spec.device,
-                required.alignment,
+                constraints.alignment,
                 _value_size(tuple(spec.shape), normalize_dtype(spec.dtype)),
             )
         )
@@ -486,7 +467,8 @@ def _plan_memory(
         candidates = {0}
         candidates.update(
             _align_up(
-                placements[item.buffer_id].offset + placements[item.buffer_id].size_bytes,
+                placements[item.buffer_id].offset
+                + placements[item.buffer_id].size_bytes,
                 lifetime.alignment,
             )
             for item in conflicts
@@ -506,19 +488,11 @@ def _plan_memory(
     ordered_lifetimes = tuple(sorted(lifetimes, key=lambda item: item.buffer_id))
     ordered_placements = tuple(placements[index] for index in sorted(placements))
     arena_alignment = max((item.alignment for item in lifetimes), default=1)
-    arena = MemoryArena(common_device, arena_alignment, _align_up(maximum_end, arena_alignment))
-    logical_bytes = sum(item.size_bytes for item in lifetimes)
-    peak_live_bytes = max(
-        (
-            sum(
-                item.size_bytes
-                for item in lifetimes
-                if item.first_use <= event <= item.last_use
-            )
-            for event in range(len(schedule.kernels) + 1)
-        ),
-        default=0,
+    arena = MemoryArena(
+        common_device, arena_alignment, _align_up(maximum_end, arena_alignment)
     )
+    logical_bytes = sum(item.size_bytes for item in lifetimes)
+    peak_live_bytes = _peak_live_bytes(lifetimes, len(schedule.kernels))
     return MemoryPlan(
         len(schedule.kernels),
         len(schedule.buffers),
@@ -537,7 +511,7 @@ def _plan_memory(
 def plan_memory(
     schedule: Schedule,
     *,
-    constraints: MemoryConstraints | MemoryPlanningPolicy = MemoryConstraints(),  # noqa: B008
+    constraints: MemoryConstraints = _DEFAULT_CONSTRAINTS,
 ) -> MemoryPlan:
     """Derive lifetimes and deterministic arena offsets from ``schedule``."""
     with stage("memory.planning"):
@@ -583,7 +557,6 @@ __all__ = [
     "MemoryArena",
     "MemoryConstraints",
     "MemoryPlan",
-    "MemoryPlanningPolicy",
     "plan_memory",
     "render_memory_plan",
     "validate_memory_plan",

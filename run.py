@@ -457,14 +457,55 @@ def _close_runner(runner: object, primary_error: BaseException | None) -> None:
         primary_error.add_note(f"Runner cleanup also failed: {cleanup_error}")
 
 
+def _run_generation(
+    args: argparse.Namespace,
+    runner: object,
+    tokenizer: Any,
+    prompt_ids: Sequence[int],
+    observer: StderrObserver,
+    *,
+    compile_seconds: float,
+    compile_stage: str,
+    extra_generation_args: Mapping[str, object] | None = None,
+) -> int:
+    import numpy as np
+
+    rng = np.random.default_rng(args.seed) if args.seed is not None else None
+    compile_seconds = observer.elapsed(compile_stage) or compile_seconds
+    _print_generation_header(
+        args,
+        runner,
+        prompt_tokens=len(prompt_ids),
+        compile_seconds=compile_seconds,
+    )
+    generation_started = time.perf_counter()
+    with stage("run.generation"):
+        generated = runner.generate(  # type: ignore[attr-defined]
+            prompt_ids,
+            max_new_tokens=args.max_new_tokens,
+            temperature=args.temperature,
+            top_k=args.top_k,
+            rng=rng,
+            on_token=_stream_token_callback(tokenizer),
+            **(extra_generation_args or {}),
+        )
+    generation_seconds = time.perf_counter() - generation_started
+    generated_count = len(generated) - len(prompt_ids)
+    print()
+    rate = generated_count / generation_seconds if generation_seconds else 0.0
+    print(
+        f"Generated {generated_count} tokens in {generation_seconds:.2f}s "
+        f"({rate:.1f} tok/s)"
+    )
+    return 0
+
+
 def _run_qwen(
     args: argparse.Namespace,
     checkpoint: str,
     dtype: object,
     observer: StderrObserver,
 ) -> int:
-    import numpy as np
-
     from nn.models import Qwen35Runner, load_qwen_pretrained
 
     with stage("run.model_load"):
@@ -486,41 +527,21 @@ def _run_qwen(
     try:
         tokenizer = load_tokenizer(checkpoint, trust_remote_code=True)
         prompt_ids = encode_qwen_prompt(tokenizer, args.prompt)
-        rng = np.random.default_rng(args.seed) if args.seed is not None else None
-        on_token = _stream_token_callback(tokenizer)
-        compile_seconds = observer.elapsed("qwen.runner.compile") or compile_seconds
-        _print_generation_header(
+        return _run_generation(
             args,
             runner,
-            prompt_tokens=len(prompt_ids),
+            tokenizer,
+            prompt_ids,
+            observer,
             compile_seconds=compile_seconds,
-        )
-        generation_started = time.perf_counter()
-        with stage("run.generation"):
-            generated = runner.generate(
-                prompt_ids,
-                max_new_tokens=args.max_new_tokens,
-                temperature=args.temperature,
-                top_k=args.top_k,
-                rng=rng,
-                stop_tokens=qwen_stop_tokens(tokenizer),
-                on_token=on_token,
-            )
-        generation_seconds = time.perf_counter() - generation_started
-        generated_ids = np.asarray(generated).reshape(-1)[len(prompt_ids) :]
-        print()
-        generated_count = len(generated_ids)
-        rate = generated_count / generation_seconds if generation_seconds else 0.0
-        print(
-            f"Generated {generated_count} tokens in {generation_seconds:.2f}s "
-            f"({rate:.1f} tok/s)"
+            compile_stage="qwen.runner.compile",
+            extra_generation_args={"stop_tokens": qwen_stop_tokens(tokenizer)},
         )
     except BaseException as error:
         primary_error = error
         raise
     finally:
         _close_runner(runner, primary_error)
-    return 0
 
 
 def _run(args: argparse.Namespace, observer: StderrObserver) -> int:
@@ -559,40 +580,20 @@ def _run(args: argparse.Namespace, observer: StderrObserver) -> int:
     try:
         tokenizer = load_tokenizer(checkpoint)
         prompt_ids = encode_prompt(tokenizer, args.prompt)
-        rng = np.random.default_rng(args.seed) if args.seed is not None else None
-        on_token = _stream_token_callback(tokenizer)
-        compile_seconds = observer.elapsed("gpt2.runner.compile") or compile_seconds
-        _print_generation_header(
+        return _run_generation(
             args,
             runner,
-            prompt_tokens=len(prompt_ids),
+            tokenizer,
+            prompt_ids,
+            observer,
             compile_seconds=compile_seconds,
-        )
-        generation_started = time.perf_counter()
-        with stage("run.generation"):
-            generated = runner.generate(
-                prompt_ids,
-                max_new_tokens=args.max_new_tokens,
-                temperature=args.temperature,
-                top_k=args.top_k,
-                rng=rng,
-                on_token=on_token,
-            )
-        generation_seconds = time.perf_counter() - generation_started
-        output_ids = generated[len(prompt_ids) :].tolist()
-        print()
-        generated_count = len(output_ids)
-        rate = generated_count / generation_seconds if generation_seconds else 0.0
-        print(
-            f"Generated {generated_count} tokens in {generation_seconds:.2f}s "
-            f"({rate:.1f} tok/s)"
+            compile_stage="gpt2.runner.compile",
         )
     except BaseException as error:
         primary_error = error
         raise
     finally:
         _close_runner(runner, primary_error)
-    return 0
 
 
 def run(args: argparse.Namespace) -> int:

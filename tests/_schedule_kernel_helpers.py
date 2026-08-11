@@ -10,12 +10,11 @@ import pytest
 from core import Tensor
 from schedule import create_schedule
 
-
 scheduled = pytest.importorskip("schedule.kernel.scheduled")
 
 
 def single_kernel(value: Tensor):
-    schedule = create_schedule(value, use_cache=False)
+    schedule = create_schedule(value)
     assert len(schedule.kernels) == 1
     schedule.validate()
     return schedule.kernels[0]

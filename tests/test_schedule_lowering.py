@@ -2,6 +2,7 @@ import pytest
 
 from core import Tensor
 from graph.ops import GraphOp
+from schedule.fusion import Expr, ExprOp, Load
 from schedule.fusion.lower import (
     LOWERING_RULES,
     SOURCE_LOWERING_RULES,
@@ -13,6 +14,22 @@ from schedule.ir import MaterializationReason
 
 def _lower(value):
     return lower_rangeified(rangeify((value.node,))).kernels
+
+
+def _walk(expression: Expr):
+    yield expression
+    for child in expression.inputs:
+        yield from _walk(child)
+
+
+def _load_flat_ops(value: Tensor) -> set[ExprOp]:
+    load = next(
+        expression.arg
+        for expression in _walk(_lower(value)[0].stores[0].value)
+        if expression.op is ExprOp.LOAD and isinstance(expression.arg, Load)
+    )
+    assert load.flat_offset is not None
+    return {expression.op for expression in _walk(load.flat_offset)}
 
 
 def test_lowering_registry_covers_every_graph_operation_once() -> None:
@@ -46,6 +63,25 @@ def test_movement_views_lower_to_symbolic_input_coordinates(value) -> None:
     assert len(kernels) == 1
     kernels[0].validate()
     assert "load(" in kernels[0].render()
+
+
+def test_flat_offset_provenance_only_crosses_row_major_affine_views() -> None:
+    slice_source = Tensor.input("affine_slice", (1, 12), dtype="float32")
+    split_rows = Tensor.input("split_rows", (2, 5), dtype="float32")
+    singleton = Tensor.input("singleton_permute", (2, 1, 3), dtype="float32")
+    transposed = Tensor.input("transposed", (2, 3), dtype="float32")
+    divide_free = (
+        slice_source._slice((slice(None), slice(3, 9))).reshape(2, 3),
+        singleton.permute(1, 0, 2).reshape(6),
+    )
+    fallback = (
+        split_rows._slice((slice(None), slice(1, 4))).reshape(3, 2),
+        transposed.permute(1, 0).reshape(6),
+    )
+
+    projection_ops = {ExprOp.DIV, ExprOp.MOD}
+    assert all(_load_flat_ops(value).isdisjoint(projection_ops) for value in divide_free)
+    assert all(_load_flat_ops(value) & projection_ops for value in fallback)
 
 
 def test_concat_and_gather_keep_guards_in_the_range_ir() -> None:

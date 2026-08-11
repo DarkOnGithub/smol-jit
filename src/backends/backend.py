@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from abc import ABC
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 type DeviceLike = Literal["cpu", "gpu"]
@@ -11,67 +9,25 @@ if TYPE_CHECKING:
     from schedule.kernel.scheduled import KernelSchedulePolicy
 
 
-@dataclass(frozen=True, slots=True)
-class FusionCapabilities:
-    """Features a backend permits inside one fused range region.
-
-    These flags describe future backend lowering capability.  They do not
-    promise that the structural RangeKernel IR can execute on this backend.
-    """
-
-    dynamic_indexing: bool = True
-    predicated_loads: bool = True
-    compound_reductions: bool = True
-
-    def __post_init__(self) -> None:
-        for name in ("dynamic_indexing", "predicated_loads", "compound_reductions"):
-            if not isinstance(getattr(self, name), bool):
-                raise TypeError(f"fusion capability {name} must be a bool")
-
-
-@dataclass(frozen=True, slots=True)
-class BackendCapabilities:
-    """Immutable backend capability aggregate."""
-
-    fusion: FusionCapabilities = field(default_factory=FusionCapabilities)
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.fusion, FusionCapabilities):
-            raise TypeError("backend capabilities fusion must be FusionCapabilities")
-
-
-class Backend(ABC):
+class Backend:
     _name: str
     _device: DeviceLike
     schedule_policy: KernelSchedulePolicy | None
-    supports_parallel_compile: bool
 
     def __init__(
         self,
         name: str,
         device: DeviceLike,
-        capabilities: BackendCapabilities | None = None,
         schedule_policy: KernelSchedulePolicy | None = None,
-        supports_parallel_compile: bool = False,
     ) -> None:
-        if capabilities is not None and not isinstance(
-            capabilities, BackendCapabilities
-        ):
-            raise TypeError("capabilities must be BackendCapabilities or None")
         self._name = name
         self._device = device
-        self._capabilities = (
-            BackendCapabilities() if capabilities is None else capabilities
-        )
         if schedule_policy is not None:
             if not isinstance(getattr(schedule_policy, "name", None), str):
                 raise TypeError("schedule_policy must expose a string name")
             if not callable(getattr(schedule_policy, "plan_axes", None)):
                 raise TypeError("schedule_policy must provide plan_axes(kernel)")
-        if type(supports_parallel_compile) is not bool:
-            raise TypeError("supports_parallel_compile must be a bool")
         self.schedule_policy = schedule_policy
-        self.supports_parallel_compile = supports_parallel_compile
 
     @property
     def backend_name(self) -> str:
@@ -81,9 +37,17 @@ class Backend(ABC):
     def device(self) -> DeviceLike:
         return self._device
 
-    @property
-    def capabilities(self) -> BackendCapabilities:
-        return self._capabilities
+    def compatibility_signature(self) -> object:
+        """Return immutable backend state that compiled programs depend on."""
+        policy = self.schedule_policy
+        return (
+            type(self),
+            self.backend_name,
+            self.device,
+            None if policy is None else (type(policy), policy.name),
+            repr(getattr(self, "options", None)),
+            repr(getattr(self, "configuration", None)),
+        )
 
     def compile(self, kernel: LinearKernelIR) -> object:
         """Compile one LinearKernelIR into an opaque backend resource."""

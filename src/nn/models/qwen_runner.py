@@ -12,14 +12,9 @@ import numpy as np
 
 from backends.backend import DeviceLike
 from core import Tensor
-from execution import (
-    InputBindingMode,
-    build_execution_plan,
-    compile_schedule,
-    prepare_program_set,
-)
+from execution import prepare_program_set
 from observability import progress, stage
-from schedule import KernelLimits, create_schedule, plan_memory
+from schedule import KernelLimits
 from schedule.memory import MemoryConstraints
 
 from .._validation import _validate_positive_int
@@ -27,15 +22,18 @@ from ._runner_core import (
     GraphExecutable,
     GraphProfile,
     ProfiledStep,
+    _build_graph_spec,
     _clear_unprepared,
     _constant_bindings,
     _cuda_tensor,
+    _graph_binding_diagnostics,
     _GraphSpec,
     _ordered_stable_bindings,
     _owned_stream_scope,
     _parameter_array,
     _prepare_graph_with_backend,
     _replace_parameter_inputs,
+    _run_graph,
     _sample_validated_logits,
     _validate_sampling_options,
     _validate_token_callback,
@@ -60,16 +58,6 @@ from .qwen import (
     _Qwen35Rotary,
 )
 from .qwen_loader import load_qwen_pretrained
-
-
-def _engine_dtype(dtype: Any) -> np.dtype:
-    try:
-        result = np.dtype(dtype)
-    except TypeError as error:
-        raise TypeError("Qwen35Runner dtype must be float16 or float32") from error
-    if result not in (np.dtype(np.float16), np.dtype(np.float32)):
-        raise ValueError("Qwen35Runner dtype must be float16 or float32")
-    return result
 
 
 def _cpu_backend(
@@ -100,33 +88,17 @@ def _build_qwen_graph_spec(
     limits: KernelLimits | None = None,
     name: str,
     stable_input_nodes: tuple[object, ...] = (),
-    gpu: bool = False,
 ) -> _GraphSpec:
-    """Build a CPU graph with natural C arena alignment for every value."""
-    if gpu:
-        from ._runner_core import _build_graph_spec
-
-        return _build_graph_spec(
-            outputs,
-            backend=backend,
-            limits=limits,
-            name=name,
-            stable_input_nodes=stable_input_nodes,
-            stage_prefix="qwen",
-            error_prefix="Qwen",
-            memory_constraints=MemoryConstraints(alignment=16),
-        )
-    with stage(f"qwen.graph.{name}"):
-        schedule = create_schedule(outputs, limits=limits, use_cache=False)
-        memory_plan = plan_memory(schedule, constraints=MemoryConstraints(alignment=16))
-        compiled = compile_schedule(schedule, backend=backend)
-        plan = build_execution_plan(
-            schedule,
-            memory_plan,
-            compiled,
-            backend=backend,
-        )
-    return _GraphSpec(outputs, schedule, plan, memory_plan, compiled)
+    return _build_graph_spec(
+        outputs,
+        backend=backend,
+        limits=limits,
+        name=name,
+        stable_input_nodes=stable_input_nodes,
+        stage_prefix="qwen",
+        error_prefix="Qwen",
+        memory_constraints=MemoryConstraints(alignment=16),
+    )
 
 
 def _gpu_rotary(config: Any, position: Tensor) -> tuple[Tensor, Tensor]:
@@ -174,7 +146,6 @@ class Qwen35Runner:
         self.max_complexity = _validate_positive_int("max_complexity", max_complexity)
         self.replay = replay
         self.device = device
-        self.triton_options = triton_options
         self.backend: object | None = None
         self.runtime: object | None = None
         self._owns_runtime = False
@@ -193,8 +164,6 @@ class Qwen35Runner:
         self.full_executables: tuple[GraphExecutable, ...] = ()
         self.delta_executables: tuple[GraphExecutable, ...] = ()
         self.head_executable: GraphExecutable | None = None
-        self._full_program_set: object | None = None
-        self._delta_program_set: object | None = None
         self._parameter_arrays: dict[str, np.ndarray] = {}
         self._full_layer_parameters: tuple[dict[str, np.ndarray], ...] = ()
         self._delta_layer_parameters: tuple[dict[str, np.ndarray], ...] = ()
@@ -456,126 +425,191 @@ class Qwen35Runner:
             values,
         )
 
-    def _compile_gpu_graphs(self, built: list[GraphExecutable]) -> None:
+    def _build_graph_specs(
+        self,
+    ) -> tuple[
+        _GraphSpec,
+        dict[str, _GraphSpec],
+        _GraphSpec,
+        dict[str, Any],
+        dict[str, tuple[object, ...]],
+    ]:
         config = self.config
         dtype = self.dtype
-        token = Tensor.input("token", (1,), dtype=np.int64, device="gpu")
-        position = Tensor.input("position", (1,), dtype=np.int64, device="gpu")
-        embed_weight = Tensor.input(
-            "embed_tokens.weight", (config.vocab_size, config.hidden_size), dtype=dtype, device="gpu"
+        device = self.device
+        gpu = device == "gpu"
+
+        def graph_input(name: str, shape: tuple[int, ...], value_dtype: Any) -> Tensor:
+            return Tensor.input(name, shape, dtype=value_dtype, device=device)
+
+        token = graph_input("token", (1,), np.int64)
+        position = graph_input("position", (1,), np.int64)
+        embed_weight = graph_input(
+            "embed_tokens.weight", (config.vocab_size, config.hidden_size), dtype
         )
         embedding = self.model.embed_tokens.__class__(
-            config.vocab_size, config.hidden_size, dtype=dtype, device="gpu"
+            config.vocab_size, config.hidden_size, dtype=dtype, device=device
         )
         embedding.weight = embed_weight
+        cos, sin = (
+            _gpu_rotary(config, position)
+            if gpu
+            else _Qwen35Rotary(config, device="cpu")(position)
+        )
+        stable_nodes = {
+            "embed_rope": (embed_weight.node,) if gpu else (),
+        }
         embed_spec = _build_qwen_graph_spec(
-            (embedding(token), *_gpu_rotary(config, position)),
+            (embedding(token), cos, sin),
             backend=cast(Any, self.backend),
             name="embed_rope",
-            stable_input_nodes=(embed_weight.node,),
-            gpu=True,
+            stable_input_nodes=stable_nodes["embed_rope"],
         )
         self._track_spec(embed_spec)
 
         block_specs: dict[str, _GraphSpec] = {}
         block_templates: dict[str, Any] = {}
-        self._gpu_block_stable_nodes: dict[str, tuple[object, ...]] = {}
+        limits = KernelLimits(max_complexity=self.max_complexity)
         if "full_attention" in config.layer_types:
-            template = _Qwen35Block(config, self.cache_capacity, dtype=dtype, device="gpu")
-            names = _replace_parameter_inputs(template, dtype, "gpu", model_name="Qwen")
-            self._full_parameter_names = names
+            template = _Qwen35Block(
+                config, self.cache_capacity, dtype=dtype, device=device
+            )
+            self._full_parameter_names = _replace_parameter_inputs(
+                template, dtype, device, model_name="Qwen"
+            )
             block_templates["full"] = template
-            hidden = Tensor.input("hidden", (1, config.hidden_size), dtype=dtype, device="gpu")
-            cos = Tensor.input("cos", (1, config.rotary_dim), dtype=np.float32, device="gpu")
-            sin = Tensor.input("sin", (1, config.rotary_dim), dtype=np.float32, device="gpu")
-            key_cache = Tensor.input(
-                "key_cache", config.full_attention_kv_shape_for(self.cache_capacity), dtype=dtype, device="gpu"
+            hidden = graph_input("hidden", (1, config.hidden_size), dtype)
+            block_cos = graph_input("cos", (1, config.rotary_dim), np.float32)
+            block_sin = graph_input("sin", (1, config.rotary_dim), np.float32)
+            key_cache = graph_input(
+                "key_cache",
+                config.full_attention_kv_shape_for(self.cache_capacity),
+                dtype,
             )
-            value_cache = Tensor.input(
-                "value_cache", config.full_attention_kv_shape_for(self.cache_capacity), dtype=dtype, device="gpu"
+            value_cache = graph_input(
+                "value_cache",
+                config.full_attention_kv_shape_for(self.cache_capacity),
+                dtype,
             )
-            block_position = Tensor.input("position", (1,), dtype=np.int64, device="gpu")
-            block_outputs = template.forward_step(
-                hidden, cos, sin, key_cache, value_cache, cache_position=block_position
+            block_position = graph_input("position", (1,), np.int64)
+            stable_nodes["full"] = (
+                tuple(parameter.node for _, parameter in template.named_parameters())
+                + (key_cache.node, value_cache.node)
+                if gpu
+                else ()
             )
             block_specs["full"] = _build_qwen_graph_spec(
-                block_outputs,
+                template.forward_step(
+                    hidden,
+                    block_cos,
+                    block_sin,
+                    key_cache,
+                    value_cache,
+                    cache_position=block_position,
+                ),
                 backend=cast(Any, self.backend),
-                limits=KernelLimits(max_complexity=self.max_complexity),
+                limits=limits,
                 name="full_block",
-                stable_input_nodes=tuple(
-                    parameter.node for _, parameter in template.named_parameters()
-                )
-                + (key_cache.node, value_cache.node),
-                gpu=True,
+                stable_input_nodes=stable_nodes["full"],
             )
             self._track_spec(block_specs["full"])
-            self._gpu_block_stable_nodes["full"] = tuple(
-                parameter.node for _, parameter in template.named_parameters()
-            ) + (key_cache.node, value_cache.node)
+
         if "linear_attention" in config.layer_types:
-            template = _Qwen35LinearBlock(config, dtype=dtype, device="gpu")
-            names = _replace_parameter_inputs(template, dtype, "gpu", model_name="Qwen")
-            self._delta_parameter_names = names
+            template = _Qwen35LinearBlock(config, dtype=dtype, device=device)
+            self._delta_parameter_names = _replace_parameter_inputs(
+                template, dtype, device, model_name="Qwen"
+            )
             block_templates["delta"] = template
-            hidden = Tensor.input("hidden", (1, config.hidden_size), dtype=dtype, device="gpu")
-            state = Tensor.input("state", config.delta_state_shape_for(), dtype=np.float32, device="gpu")
-            history = Tensor.input("history", config.conv_history_shape_for(), dtype=dtype, device="gpu")
+            hidden = graph_input("hidden", (1, config.hidden_size), dtype)
+            state = graph_input("state", config.delta_state_shape_for(), np.float32)
+            history = graph_input("history", config.conv_history_shape_for(), dtype)
+            stable_nodes["delta"] = (
+                tuple(parameter.node for _, parameter in template.named_parameters())
+                + (state.node, history.node)
+                if gpu
+                else ()
+            )
             block_specs["delta"] = _build_qwen_graph_spec(
                 template.forward_step(hidden, state, history),
                 backend=cast(Any, self.backend),
-                limits=KernelLimits(max_complexity=self.max_complexity),
+                limits=limits,
                 name="delta_block",
-                stable_input_nodes=tuple(
-                    parameter.node for _, parameter in template.named_parameters()
-                )
-                + (state.node, history.node),
-                gpu=True,
+                stable_input_nodes=stable_nodes["delta"],
             )
             self._track_spec(block_specs["delta"])
-            self._gpu_block_stable_nodes["delta"] = tuple(
-                parameter.node for _, parameter in template.named_parameters()
-            ) + (state.node, history.node)
 
-        head_hidden = Tensor.input("hidden", (1, config.hidden_size), dtype=dtype, device="gpu")
-        norm_weight = Tensor.input("norm.weight", (config.hidden_size,), dtype=dtype, device="gpu")
-        head_embedding = Tensor.input(
-            "embed_tokens.weight", (config.vocab_size, config.hidden_size), dtype=dtype, device="gpu"
+        head_hidden = graph_input("hidden", (1, config.hidden_size), dtype)
+        norm_weight = graph_input("norm.weight", (config.hidden_size,), dtype)
+        head_embedding = graph_input(
+            "embed_tokens.weight", (config.vocab_size, config.hidden_size), dtype
         )
-        norm = self.model.norm.__class__(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, device="gpu")
+        norm = self.model.norm.__class__(
+            config.hidden_size,
+            eps=config.rms_norm_eps,
+            dtype=dtype,
+            device=device,
+        )
         norm.weight = norm_weight
+        stable_nodes["head"] = (norm_weight.node, head_embedding.node) if gpu else ()
         head_spec = _build_qwen_graph_spec(
             (norm(head_hidden).matmul(head_embedding.T),),
             backend=cast(Any, self.backend),
             name="head",
-            stable_input_nodes=(norm_weight.node, head_embedding.node),
-            gpu=True,
+            stable_input_nodes=stable_nodes["head"],
         )
         self._track_spec(head_spec)
+        return embed_spec, block_specs, head_spec, block_templates, stable_nodes
 
+    def _collect_parameter_arrays(self) -> None:
+        dtype = self.dtype
         self._parameter_arrays = {
             "embed_tokens.weight": _parameter_array(
                 self.model.embed_tokens.weight,
                 key="embed_tokens.weight",
                 dtype=dtype,
             ),
-            "norm.weight": _parameter_array(self.model.norm.weight, key="norm.weight", dtype=dtype),
+            "norm.weight": _parameter_array(
+                self.model.norm.weight, key="norm.weight", dtype=dtype
+            ),
         }
-        self._full_layer_parameters = ()
-        self._delta_layer_parameters = ()
-        for index, layer in enumerate(self.model.layers):
+        full: list[dict[str, np.ndarray]] = []
+        delta: list[dict[str, np.ndarray]] = []
+        for index, (layer_type, layer) in enumerate(
+            zip(self.config.layer_types, self.model.layers, strict=True)
+        ):
             parameters = {
-                name: _parameter_array(parameter, key=f"layers.{index}.{name}", dtype=dtype)
+                name: _parameter_array(
+                    parameter, key=f"layers.{index}.{name}", dtype=dtype
+                )
                 for name, parameter in layer.named_parameters()
             }
-            if config.layer_types[index] == "full_attention":
-                if tuple(parameters) != self._full_parameter_names:
-                    raise ValueError("Qwen full-layer parameter names do not match template")
-                self._full_layer_parameters += (parameters,)
-            else:
-                if tuple(parameters) != self._delta_parameter_names:
-                    raise ValueError("Qwen linear-layer parameter names do not match template")
-                self._delta_layer_parameters += (parameters,)
+            expected = (
+                self._full_parameter_names
+                if layer_type == "full_attention"
+                else self._delta_parameter_names
+            )
+            if tuple(parameters) != expected:
+                role = "full" if layer_type == "full_attention" else "linear"
+                raise ValueError(
+                    f"Qwen {role}-layer parameter names do not match template"
+                )
+            (full if layer_type == "full_attention" else delta).append(parameters)
+        self._full_layer_parameters = tuple(full)
+        self._delta_layer_parameters = tuple(delta)
+
+
+    def _compile_gpu_graphs(self, built: list[GraphExecutable]) -> None:
+        (
+            embed_spec,
+            block_specs,
+            head_spec,
+            block_templates,
+            stable_nodes,
+        ) = self._build_graph_specs()
+        self._collect_parameter_arrays()
+        self._gpu_block_stable_nodes = {
+            role: nodes for role, nodes in stable_nodes.items() if role in block_specs
+        }
 
         constants = {
             "embed_rope": self._gpu_constant_bindings(_constant_bindings(embed_spec.schedule, embed_spec.plan)),
@@ -607,7 +641,7 @@ class Qwen35Runner:
         self._gpu_block_templates = block_templates
 
         embed_stable = _ordered_stable_bindings(
-            embed_spec, ((embed_weight.node, self._parameter_buffers["embed_tokens.weight"]),), error_prefix="Qwen"
+            embed_spec, ((stable_nodes["embed_rope"][0], self._parameter_buffers["embed_tokens.weight"]),), error_prefix="Qwen"
         )
         self._transfer_spec(embed_spec)
         self.embed_executable = _prepare_graph_with_backend(
@@ -616,15 +650,12 @@ class Qwen35Runner:
         )
         built.append(self.embed_executable)
 
-        self._gpu_program_sets: dict[str, object] = {}
-        self._gpu_block_executables: dict[str, tuple[GraphExecutable, ...]] = {}
-
         self._prepare_gpu_blocks(block_specs, constants, built)
 
         head_stable = _ordered_stable_bindings(
             head_spec,
-            ((norm_weight.node, self._parameter_buffers["norm.weight"]),
-             (head_embedding.node, self._parameter_buffers["embed_tokens.weight"])),
+            ((stable_nodes["head"][0], self._parameter_buffers["norm.weight"]),
+             (stable_nodes["head"][1], self._parameter_buffers["embed_tokens.weight"])),
             error_prefix="Qwen",
         )
         self._transfer_spec(head_spec)
@@ -703,13 +734,9 @@ class Qwen35Runner:
                 built.append(executable)
                 occurrence += 1
             self._close_program_set_creator(record)
-            self._gpu_program_sets[role] = program_set
-            self._gpu_block_executables[role] = tuple(executables)
             if role == "full":
-                self._full_program_set = program_set
                 self.full_executables = tuple(executables)
             else:
-                self._delta_program_set = program_set
                 self.delta_executables = tuple(executables)
 
     @classmethod
@@ -745,137 +772,8 @@ class Qwen35Runner:
     def _compile_graphs(self, built: list[GraphExecutable]) -> None:
         config = self.config
         dtype = self.dtype
-        self._parameter_arrays = {
-            "embed_tokens.weight": _parameter_array(
-                self.model.embed_tokens.weight,
-                key="embed_tokens.weight",
-                dtype=dtype,
-            ),
-            "norm.weight": _parameter_array(
-                self.model.norm.weight, key="norm.weight", dtype=dtype
-            ),
-        }
-
-        token = Tensor.input("token", (1,), dtype=np.int64)
-        position = Tensor.input("position", (1,), dtype=np.int64)
-        embed_weight = Tensor.input(
-            "embed_tokens.weight", (config.vocab_size, config.hidden_size), dtype=dtype
-        )
-        embedding = self.model.embed_tokens.__class__(
-            config.vocab_size, config.hidden_size, dtype=dtype, device="cpu"
-        )
-        embedding.weight = embed_weight
-        rotary = _Qwen35Rotary(config, device="cpu")
-        embed_hidden = embedding(token)
-        embed_cos, embed_sin = rotary(position)
-        embed_spec = _build_qwen_graph_spec(
-            (embed_hidden, embed_cos, embed_sin),
-            backend=self.backend,
-            name="embed_rope",
-        )
-        self._track_spec(embed_spec)
-
-        block_specs: dict[str, Any] = {}
-        block_templates: dict[str, Any] = {}
-        for role in ("full", "delta"):
-            if role == "full" and "full_attention" not in config.layer_types:
-                continue
-            if role == "delta" and "linear_attention" not in config.layer_types:
-                continue
-            if role == "full":
-                template: Any = _Qwen35Block(config, self.cache_capacity, dtype=dtype)
-            else:
-                template = _Qwen35LinearBlock(config, dtype=dtype)
-            parameter_names = _replace_parameter_inputs(
-                template, dtype, "cpu", model_name="Qwen3.5"
-            )
-            block_templates[role] = template
-            if role == "full":
-                self._full_parameter_names = parameter_names
-            else:
-                self._delta_parameter_names = parameter_names
-
-        if "full" in block_templates:
-            hidden = Tensor.input("hidden", (1, config.hidden_size), dtype=dtype)
-            cos = Tensor.input("cos", (1, config.rotary_dim), dtype=np.float32)
-            sin = Tensor.input("sin", (1, config.rotary_dim), dtype=np.float32)
-            key_cache = Tensor.input(
-                "key_cache",
-                self.config.full_attention_kv_shape_for(self.cache_capacity),
-                dtype=dtype,
-            )
-            value_cache = Tensor.input(
-                "value_cache",
-                self.config.full_attention_kv_shape_for(self.cache_capacity),
-                dtype=dtype,
-            )
-            block_position = Tensor.input("position", (1,), dtype=np.int64)
-            block_hidden, block_key, block_value = block_templates["full"].forward_step(
-                hidden,
-                cos,
-                sin,
-                key_cache,
-                value_cache,
-                cache_position=block_position,
-            )
-            block_specs["full"] = _build_qwen_graph_spec(
-                (block_hidden, block_key, block_value),
-                backend=self.backend,
-                limits=KernelLimits(max_complexity=self.max_complexity),
-                name="full_block",
-            )
-            self._track_spec(block_specs["full"])
-
-        if "delta" in block_templates:
-            hidden = Tensor.input("hidden", (1, config.hidden_size), dtype=dtype)
-            state = Tensor.input("state", self.config.delta_state_shape_for(), dtype=np.float32)
-            history = Tensor.input("history", self.config.conv_history_shape_for(), dtype=dtype)
-            delta_hidden, delta_state, delta_history = block_templates["delta"].forward_step(
-                hidden, state, history
-            )
-            block_specs["delta"] = _build_qwen_graph_spec(
-                (delta_hidden, delta_state, delta_history),
-                backend=self.backend,
-                limits=KernelLimits(max_complexity=self.max_complexity),
-                name="delta_block",
-            )
-            self._track_spec(block_specs["delta"])
-
-        head_hidden = Tensor.input("hidden", (1, config.hidden_size), dtype=dtype)
-        norm_weight = Tensor.input("norm.weight", (config.hidden_size,), dtype=dtype)
-        head_embedding = Tensor.input(
-            "embed_tokens.weight", (config.vocab_size, config.hidden_size), dtype=dtype
-        )
-        norm = self.model.norm.__class__(
-            config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, device="cpu"
-        )
-        norm.weight = norm_weight
-        head_logits = norm(head_hidden).matmul(head_embedding.T)
-        head_spec = _build_qwen_graph_spec(
-            (head_logits,),
-            backend=self.backend,
-            name="head",
-        )
-        self._track_spec(head_spec)
-
-        for index, layer in enumerate(self.model.layers):
-            layer_type = config.layer_types[index]
-            parameters = {
-                name: _parameter_array(
-                    parameter,
-                    key=f"layers.{index}.{name}",
-                    dtype=dtype,
-                )
-                for name, parameter in layer.named_parameters()
-            }
-            if layer_type == "full_attention":
-                if tuple(parameters) != self._full_parameter_names:
-                    raise ValueError("Qwen full-layer parameter names do not match template")
-                self._full_layer_parameters += (parameters,)
-            else:
-                if tuple(parameters) != self._delta_parameter_names:
-                    raise ValueError("Qwen linear-layer parameter names do not match template")
-                self._delta_layer_parameters += (parameters,)
+        embed_spec, block_specs, head_spec, _, _ = self._build_graph_specs()
+        self._collect_parameter_arrays()
 
         graph_constants = {
             role: _constant_bindings(spec.schedule, spec.plan)
@@ -922,10 +820,8 @@ class Qwen35Runner:
                 built.append(executable)
             self._close_program_set_creator(record)
             if role == "full":
-                self._full_program_set = program_set
                 self.full_executables = tuple(executables)
             else:
-                self._delta_program_set = program_set
                 self.delta_executables = tuple(executables)
         self._transfer_spec(head_spec)
         self.head_executable = _prepare_graph_with_backend(
@@ -969,79 +865,12 @@ class Qwen35Runner:
             if executable is not None and not (id(executable.compiled) in compiled_ids or compiled_ids.add(id(executable.compiled)))
         )
 
-    @staticmethod
-    def _input_nbytes(executable: GraphExecutable, index: int) -> int:
-        reference = executable.plan.inputs[index]
-        node = executable.schedule.buffers[reference.logical_buffer_id].node
-        shape = tuple(getattr(node, "shape", node.spec.shape))
-        return int(cast(Any, np.prod(shape, dtype=np.int64))) * np.dtype(node.dtype).itemsize
-
     def _executable_diagnostics(
         self, executable: GraphExecutable | None
     ) -> dict[str, object] | None:
         if executable is None:
             return None
-        replay = executable.executable
-        modes = tuple(mode.name for mode in executable.plan.input_binding_modes)
-        input_names = tuple(executable.input_names)
-        input_bytes = tuple(
-            self._input_nbytes(executable, index)
-            for index in range(len(executable.plan.inputs))
-        )
-        stable_names = tuple(
-            name
-            for name, mode in zip(input_names, modes, strict=True)
-            if mode == InputBindingMode.STABLE.name
-        )
-        staged_names = tuple(
-            name
-            for name, mode in zip(input_names, modes, strict=True)
-            if mode == InputBindingMode.STAGED.name
-        )
-        planned_stable_bytes = sum(
-            size
-            for size, mode in zip(input_bytes, modes, strict=True)
-            if mode == InputBindingMode.STABLE.name
-        )
-        planned_staged_bytes = sum(
-            size
-            for size, mode in zip(input_bytes, modes, strict=True)
-            if mode == InputBindingMode.STAGED.name
-        )
-        resource = getattr(replay, "_replay_resource", None)
-        # Planned input bytes are the ABI accounting.  Only a bound replay
-        # resource is evidence that staging was actually allocated.
-        actual_replay_staging = (
-            int(cast(Any, resource).replay_staging_bytes)
-            if resource is not None and hasattr(resource, "replay_staging_bytes")
-            else 0
-        )
-        result: dict[str, object] = {
-            "replay_enabled": replay.replay_enabled,
-            "replay_reason": replay.replay_reason,
-            "input_names": input_names,
-            "input_binding_modes": modes,
-            "stable_input_names": stable_names,
-            "staged_input_names": staged_names,
-            "stable_input_count": len(stable_names),
-            "staged_input_count": len(staged_names),
-            "stable_input_bytes": planned_stable_bytes,
-            "staged_input_bytes": planned_staged_bytes,
-            "direct_input_count": len(stable_names),
-            "direct_input_bytes": planned_stable_bytes,
-            "planned_stable_input_bytes": planned_stable_bytes,
-            "planned_staged_input_bytes": planned_staged_bytes,
-            "planned_staged_bytes": planned_staged_bytes,
-            "replay_staging_bytes": actual_replay_staging,
-            "actual_replay_staging_bytes": actual_replay_staging,
-            "kernel_count": len(executable.compiled),
-        }
-        binding = getattr(resource, "binding_diagnostics", None)
-        if isinstance(binding, dict):
-            # Preserve backend-owned diagnostics without mixing actual replay
-            # accounting into the planned graph ABI fields above.
-            result["binding_diagnostics"] = dict(binding)
-        return result
+        return _graph_binding_diagnostics(executable, include_plan_details=True)
 
     def _role_execution_counts(
         self, role: str, executables: tuple[GraphExecutable, ...]
@@ -1272,18 +1101,6 @@ class Qwen35Runner:
             raise ValueError("token sequence exceeds Qwen cache capacity")
         return np.ascontiguousarray(values, dtype=np.int64)
 
-    def _run_graph(
-        self,
-        executable: GraphExecutable,
-        bindings: dict[str, object],
-        *,
-        profile: bool,
-    ) -> tuple[tuple[object, ...], object | None]:
-        if profile:
-            outputs, result = executable.run_profiled(bindings)
-            return outputs, result
-        return executable.run(bindings), None
-
     @staticmethod
     def _validate_gpu_proposal(
         value: object,
@@ -1302,18 +1119,6 @@ class Qwen35Runner:
                 f"{shape}/{dtype.name}/gpu"
             )
         return value
-
-    def _gpu_run_graph(
-        self,
-        executable: GraphExecutable,
-        bindings: dict[str, object],
-        *,
-        profile: bool,
-    ) -> tuple[tuple[object, ...], object | None]:
-        if profile:
-            outputs, result = executable.run_profiled(bindings)
-            return outputs, result
-        return executable.run(bindings), None
 
     def _gpu_commit(self, logits: object) -> np.ndarray:
         try:
@@ -1366,7 +1171,7 @@ class Qwen35Runner:
             _cuda_tensor(self._token_buffer, "token").fill_(int(token))
             _cuda_tensor(self._position_buffer, "position").fill_(int(self._position))
         profiles: list[GraphProfile] = []
-        embed_outputs, result = self._gpu_run_graph(
+        embed_outputs, result = _run_graph(
             self.embed_executable,
             {
                 "token": self._token_buffer,
@@ -1384,7 +1189,7 @@ class Qwen35Runner:
         delta_occurrence = 0
         for physical, layer_type in enumerate(self.config.layer_types):
             if layer_type == "full_attention":
-                outputs, result = self._gpu_run_graph(
+                outputs, result = _run_graph(
                     self.full_executables[full_occurrence],
                     {
                         "hidden": hidden,
@@ -1417,7 +1222,7 @@ class Qwen35Runner:
                 full_index += 1
                 full_occurrence += 1
             else:
-                outputs, result = self._gpu_run_graph(
+                outputs, result = _run_graph(
                     self.delta_executables[delta_occurrence],
                     {
                         "hidden": hidden,
@@ -1452,7 +1257,7 @@ class Qwen35Runner:
                 delta_index += 1
                 delta_occurrence += 1
 
-        logits_output, result = self._gpu_run_graph(
+        logits_output, result = _run_graph(
             self.head_executable,
             {
                 "hidden": hidden,
@@ -1478,7 +1283,7 @@ class Qwen35Runner:
         position = np.asarray([self._position], dtype=np.int64)
         profiles: list[GraphProfile] = []
         assert self.embed_executable is not None and self.head_executable is not None
-        embed_outputs, embed_profile = self._run_graph(
+        embed_outputs, embed_profile = _run_graph(
             self.embed_executable,
             {
                 "token": np.asarray([token], dtype=np.int64),
@@ -1500,7 +1305,7 @@ class Qwen35Runner:
         for physical_index, layer_type in enumerate(self.config.layer_types):
             if layer_type == "full_attention":
                 executable = self.full_executables[full_occurrence % 2]
-                outputs, result = self._run_graph(
+                outputs, result = _run_graph(
                     executable,
                     {
                         "hidden": hidden,
@@ -1540,7 +1345,7 @@ class Qwen35Runner:
                 full_occurrence += 1
             else:
                 executable = self.delta_executables[delta_occurrence % 2]
-                outputs, result = self._run_graph(
+                outputs, result = _run_graph(
                     executable,
                     {
                         "hidden": hidden,
@@ -1570,7 +1375,7 @@ class Qwen35Runner:
                 delta_index += 1
                 delta_occurrence += 1
 
-        logits_output, head_profile = self._run_graph(
+        logits_output, head_profile = _run_graph(
             self.head_executable,
             {
                 "hidden": hidden,
@@ -1728,13 +1533,9 @@ class Qwen35Runner:
                         first_error = error
         self.full_executables = ()
         self.delta_executables = ()
-        self._full_program_set = None
-        self._delta_program_set = None
         if self.device == "gpu":
             self.embed_executable = None
             self.head_executable = None
-            self._gpu_program_sets = {}
-            self._gpu_block_executables = {}
             self._gpu_parameter_bindings = ()
             self._gpu_block_templates = {}
             self._gpu_block_stable_nodes = {}

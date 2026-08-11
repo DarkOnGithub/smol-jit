@@ -161,15 +161,6 @@ class LinearMemoryProof:
         if self.guard_instruction_id is not None:
             _int(self.guard_instruction_id, "memory proof guard instruction ID", non_negative=True)
 
-    @property
-    def element_extent(self) -> int:
-        return self.extent
-
-    @property
-    def buffer_extent(self) -> int:
-        return self.extent
-
-
 class LinearAttrs:
     """Closed marker base for the attributes of one instruction."""
 

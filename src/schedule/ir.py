@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from .fusion.ir import Expr, ExprOp, Load, RangeKernel, render_kernel
+from .fusion.ir import ExprOp, Load, RangeKernel, render_kernel
 
 if TYPE_CHECKING:
     from core.tensor.tensor import TensorNode
@@ -28,7 +28,6 @@ class MaterializationReason(str, Enum):
     REQUESTED_OUTPUT = "REQUESTED_OUTPUT"
     INCOMPATIBLE_FANOUT = "INCOMPATIBLE_FANOUT"
     INCOMPATIBLE_REDUCTION_SCOPE = "INCOMPATIBLE_REDUCTION_SCOPE"
-    BACKEND_CAPABILITY = "BACKEND_CAPABILITY"
     KERNEL_INPUT_LIMIT = "KERNEL_INPUT_LIMIT"
     KERNEL_COMPLEXITY_LIMIT = "KERNEL_COMPLEXITY_LIMIT"
     FUTURE_SIDE_EFFECT = "FUTURE_SIDE_EFFECT"
@@ -68,10 +67,6 @@ def _node_label(node: object) -> str:
                 dtype_text = str(dtype)
         return f"{op}{shape_text}:{dtype_text}"
     return repr(node)
-
-
-def _identity_contains(value: object, values: tuple[object, ...]) -> bool:
-    return any(value is item for item in values)
 
 
 def _normalize_reason(reason: MaterializationReason | str) -> MaterializationReason:
@@ -181,35 +176,28 @@ def is_source_node(node: object) -> bool:
     return is_external_source_node(node) or is_inline_source_node(node)
 
 
-def _loads_in_expr(root: Expr) -> tuple[Load, ...]:
-    result: list[Load] = []
-    seen: set[int] = set()
-
-    def visit(expr: Expr) -> None:
-        if id(expr) in seen:
-            return
-        seen.add(id(expr))
-        if expr.op is ExprOp.LOAD and isinstance(expr.arg, Load):
-            result.append(expr.arg)
-        for child in expr.inputs:
-            visit(child)
-
-    visit(root)
-    return tuple(result)
-
-
 def _kernel_loads(kernel: RangeKernel) -> tuple[Load, ...]:
     roots = list(kernel.values)
     roots.extend(store.value for store in kernel.stores)
-    for store in kernel.stores:
-        roots.extend(store.indices)
+    roots.extend(index for store in kernel.stores for index in store.indices)
+    roots.extend(store.flat_offset for store in kernel.stores if store.flat_offset is not None)
     result: list[Load] = []
-    seen: set[int] = set()
-    for root in roots:
-        for load in _loads_in_expr(root):
-            if id(load) not in seen:
-                seen.add(id(load))
-                result.append(load)
+    seen_exprs: set[int] = set()
+    seen_loads: set[int] = set()
+    stack = list(reversed(roots))
+    while stack:
+        expr = stack.pop()
+        if id(expr) in seen_exprs:
+            continue
+        seen_exprs.add(id(expr))
+        if (
+            expr.op is ExprOp.LOAD
+            and isinstance(expr.arg, Load)
+            and id(expr.arg) not in seen_loads
+        ):
+            seen_loads.add(id(expr.arg))
+            result.append(expr.arg)
+        stack.extend(reversed(expr.inputs))
     return tuple(result)
 
 
@@ -274,39 +262,22 @@ class Schedule:
                         f"dependency index {dependency} for kernel {index} must point to an earlier kernel"
                     )
 
-        # The earlier-index rule makes cycles impossible, but retain an explicit
-        # graph check so this remains a useful diagnostic if ordering rules grow.
-        visiting: set[int] = set()
-        visited: set[int] = set()
-
-        def visit(index: int) -> None:
-            if index in visiting:
-                raise ValueError(f"dependency cycle detected at kernel {index}")
-            if index in visited:
-                return
-            visiting.add(index)
-            for dependency in self.dependencies[index]:
-                visit(dependency)
-            visiting.remove(index)
-            visited.add(index)
-
-        for index in range(kernel_count):
-            visit(index)
-
         self._validate_buffers_and_ownership()
         self._validate_boundaries()
         self._validate_load_dependencies()
 
     def _validate_buffers_and_ownership(self) -> None:
         buffers = self.buffers
+        buffers_by_node: dict[int, SymbolicBuffer] = {}
         for index, buffer in enumerate(buffers):
             if not isinstance(buffer, SymbolicBuffer):
                 raise TypeError(f"buffer {index} is not a SymbolicBuffer")
-            for previous in buffers[:index]:
-                if buffer.node is previous.node:
-                    raise ValueError(
-                        f"TensorNode {_node_label(buffer.node)} has duplicate symbolic buffers"
-                    )
+            node_id = id(buffer.node)
+            if node_id in buffers_by_node:
+                raise ValueError(
+                    f"TensorNode {_node_label(buffer.node)} has duplicate symbolic buffers"
+                )
+            buffers_by_node[node_id] = buffer
 
         for index, buffer in enumerate(buffers):
             if buffer.owner is None:
@@ -326,26 +297,27 @@ class Schedule:
                     f"source TensorNode {_node_label(buffer.node)} cannot have kernel ownership"
                 )
 
-        produced: list[tuple[TensorNode, int]] = []
+        produced: set[int] = set()
         for kernel_index, kernel in enumerate(self.kernels):
             for output in kernel.outputs:
                 if is_external_source_node(output):
                     raise ValueError(
                         f"kernel {kernel_index} cannot produce source TensorNode {_node_label(output)}"
                     )
-                if any(output is previous for previous, _ in produced):
+                output_id = id(output)
+                if output_id in produced:
                     raise ValueError(
                         f"TensorNode {_node_label(output)} is produced by multiple kernels"
                     )
-                produced.append((output, kernel_index))
-                matches = [buffer for buffer in buffers if buffer.node is output]
-                if len(matches) != 1:
+                produced.add(output_id)
+                buffer = buffers_by_node.get(output_id)
+                if buffer is None:
                     raise ValueError(
                         f"produced TensorNode {_node_label(output)} must have exactly one symbolic buffer"
                     )
-                if matches[0].owner != kernel_index:
+                if buffer.owner != kernel_index:
                     raise ValueError(
-                        f"symbolic buffer for {_node_label(output)} has owner {matches[0].owner}; expected kernel {kernel_index}"
+                        f"symbolic buffer for {_node_label(output)} has owner {buffer.owner}; expected kernel {kernel_index}"
                     )
 
         for buffer in buffers:
@@ -358,28 +330,30 @@ class Schedule:
                 )
 
     def _validate_boundaries(self) -> None:
-        seen: list[TensorNode] = []
+        seen: set[int] = set()
+        buffers_by_node = {id(buffer.node): buffer for buffer in self.buffers}
         for index, boundary in enumerate(self.boundaries):
             if not isinstance(boundary, Materialization):
                 raise TypeError(f"boundary {index} is not a Materialization")
-            if any(boundary.node is node for node in seen):
+            node_id = id(boundary.node)
+            if node_id in seen:
                 raise ValueError(
                     f"TensorNode {_node_label(boundary.node)} has duplicate materialization boundaries"
                 )
-            seen.append(boundary.node)
-            buffer = next(
-                (item for item in self.buffers if item.node is boundary.node), None
-            )
+            seen.add(node_id)
+            buffer = buffers_by_node.get(node_id)
             if buffer is None or buffer.owner is None:
                 raise ValueError(
                     f"boundary {_node_label(boundary.node)} does not refer to a retained materialization"
                 )
             if not isinstance(boundary.reason, MaterializationReason):
-                raise ValueError(
+                raise ValueError(  # noqa: TRY004
                     f"boundary {index} has an invalid materialization reason"
                 )
             if not isinstance(boundary.details, Mapping):
-                raise ValueError(f"boundary {index} details must be a mapping")
+                raise ValueError(  # noqa: TRY004
+                    f"boundary {index} details must be a mapping"
+                )
             if any(not isinstance(key, str) for key in boundary.details):
                 raise ValueError(f"boundary {index} detail keys must be strings")
 
@@ -392,7 +366,7 @@ class Schedule:
                     raise ValueError(
                         f"load buffer {_node_label(load.buffer)} is not represented by the schedule"
                     )
-                if not _identity_contains(load.buffer, kernel.inputs):
+                if not any(load.buffer is item for item in kernel.inputs):
                     raise ValueError(
                         f"kernel {kernel_index} load buffer {_node_label(load.buffer)} is not a declared kernel input"
                     )
@@ -416,7 +390,8 @@ class Schedule:
 def _render_detail(value: object) -> str:
     if isinstance(value, Mapping):
         entries = ", ".join(
-            f"{key!r}: {_render_detail(value[key])}" for key in sorted(value, key=str)
+            f"{key!r}: {_render_detail(item)}"
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
         )
         return "{" + entries + "}"
     if isinstance(value, (tuple, list)):

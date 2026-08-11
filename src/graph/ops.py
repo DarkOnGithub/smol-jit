@@ -2,14 +2,6 @@ from __future__ import annotations
 
 from enum import Enum, auto
 
-SEMANTIC_ATTR = "semantic"
-
-
-class GraphSemantic(str, Enum):
-    """Validated semantic markers attached to graph composite roots."""
-
-    NONLINEAR_ACTIVATION = "NONLINEAR_ACTIVATION"
-
 
 class GraphOp(Enum):
     """Primitive lazy graph operations grouped by source, elementwise, movement, indexing, and reduction roles.
@@ -53,36 +45,6 @@ class GraphOp(Enum):
     MAX = auto()
     ARGMAX = auto()
 
-    @property
-    def is_source(self) -> bool:
-        """Whether this operation creates a graph value without tensor inputs."""
-        return self in SOURCE_OPS
-
-    @property
-    def is_elementwise(self) -> bool:
-        """Whether this operation preserves the broadcasted logical shape."""
-        return self in ELEMENTWISE_OPS
-
-    @property
-    def is_view(self) -> bool:
-        """Whether this movement operation can describe a layout-only view."""
-        return self in VIEW_OPS
-
-    @property
-    def is_movement(self) -> bool:
-        """Whether this operation changes logical layout or combines dimensions."""
-        return self in MOVEMENT_OPS
-
-    @property
-    def is_indexing(self) -> bool:
-        """Whether this operation performs data-dependent indexed access."""
-        return self in INDEXING_OPS
-
-    @property
-    def is_reduction(self) -> bool:
-        """Whether this operation removes or collapses one or more axes."""
-        return self in REDUCTION_OPS
-
 
 SOURCE_OPS = frozenset({GraphOp.INPUT, GraphOp.CONST, GraphOp.ARANGE})
 ELEMENTWISE_OPS = frozenset(
@@ -111,33 +73,3 @@ VIEW_OPS = frozenset({GraphOp.RESHAPE, GraphOp.PERMUTE, GraphOp.EXPAND, GraphOp.
 MOVEMENT_OPS = VIEW_OPS | {GraphOp.CONCAT}
 INDEXING_OPS = frozenset({GraphOp.GATHER})
 REDUCTION_OPS = frozenset({GraphOp.SUM, GraphOp.MAX, GraphOp.ARGMAX})
-
-
-def is_source(op: GraphOp) -> bool:
-    """Classify a graph operation as a source."""
-    return op.is_source
-
-
-def is_elementwise(op: GraphOp) -> bool:
-    """Classify a graph operation as elementwise."""
-    return op.is_elementwise
-
-
-def is_view(op: GraphOp) -> bool:
-    """Classify a graph operation as a pure view movement."""
-    return op.is_view
-
-
-def is_movement(op: GraphOp) -> bool:
-    """Classify a graph operation as movement, including concat."""
-    return op.is_movement
-
-
-def is_indexing(op: GraphOp) -> bool:
-    """Classify a graph operation as indexed access."""
-    return op.is_indexing
-
-
-def is_reduction(op: GraphOp) -> bool:
-    """Classify a graph operation as a reduction."""
-    return op.is_reduction

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
 from typing import Any
@@ -13,6 +12,11 @@ import numpy as np
 
 from backends.backend import DeviceLike
 
+from ._loader_core import (
+    LoadReportBase,
+    as_float_array,
+    mismatch_details,
+)
 from .gpt2 import GPT, GPTConfig, _model_dtype
 
 _TRANSPOSED_SUFFIXES = frozenset(
@@ -28,30 +32,7 @@ _IGNORED_ATTENTION_BUFFER = re.compile(
 )
 
 
-@dataclass(frozen=True, slots=True)
-class LoadReport:
-    """Immutable result metadata for a GPT-2 state mapping."""
-
-    loaded: tuple[str, ...]
-    missing: tuple[str, ...]
-    unexpected: tuple[str, ...]
-    ignored: tuple[str, ...]
-
-    @property
-    def loaded_keys(self) -> tuple[str, ...]:
-        return self.loaded
-
-    @property
-    def missing_keys(self) -> tuple[str, ...]:
-        return self.missing
-
-    @property
-    def unexpected_keys(self) -> tuple[str, ...]:
-        return self.unexpected
-
-    @property
-    def ignored_keys(self) -> tuple[str, ...]:
-        return self.ignored
+LoadReport = LoadReportBase
 
 
 class GPT2StateDictError(RuntimeError):
@@ -62,29 +43,6 @@ class GPT2StateDictError(RuntimeError):
         self.report = report
 
 
-def _as_numpy(value: Any, key: str) -> np.ndarray:
-    """Convert NumPy and torch-like values without importing torch."""
-    candidate = value
-    detach = getattr(candidate, "detach", None)
-    if callable(detach):
-        candidate = detach()
-    cpu = getattr(candidate, "cpu", None)
-    if callable(cpu):
-        candidate = cpu()
-    to_numpy = getattr(candidate, "numpy", None)
-    if callable(to_numpy):
-        candidate = to_numpy()
-    try:
-        array = np.asarray(candidate)
-    except (TypeError, ValueError) as error:
-        raise TypeError(f"checkpoint value for {key!r} is not array-like") from error
-    if array.dtype.kind != "f":
-        raise TypeError(
-            f"checkpoint value for {key!r} must be floating point, got {array.dtype}"
-        )
-    return array
-
-
 def _normalize_value(
     key: str,
     value: Any,
@@ -93,7 +51,7 @@ def _normalize_value(
     *,
     transpose: bool,
 ) -> np.ndarray:
-    array = _as_numpy(value, key)
+    array = as_float_array(value, key)
     source_shape = expected_shape[::-1] if transpose else expected_shape
     if array.shape != source_shape:
         orientation = " before Conv1D transpose" if transpose else ""
@@ -106,12 +64,9 @@ def _normalize_value(
 
 
 def _strict_error(report: LoadReport) -> GPT2StateDictError:
-    details: list[str] = []
-    if report.missing:
-        details.append("missing keys: " + ", ".join(report.missing))
-    if report.unexpected:
-        details.append("unexpected keys: " + ", ".join(report.unexpected))
-    return GPT2StateDictError("GPT-2 checkpoint does not match model: " + "; ".join(details), report)
+    return GPT2StateDictError(
+        "GPT-2 checkpoint does not match model: " + mismatch_details(report), report
+    )
 
 
 def load_gpt2_state_dict(
@@ -138,7 +93,6 @@ def load_gpt2_state_dict(
     expected_names = tuple(expected)
     ignored: list[str] = []
     unexpected: list[str] = []
-    supplied: list[str] = []
     normalized: dict[str, np.ndarray] = {}
 
     for key, value in state_mapping.items():
@@ -150,7 +104,6 @@ def load_gpt2_state_dict(
         if key not in expected:
             unexpected.append(key)
             continue
-        supplied.append(key)
         transpose = any(key.endswith(suffix) for suffix in _TRANSPOSED_SUFFIXES)
         normalized[key] = _normalize_value(
             key,
@@ -170,10 +123,9 @@ def load_gpt2_state_dict(
             )
         normalized[tied_names[1]] = tied_values[0]
 
-    missing = tuple(name for name in expected_names if name not in normalized)
     report = LoadReport(
         loaded=tuple(name for name in expected_names if name in normalized),
-        missing=missing,
+        missing=tuple(name for name in expected_names if name not in normalized),
         unexpected=tuple(unexpected),
         ignored=tuple(ignored),
     )

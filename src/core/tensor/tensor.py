@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Self, cast
+from typing import Any, Self
 
 import numpy as np
 
 from backends.backend import DeviceLike
-from graph.ops import SEMANTIC_ATTR, GraphOp, GraphSemantic
+from graph.ops import GraphOp
 
 from .dtypes import (
     DEFAULT_DTYPE,
@@ -34,7 +34,6 @@ from .shape import (
     normalize_shape,
     reduction_shape,
 )
-from .shapetracker import ShapeTracker
 
 
 def _normalize_device(value: object) -> DeviceLike:
@@ -43,7 +42,7 @@ def _normalize_device(value: object) -> DeviceLike:
     normalized = value.strip().lower()
     if normalized not in {"cpu", "gpu"}:
         raise ValueError(f"invalid device kind: {normalized!r}")
-    return cast(DeviceLike, normalized)
+    return normalized
 
 
 def _freeze(value: Any) -> Any:
@@ -80,22 +79,15 @@ class TensorNode:
     inputs: tuple[TensorNode, ...] = ()
     spec: TensorSpec = field(default_factory=lambda: TensorSpec(()))
     attrs: Mapping[str, Any] = field(default_factory=dict)
-    shape_tracker: ShapeTracker | None = None
     name: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "inputs", tuple(self.inputs))
-        attrs = dict(self.attrs)
-        semantic = attrs.get(SEMANTIC_ATTR)
-        if semantic is not None:
-            if semantic != GraphSemantic.NONLINEAR_ACTIVATION:
-                raise ValueError(f"unsupported graph semantic marker: {semantic!r}")
-            attrs[SEMANTIC_ATTR] = GraphSemantic.NONLINEAR_ACTIVATION
         object.__setattr__(
             self,
             "attrs",
             MappingProxyType(
-                {key: _freeze(value) for key, value in attrs.items()}
+                {key: _freeze(value) for key, value in self.attrs.items()}
             ),
         )
 
@@ -132,15 +124,6 @@ class Tensor(
     def _wrap(cls, node: TensorNode) -> Self:
         return cls(node)
 
-    def _mark_semantic(self, semantic: GraphSemantic) -> Self:
-        """Return this root with one validated immutable graph marker."""
-        return type(self)._wrap(
-            replace(
-                self.node,
-                attrs={**self.node.attrs, SEMANTIC_ATTR: semantic},
-            )
-        )
-
     @property
     def shape(self) -> Shape:
         return self.node.shape
@@ -157,10 +140,6 @@ class Tensor(
     def ndim(self) -> int:
         return len(self.shape)
 
-    @property
-    def shape_tracker(self) -> ShapeTracker | None:
-        return self.node.shape_tracker
-
     @classmethod
     def _from_op(
         cls,
@@ -171,7 +150,6 @@ class Tensor(
         dtype: Any,
         device: DeviceLike,
         attrs: Mapping[str, Any] | None = None,
-        tracker: ShapeTracker | None = None,
         name: str | None = None,
     ) -> Self:
         """Construct a node after validating inputs, metadata, and device consistency."""
@@ -183,7 +161,7 @@ class Tensor(
         )
         if any(node.device != spec.device for node in nodes):
             raise ValueError("device mismatch: all tensor inputs must share a device")
-        return cls(TensorNode(op, nodes, spec, attrs or {}, tracker, name))
+        return cls(TensorNode(op, nodes, spec, attrs or {}, name=name))
 
     @classmethod
     def _ensure_tensor(
@@ -198,11 +176,9 @@ class Tensor(
             result = value if type(value) is cls else cls._wrap(value.node)
             if device is not None and result.device != _normalize_device(device):
                 raise ValueError("device mismatch: tensor devices must match")
-            return (
-                result
-                if dtype is None or result.dtype == normalize_dtype(dtype)
-                else result.cast(dtype)
-            )
+            if dtype is not None and result.dtype != normalize_dtype(dtype):
+                return result.cast(dtype)
+            return result
         return cls.tensor(
             value, dtype=dtype, device=device if device is not None else "cpu"
         )
@@ -212,13 +188,7 @@ class Tensor(
         cls, op: GraphOp, left: Any, right: Any, *, dtype: Any | None = None
     ) -> Tensor:
         """Build a broadcasted binary node, including scalar dtype coercion."""
-        reference = (
-            left
-            if isinstance(left, Tensor)
-            else right
-            if isinstance(right, Tensor)
-            else None
-        )
+        reference = _first_tensor(left, right)
         device: DeviceLike = reference.device if reference is not None else "cpu"
         lhs = cls._ensure_tensor(
             left,
@@ -278,18 +248,14 @@ class Tensor(
         )
 
 
-def _where(condition: Any, x: Any, y: Any) -> Tensor:
+def _first_tensor(*values: Any) -> Tensor | None:
+    return next((value for value in values if isinstance(value, Tensor)), None)
+
+
+def where(condition: Any, x: Any, y: Any) -> Tensor:
     """Build a broadcasted conditional-select primitive."""
-    branch_reference = x if isinstance(x, Tensor) else y if isinstance(y, Tensor) else None
-    reference = (
-        x
-        if isinstance(x, Tensor)
-        else y
-        if isinstance(y, Tensor)
-        else condition
-        if isinstance(condition, Tensor)
-        else None
-    )
+    branch_reference = _first_tensor(x, y)
+    reference = _first_tensor(x, y, condition)
     device: DeviceLike = reference.device if reference is not None else "cpu"
     cond = Tensor._ensure_tensor(condition, device=device)
     if not is_bool_dtype(cond.dtype):
@@ -315,46 +281,3 @@ def _where(condition: Any, x: Any, y: Any) -> Tensor:
         dtype=promote_dtype(lhs.dtype, rhs.dtype),
         device=device,
     )
-
-
-where = _where
-
-
-def matmul(left: Any, right: Any) -> Tensor:
-    """Delegate matrix multiplication to the lazy Tensor implementation."""
-    return Tensor._ensure_tensor(left).matmul(right)
-
-
-def bmm(left: Any, right: Any) -> Tensor:
-    """Delegate rank-three batched matrix multiplication."""
-    return Tensor._ensure_tensor(left).bmm(right)
-
-
-def concat(tensors: Iterable[Any], axis: int = 0) -> Tensor:
-    """Concatenate tensors lazily along one existing axis."""
-    return Tensor.concat(tensors, axis)
-
-
-cat = concat
-
-
-def stack(tensors: Iterable[Any], axis: int = 0) -> Tensor:
-    """Insert an axis and concatenate tensors lazily to form a stack."""
-    return Tensor.stack(tensors, axis)
-
-
-def split(
-    value: Any, sections: int | Sequence[int], axis: int = 0
-) -> tuple[Tensor, ...]:
-    """Split a tensor into statically sized lazy slices."""
-    return Tensor._ensure_tensor(value).split(sections, axis)
-
-
-def chunk(value: Any, chunks: int, axis: int = 0) -> tuple[Tensor, ...]:
-    """Split a tensor into at most ``chunks`` lazily sliced pieces."""
-    return Tensor._ensure_tensor(value).chunk(chunks, axis)
-
-
-def softmax(value: Any, axis: int = -1) -> Tensor:
-    """Delegate numerically stable softmax decomposition to Tensor."""
-    return Tensor._ensure_tensor(value).softmax(axis)

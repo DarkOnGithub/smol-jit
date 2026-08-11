@@ -46,7 +46,7 @@ def test_replay_source_is_static_and_uses_ordered_bindings() -> None:
 @pytest.mark.skipif(shutil.which("clang") is None, reason="requires clang")
 def test_replay_identity_and_function_table_are_deterministic() -> None:
     source = Tensor.input("replay_identity", (4,), dtype="float32")
-    schedule = create_schedule(source + 1, use_cache=False)
+    schedule = create_schedule(source + 1)
     memory_plan = plan_memory(schedule)
     backend = CBackend(COptions(clang_path=shutil.which("clang"), replay="required"))
     from execution import build_execution_plan, compile_schedule
@@ -71,7 +71,7 @@ def test_replay_identity_and_function_table_are_deterministic() -> None:
 @pytest.mark.skipif(shutil.which("clang") is None, reason="requires clang")
 def test_replay_runs_once_and_normal_resources_remain_usable() -> None:
     source = Tensor.input("replay_run", (4,), dtype="float32")
-    schedule = create_schedule(source + 1, use_cache=False)
+    schedule = create_schedule(source + 1)
     memory_plan = plan_memory(schedule)
     backend = CBackend(COptions(clang_path=shutil.which("clang"), replay="required"))
     from execution import build_execution_plan, compile_schedule, prepare
@@ -92,7 +92,7 @@ def test_replay_runs_once_and_normal_resources_remain_usable() -> None:
 @pytest.mark.parametrize("replay_mode", ["auto", "required"])
 def test_stable_plan_c_replay_accepts_bound_stable_inputs(replay_mode: str) -> None:
     source = Tensor.input(f"stable_c_replay_{replay_mode}", (4,), dtype="float32")
-    schedule = create_schedule(source + 1, use_cache=False)
+    schedule = create_schedule(source + 1)
     memory_plan = plan_memory(schedule)
     backend = CBackend(COptions(clang_path=shutil.which("clang"), replay=replay_mode))
     from execution import build_execution_plan, compile_schedule
@@ -127,7 +127,7 @@ def test_stable_plan_c_replay_accepts_bound_stable_inputs(replay_mode: str) -> N
 @pytest.mark.skipif(shutil.which("clang") is None, reason="requires clang")
 def test_shared_replay_program_set_keeps_second_c_executable_usable() -> None:
     source = Tensor.input("shared_replay_run", (4,), dtype="float32")
-    schedule = create_schedule(source + 1, use_cache=False)
+    schedule = create_schedule(source + 1)
     memory_plan = plan_memory(schedule)
     backend = CBackend(COptions(clang_path=shutil.which("clang"), replay="required"))
     from execution import build_execution_plan, compile_schedule
@@ -182,7 +182,7 @@ def test_shared_replay_program_set_keeps_second_c_executable_usable() -> None:
 def test_required_replay_preserves_parallel_private_reduction_results() -> None:
     source = Tensor.input("replay_private_reduction", (1_000, 1_000, 2), dtype="float32")
     result = source.sum(2)
-    schedule = create_schedule(result, use_cache=False)
+    schedule = create_schedule(result)
     memory_plan = plan_memory(schedule)
     backend = CBackend(COptions(clang_path=shutil.which("clang"), replay="required"))
     from execution import build_execution_plan, compile_schedule

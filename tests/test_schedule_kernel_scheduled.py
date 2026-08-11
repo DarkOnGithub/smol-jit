@@ -6,24 +6,9 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
-
-from core import Tensor
-from schedule import create_schedule
-from schedule.kernel import resolve_buffer_ids, schedule_global
-from schedule.fusion.ir import (
-    ArgReduce,
-    ExprFactory,
-    ExprOp,
-    Range,
-    RangeKind,
-    Reduce,
-    ReduceOp,
-    TieBreak,
-)
-
 from _schedule_kernel_helpers import (
-    loads_in_expr,
     lexical_statements,
+    loads_in_expr,
     nested_for_axis_ids,
     replace_first_statement,
     schedule_one,
@@ -34,6 +19,19 @@ from _schedule_kernel_helpers import (
     walk_expr,
 )
 
+from core import Tensor
+from schedule import create_schedule
+from schedule.fusion.ir import (
+    ArgReduce,
+    ExprFactory,
+    ExprOp,
+    Range,
+    RangeKind,
+    Reduce,
+    ReduceOp,
+    TieBreak,
+)
+from schedule.kernel import resolve_buffer_ids, schedule_global
 
 AxisBinding = scheduled.AxisBinding
 AxisPlan = scheduled.AxisPlan
@@ -337,7 +335,7 @@ def test_compound_reductions_are_inside_row_scope_before_inner_output_store_loop
 
 def test_multiple_stores_preserve_requested_source_store_order() -> None:
     source = Tensor.input("multi_store_scheduled", (4,), dtype="float32")
-    schedule = create_schedule((source + 1, source * 2), use_cache=False)
+    schedule = create_schedule((source + 1, source * 2))
     schedule.validate()
     kernel = schedule.kernels[0]
     ir = schedule_one(kernel, inputs=(11,), outputs=(21, 22))
@@ -352,7 +350,6 @@ def test_global_scheduler_preserves_dependency_order_and_global_buffer_ids() -> 
     producer = source + 1
     graph_schedule = create_schedule(
         (producer, producer.sum(1)),
-        use_cache=False,
     )
     graph_schedule.validate()
     assert len(graph_schedule.kernels) == 2

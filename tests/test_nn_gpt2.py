@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from backends.backend import DeviceLike
 
+from backends.backend import DeviceLike
 from core import Tensor
 from graph.ops import GraphOp
-from graph.traversal import topological_order_outputs
-from nn.models import GPT, GPTConfig, MLP
+from nn.models import GPT, MLP, GPTConfig
 from schedule import create_schedule
 from schedule.fusion.rangeify import rangeify
 
@@ -110,7 +109,7 @@ def test_gpu_gpt2_specs_and_schedule_preserve_device() -> None:
     assert all(input_tensor.device == "gpu" for input_tensor in (tokens, position, *keys, *values))
     outputs = (logits,) + tuple(output for pair in presents for output in pair)
     assert all(node.device == "gpu" for output in outputs for node in output.topo_sort())
-    schedule = create_schedule(outputs, use_cache=False)
+    schedule = create_schedule(outputs)
     schedule.validate()
 
 
@@ -160,13 +159,16 @@ def test_forward_step_outputs_can_be_scheduled() -> None:
     logits, presents = model.forward_step(tokens, position, keys, values)
     outputs = (logits,) + tuple(value for pair in presents for value in pair)
     rangeified = rangeify(tuple(output.node for output in outputs))
-    graph_nodes = topological_order_outputs(rangeified.outputs)
-    assert len(rangeified.demands) <= len(rangeified.kernel_groups) * len(graph_nodes)
-    assert all(
-        len({id(demand.node) for demand in group.demands}) == len(group.demands)
-        for group in rangeified.kernel_groups
+    requested_ids = {id(node) for node in rangeified.outputs}
+    grouped_ids = {
+        id(node) for group in rangeified.kernel_groups for node in group.outputs
+    }
+    assert len(rangeified.outputs) == len(outputs)
+    assert requested_ids <= grouped_ids
+    assert sum(len(group.outputs) for group in rangeified.kernel_groups) == len(
+        grouped_ids
     )
-    schedule = create_schedule(outputs, use_cache=False)
+    schedule = create_schedule(outputs)
     schedule.validate()
 
 

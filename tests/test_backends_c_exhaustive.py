@@ -1,41 +1,26 @@
-"""Exhaustive dispatch-table checks for the Phase 1 C renderer."""
+"""Exhaustive capability checks for the scalar C renderer."""
 
 from __future__ import annotations
 
 import numpy as np
 import pytest
 
-from backends.c.render import C_ALU_DISPATCH, CCapabilityError, C_COMPARE_DISPATCH, LINEAR_OP_RENDERERS, render_c_kernel
+from backends.c.render import render_c_kernel
 from schedule.kernel.linear import (
+    ALU_RULES,
     ALUAttrs,
     ALUOp,
-    ALU_RULES,
     BoundsPolicy,
     CompareAttrs,
     CompareOp,
     ConstAttrs,
     LinearInstr,
     LinearKernelIR,
-    LinearMemoryProof,
     LinearOp,
-    MemoryProofKind,
     Result,
     StoreAttrs,
     ValueType,
 )
-
-
-def test_linear_dispatch_is_exactly_the_closed_enum() -> None:
-    assert set(LINEAR_OP_RENDERERS) == set(LinearOp)
-
-
-def test_alu_dispatch_and_schema_rules_are_exactly_closed() -> None:
-    assert set(C_ALU_DISPATCH) == set(ALUOp)
-    assert set(ALU_RULES) == set(ALUOp)
-
-
-def test_compare_dispatch_is_exactly_closed() -> None:
-    assert set(C_COMPARE_DISPATCH) == set(CompareOp)
 
 
 @pytest.mark.parametrize("op", tuple(ALUOp))
@@ -82,10 +67,5 @@ def test_structurally_valid_unproven_memory_is_never_emitted(bounds: BoundsPolic
         operands = (0, 1, 2)
     instructions.append(LinearInstr(3, LinearOp.STORE, None, operands, attrs))
     kernel = LinearKernelIR((), (5,), 0, tuple(instructions))
-    with pytest.raises(CCapabilityError, match="STORE.*producer bounds proof"):
+    with pytest.raises(ValueError, match="memory proofs must cover"):
         render_c_kernel(kernel)
-
-
-def test_memory_proof_types_are_facade_exports() -> None:
-    proof = LinearMemoryProof(1, 2, BoundsPolicy.ERROR, MemoryProofKind.SCHEDULE_BOUNDS, 3)
-    assert proof.extent == 3

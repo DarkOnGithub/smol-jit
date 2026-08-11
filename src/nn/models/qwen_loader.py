@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Any
@@ -14,6 +14,11 @@ from safetensors import safe_open
 
 from backends.backend import DeviceLike
 
+from ._loader_core import (
+    LoadReportBase,
+    as_float_array,
+    mismatch_details,
+)
 from .qwen import QWEN_LANGUAGE_MODEL_PREFIX, Qwen35, Qwen35Config
 
 _VISUAL_KEY = re.compile(
@@ -32,30 +37,7 @@ class _ResolvedCheckpoint:
     trusted_remote: bool
 
 
-@dataclass(frozen=True, slots=True)
-class QwenLoadReport:
-    """Immutable result metadata for a Qwen state mapping."""
-
-    loaded: tuple[str, ...]
-    missing: tuple[str, ...]
-    unexpected: tuple[str, ...]
-    ignored: tuple[str, ...]
-
-    @property
-    def loaded_keys(self) -> tuple[str, ...]:
-        return self.loaded
-
-    @property
-    def missing_keys(self) -> tuple[str, ...]:
-        return self.missing
-
-    @property
-    def unexpected_keys(self) -> tuple[str, ...]:
-        return self.unexpected
-
-    @property
-    def ignored_keys(self) -> tuple[str, ...]:
-        return self.ignored
+QwenLoadReport = LoadReportBase
 
 
 class QwenStateDictError(RuntimeError):
@@ -66,69 +48,36 @@ class QwenStateDictError(RuntimeError):
         self.report = report
 
 
-def _error(
-    message: str,
-    expected: tuple[str, ...],
-    *,
-    loaded: tuple[str, ...] = (),
-    unexpected: tuple[str, ...] = (),
-    ignored: tuple[str, ...] = (),
-) -> QwenStateDictError:
-    report = QwenLoadReport(
-        loaded=loaded,
-        missing=tuple(name for name in expected if name not in loaded),
-        unexpected=unexpected,
-        ignored=ignored,
-    )
-    return QwenStateDictError(message, report)
-
-
 def _strict_error(report: QwenLoadReport) -> QwenStateDictError:
-    details: list[str] = []
-    if report.missing:
-        details.append("missing keys: " + ", ".join(report.missing))
-    if report.unexpected:
-        details.append("unexpected keys: " + ", ".join(report.unexpected))
     return QwenStateDictError(
-        "Qwen3.5 checkpoint does not match model: " + "; ".join(details), report
+        "Qwen3.5 checkpoint does not match model: " + mismatch_details(report), report
+    )
+
+
+def _load_report(
+    expected: Sequence[str],
+    loaded: Mapping[str, object],
+    *,
+    unexpected: Sequence[str] = (),
+    ignored: Sequence[str] = (),
+) -> QwenLoadReport:
+    return QwenLoadReport(
+        loaded=tuple(name for name in expected if name in loaded),
+        missing=tuple(name for name in expected if name not in loaded),
+        unexpected=tuple(unexpected),
+        ignored=tuple(ignored),
     )
 
 
 def _as_numpy(value: Any, key: str) -> np.ndarray:
     """Convert NumPy and torch-like values without importing Transformers."""
-    candidate = value
-    detach = getattr(candidate, "detach", None)
-    if callable(detach):
-        candidate = detach()
-    cpu = getattr(candidate, "cpu", None)
-    if callable(cpu):
-        candidate = cpu()
-    to_numpy = getattr(candidate, "numpy", None)
-    if callable(to_numpy):
-        try:
-            candidate = to_numpy()
-        except (TypeError, RuntimeError):
-            # torch.bfloat16 cannot be converted directly by some torch/NumPy
-            # combinations.  float() is transport-only and the destination
-            # engine dtype conversion happens below.
-            as_float = getattr(candidate, "float", None)
-            if not callable(as_float):
-                raise
-            float_value: Any = as_float()
-            candidate = float_value.numpy()
     try:
-        array = np.asarray(candidate)
-    except (TypeError, ValueError) as error:
+        return as_float_array(value, key, allow_float_fallback=True)
+    except TypeError as error:
         raise QwenStateDictError(
-            f"checkpoint value for {key!r} is not array-like",
+            str(error),
             QwenLoadReport((), (), (key,), ()),
         ) from error
-    if array.dtype.kind != "f":
-        raise QwenStateDictError(
-            f"checkpoint value for {key!r} must be floating point, got {array.dtype}",
-            QwenLoadReport((), (), (key,), ()),
-        )
-    return array
 
 
 def _canonical_key(key: str) -> str:
@@ -211,12 +160,11 @@ def load_qwen_state_dict(
             unexpected.append(raw_key)
             continue
         if canonical in supplied_keys:
-            loaded = tuple(name for name in expected_names if name in normalized)
-            report = QwenLoadReport(
-                loaded=loaded,
-                missing=tuple(name for name in expected_names if name not in normalized),
-                unexpected=tuple(unexpected) + (raw_key, supplied_keys[canonical]),
-                ignored=tuple(ignored),
+            report = _load_report(
+                expected_names,
+                normalized,
+                unexpected=(*unexpected, raw_key, supplied_keys[canonical]),
+                ignored=ignored,
             )
             raise QwenStateDictError(
                 f"duplicate normalized Qwen key {canonical!r} from "
@@ -228,24 +176,20 @@ def load_qwen_state_dict(
                 raw_key, value, tuple(expected[canonical].shape), target_dtype
             )
         except (QwenStateDictError, ValueError, TypeError) as error:
-            loaded = tuple(name for name in expected_names if name in normalized)
-            report = QwenLoadReport(
-                loaded=loaded,
-                missing=tuple(name for name in expected_names if name not in normalized),
-                unexpected=tuple(unexpected),
-                ignored=tuple(ignored),
+            report = _load_report(
+                expected_names,
+                normalized,
+                unexpected=unexpected,
+                ignored=ignored,
             )
-            if isinstance(error, QwenStateDictError):
-                raise QwenStateDictError(str(error), report) from error
             raise QwenStateDictError(str(error), report) from error
         supplied_keys[canonical] = raw_key
 
-    loaded = tuple(name for name in expected_names if name in normalized)
-    report = QwenLoadReport(
-        loaded=loaded,
-        missing=tuple(name for name in expected_names if name not in normalized),
-        unexpected=tuple(unexpected),
-        ignored=tuple(ignored),
+    report = _load_report(
+        expected_names,
+        normalized,
+        unexpected=unexpected,
+        ignored=ignored,
     )
     if strict and (report.missing or report.unexpected):
         raise _strict_error(report)
@@ -513,6 +457,7 @@ def _classify_manifest(
     headers: Mapping[str, tuple[tuple[int, ...], str]],
     expected: Mapping[str, tuple[int, ...]],
 ) -> tuple[QwenLoadReport, dict[str, tuple[str, Path]]]:
+    expected_names = tuple(expected)
     expected_raw: dict[str, tuple[str, Path]] = {}
     unexpected: list[str] = []
     ignored: list[str] = []
@@ -525,46 +470,43 @@ def _classify_manifest(
             unexpected.append(raw_key)
             continue
         if canonical in expected_raw:
-            loaded = tuple(name for name in expected if name in expected_raw)
             previous_raw = expected_raw[canonical][0]
             raise QwenStateDictError(
                 f"duplicate normalized Qwen key {canonical!r} from {previous_raw!r} and {raw_key!r}",
-                QwenLoadReport(
-                    loaded,
-                    tuple(name for name in expected if name not in expected_raw),
-                    tuple(unexpected) + (raw_key, previous_raw),
-                    tuple(ignored),
+                _load_report(
+                    expected_names,
+                    expected_raw,
+                    unexpected=(*unexpected, raw_key, previous_raw),
+                    ignored=ignored,
                 ),
             )
         shape, dtype = headers[raw_key]
-        loaded = tuple(name for name in expected if name in expected_raw)
         if shape != expected[canonical]:
             raise QwenStateDictError(
                 f"shape mismatch for {raw_key!r}: expected {expected[canonical]}, got {shape}",
-                QwenLoadReport(
-                    loaded,
-                    tuple(name for name in expected if name not in expected_raw),
-                    tuple(unexpected),
-                    tuple(ignored),
+                _load_report(
+                    expected_names,
+                    expected_raw,
+                    unexpected=unexpected,
+                    ignored=ignored,
                 ),
             )
         if str(dtype).upper() not in _ALLOWED_SAFE_DTYPES:
             raise QwenStateDictError(
                 f"unsupported floating dtype {dtype!r} for {raw_key!r}",
-                QwenLoadReport(
-                    loaded,
-                    tuple(name for name in expected if name not in expected_raw),
-                    tuple(unexpected),
-                    tuple(ignored),
+                _load_report(
+                    expected_names,
+                    expected_raw,
+                    unexpected=unexpected,
+                    ignored=ignored,
                 ),
             )
         expected_raw[canonical] = (raw_key, path)
-    loaded = tuple(name for name in expected if name in expected_raw)
-    report = QwenLoadReport(
-        loaded=loaded,
-        missing=tuple(name for name in expected if name not in expected_raw),
-        unexpected=tuple(unexpected),
-        ignored=tuple(ignored),
+    report = _load_report(
+        expected_names,
+        expected_raw,
+        unexpected=unexpected,
+        ignored=ignored,
     )
     if report.missing or report.unexpected:
         raise _strict_error(report)

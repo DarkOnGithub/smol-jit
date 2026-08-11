@@ -8,16 +8,18 @@ tensor API), while coordinates may be arbitrary expression DAGs.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from math import prod
-from typing import Any, Iterable, Sequence
+from typing import Any
 
 import numpy as np
+
 from core.tensor.dtypes import normalize_dtype
 from core.tensor.shape import (
     broadcast_shapes,
-    normalize_axis,
     normalize_axes,
+    normalize_axis,
     normalize_shape,
     reduction_shape,
 )
@@ -31,7 +33,6 @@ from .ir import (
     RangeKind,
     default_factory,
 )
-
 
 Shape = tuple[int, ...]
 
@@ -192,6 +193,20 @@ def reshape_coordinates(
         )
     maker = _factory(factory)
     dtype = output_coordinates[0].dtype if output_coordinates else np.dtype(np.int64)
+    source_core = tuple(extent for extent in source_shape if extent != 1)
+    output_core = tuple(extent for extent in output_shape if extent != 1)
+    if source_core == output_core:
+        coordinates = iter(
+            coordinate
+            for coordinate, extent in zip(
+                output_coordinates, output_shape, strict=True
+            )
+            if extent != 1
+        )
+        return tuple(
+            maker.constant(0, dtype=dtype) if extent == 1 else next(coordinates)
+            for extent in source_shape
+        )
     flat = maker.constant(0, dtype=dtype)
     for coordinate, extent in zip(output_coordinates, output_shape):
         flat = _add(maker, _mul(maker, flat, extent), coordinate)
@@ -476,9 +491,9 @@ def reduction_source_coordinates(
 
     source_shape = normalize_shape(source_shape)
     if not isinstance(keepdims, (bool, np.bool_)):
-        raise ValueError("keepdims must be a boolean")
+        raise ValueError("keepdims must be a boolean")  # noqa: TRY004
     axes = normalize_axes(
-        axes if isinstance(axes, (int, tuple, list)) else tuple(axes), len(source_shape)
+        axes if isinstance(axes, int) else tuple(axes), len(source_shape)
     )
     if not axes:
         raise ValueError("reduction axes must not be empty")
@@ -505,9 +520,8 @@ def reduction_source_coordinates(
         if source_axis in reduced:
             source_coordinates.append(reduction_coordinates[source_axis])
             if keepdims:
-                output_axis += (
-                    1  # consume, but intentionally ignore, extent-one output coordinate
-                )
+                # Consume the extent-one output coordinate.
+                output_axis += 1
         else:
             source_coordinates.append(output_coordinates[output_axis])
             output_axis += 1

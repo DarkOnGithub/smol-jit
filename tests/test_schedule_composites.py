@@ -81,7 +81,7 @@ def test_forced_map_boundary_before_reduce_has_no_dead_singleton_group() -> None
         reduced.node,
         mapped.node,
     )
-    assert all(group.demands for group in rangeified.kernel_groups)
+    assert all(group.outputs for group in rangeified.kernel_groups)
     assert [kernel.outputs for kernel in lowered.kernels] == [
         (mapped.node,),
         (reduced.node,),

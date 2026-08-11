@@ -215,6 +215,8 @@ def _kernel_roots(kernel: RangeKernel) -> tuple[Expr, ...]:
     roots: list[Expr] = list(kernel.values)
     for store in kernel.stores:
         roots.extend((store.value, *store.indices))
+        if store.flat_offset is not None:
+            roots.append(store.flat_offset)
     return tuple(roots)
 
 
@@ -391,8 +393,11 @@ def _store_placement(
     """Return a store's axis scope merged with all reduction dependencies."""
     loop_ids = {range_.id for range_ in kernel.loop_ranges}
     store = kernel.stores[store_index]
+    roots = (store.value, *store.indices) + (
+        () if store.flat_offset is None else (store.flat_offset,)
+    )
     axis_scope = _scope_for_refs(
-        _axis_refs_many((store.value, *store.indices), loop_ids),
+        _axis_refs_many(roots, loop_ids),
         kernel,
         bindings,
         loop_axes,
@@ -400,7 +405,7 @@ def _store_placement(
     dependent_scope = max(
         (
             placement[id(expr)]
-            for expr in _reductions_in_roots((store.value, *store.indices), reductions)
+            for expr in _reductions_in_roots(roots, reductions)
         ),
         default=axis_scope,
     )
@@ -492,7 +497,7 @@ def schedule_kernel(
     plan = planner(kernel)
     if not isinstance(plan, AxisPlan):
         raise TypeError("schedule policy plan_axes must return an AxisPlan")
-    _validate_axis_plan(kernel, plan)
+    _validate_axes_and_bindings(kernel, plan.axes, plan.bindings)
     scheduled = ScheduledKernelIR(
         kernel,
         tuple(input_buffer_ids),
@@ -613,15 +618,23 @@ def _validate_binding_extent(binding: RangeBinding, axes: dict[int, ScheduledAxi
         )
 
 
-def _validate_axis_plan(kernel: RangeKernel, plan: AxisPlan) -> None:
-    """Reject malformed policy output before constructing the common body."""
+def _validate_axes_and_bindings(
+    kernel: RangeKernel,
+    axes: tuple[ScheduledAxis, ...],
+    bindings: tuple[RangeBinding, ...],
+) -> tuple[
+    dict[int, ScheduledAxis],
+    dict[int, RangeBinding],
+    tuple[Expr, ...],
+]:
+    """Validate the axis plan shared by policy output and Scheduled IR."""
     axis_map: dict[int, ScheduledAxis] = {}
-    for axis in plan.axes:
+    for axis in axes:
         if axis.id in axis_map:
             raise ValueError(f"duplicate scheduled axis id {axis.id}")
         axis_map[axis.id] = axis
     binding_map: dict[int, RangeBinding] = {}
-    for binding in plan.bindings:
+    for binding in bindings:
         if binding.range_id in binding_map:
             raise ValueError(f"duplicate binding for range r{binding.range_id}")
         if any(axis_id not in axis_map for axis_id in binding.axis_ids):
@@ -630,16 +643,23 @@ def _validate_axis_plan(kernel: RangeKernel, plan: AxisPlan) -> None:
             )
         binding_map[binding.range_id] = binding
         _validate_binding_extent(binding, axis_map)
+    reductions = _discover_reductions(kernel)
     logical = {range_.id: range_ for range_ in kernel.loop_ranges}
-    for reduction in _discover_reductions(kernel):
+    for reduction in reductions:
         for range_ in _reduction_metadata(reduction).ranges:
             logical[range_.id] = range_
     if set(binding_map) != set(logical):
-        raise ValueError("policy axis plan bindings do not cover source ranges")
+        missing = sorted(set(logical) - set(binding_map))
+        extra = sorted(set(binding_map) - set(logical))
+        raise ValueError(
+            "range bindings do not match source ranges "
+            f"(missing={missing}, extra={extra})"
+        )
     for range_id, range_ in logical.items():
         if binding_map[range_id].extent != range_.extent:
             raise ValueError(f"binding extent for range r{range_id} does not match source range")
-    _validate_parallel_candidates(kernel, plan.axes, binding_map)
+    _validate_parallel_candidates(kernel, axes, binding_map)
+    return axis_map, binding_map, reductions
 
 
 def _validate_parallel_candidates(
@@ -784,7 +804,10 @@ def _validate_body(
             defined.append(statement.expression)
         elif isinstance(statement, WriteStore):
             store = scheduled.source.stores[statement.store_index]
-            for expr in _reductions_in_roots((store.value, *store.indices), source_reductions):
+            roots = (store.value, *store.indices) + (
+                () if store.flat_offset is None else (store.flat_offset,)
+            )
+            for expr in _reductions_in_roots(roots, source_reductions):
                 if not any(expr is item for item in defined):
                     raise ValueError("reduction result used before definition")
 
@@ -803,33 +826,9 @@ def validate_scheduled_kernel(scheduled: ScheduledKernelIR) -> None:
     if len(scheduled.output_buffer_ids) != len(source.outputs):
         raise ValueError("output buffer ID count does not match source outputs")
     axes = scheduled.axes
-    axis_map: dict[int, ScheduledAxis] = {}
-    for axis in axes:
-        if axis.id in axis_map:
-            raise ValueError(f"duplicate scheduled axis id {axis.id}")
-        axis_map[axis.id] = axis
-    binding_map: dict[int, RangeBinding] = {}
-    for binding in scheduled.bindings:
-        if binding.range_id in binding_map:
-            raise ValueError(f"duplicate binding for range r{binding.range_id}")
-        if any(axis_id not in axis_map for axis_id in binding.axis_ids):
-            raise ValueError(f"binding for range r{binding.range_id} references an undeclared axis")
-        binding_map[binding.range_id] = binding
-        _validate_binding_extent(binding, axis_map)
-
-    reductions = _discover_reductions(source)
-    logical_ranges: dict[int, Range] = {range_.id: range_ for range_ in source.loop_ranges}
-    for reduction in reductions:
-        for range_ in _reduction_metadata(reduction).ranges:
-            logical_ranges[range_.id] = range_
-    if set(binding_map) != set(logical_ranges):
-        missing = sorted(set(logical_ranges) - set(binding_map))
-        extra = sorted(set(binding_map) - set(logical_ranges))
-        raise ValueError(f"range bindings do not match source ranges (missing={missing}, extra={extra})")
-    for range_id, range_ in logical_ranges.items():
-        if binding_map[range_id].extent != range_.extent:
-            raise ValueError(f"binding extent for range r{range_id} does not match its logical range")
-    _validate_parallel_candidates(source, axes, binding_map)
+    axis_map, binding_map, reductions = _validate_axes_and_bindings(
+        source, axes, scheduled.bindings
+    )
 
     loop_axes = _serial_loop_axes(source, axes, binding_map)
     _validate_body(scheduled, reductions, binding_map, axis_map, loop_axes)

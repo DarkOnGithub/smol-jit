@@ -26,11 +26,13 @@ class CBackend(Backend):
             "c",
             "cpu",
             schedule_policy=CSchedulePolicy(),
-            supports_parallel_compile=False,
         )
 
     def compile(self, kernel: object) -> ccompiler.CKernelResource:
         return ccompiler.compile_c_kernel(kernel, self.options)
+
+    def compatibility_signature(self) -> object:
+        return (super().compatibility_signature(), self.options)
 
     def validate_resource(self, resource: object, device: Literal["cpu", "gpu"]) -> None:
         if type(resource) is not ccompiler.CKernelResource:

@@ -171,6 +171,8 @@ class _Linearizer:
             visit(store.value)
             for index in store.indices:
                 visit(index)
+            if store.flat_offset is not None:
+                visit(store.flat_offset)
         for statement in self._scheduled_statements(self.scheduled.body):
             if isinstance(statement, ComputeReduction):
                 visit(statement.expression)
@@ -763,7 +765,11 @@ class _Linearizer:
             )
             bounds = self._and(bounds, check_bounds)
 
-        offset = self._flat_offset(load.buffer, load.indices, active, index_overrides)
+        offset = (
+            self._cast(self._lower_expr(load.flat_offset, active), np.dtype(np.int64))
+            if load.flat_offset is not None and not index_overrides
+            else self._flat_offset(load.buffer, load.indices, active, index_overrides)
+        )
         predicate = active
         if load.predicate is not None:
             predicate = self._and(predicate, self._lower_expr(load.predicate, active))
@@ -831,7 +837,11 @@ class _Linearizer:
         return result
 
     def _lower_store(self, store: SourceStore) -> None:
-        offset = self._flat_offset(store.output, store.indices, None)
+        offset = (
+            self._cast(self._lower_expr(store.flat_offset), np.dtype(np.int64))
+            if store.flat_offset is not None
+            else self._flat_offset(store.output, store.indices, None)
+        )
         value = self._lower_expr(store.value, None)
         offset_shape = self.value_types[offset].shape
         value_type = self.value_types[value]

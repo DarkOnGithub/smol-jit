@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import importlib.util
-from pathlib import Path
-
 import pytest
 
+import run as cli
 from core import Tensor
 from observability import observer_scope, stage
 from schedule import create_schedule, plan_memory
@@ -25,17 +23,15 @@ class _Observer:
     ) -> None:
         self.records.append(("progress", name, completed, total))
 
+
 def test_observer_scope_nests_and_restores() -> None:
     outer = _Observer()
     inner = _Observer()
-    with observer_scope(outer):
-        with stage("outer"):
-            with observer_scope(inner):
-                with stage("inner"):
-                    pass
-            with pytest.raises(ValueError):
-                with stage("failure"):
-                    raise ValueError("expected")
+    with observer_scope(outer), stage("outer"):
+        with observer_scope(inner), stage("inner"):
+            pass
+        with pytest.raises(ValueError), stage("failure"):
+            raise ValueError("expected")
 
     assert [record[1] for record in inner.records if record[0] in {"start", "end"}] == [
         "inner",
@@ -51,7 +47,7 @@ def test_representative_schedule_stages_emit() -> None:
     observer = _Observer()
     value = Tensor.input("value", (4,)) + 1
     with observer_scope(observer):
-        schedule = create_schedule(value, use_cache=False)
+        schedule = create_schedule(value)
         plan_memory(schedule)
 
     names = [record[1] for record in observer.records if record[0] == "start"]
@@ -65,16 +61,16 @@ def test_representative_schedule_stages_emit() -> None:
     assert ("progress", "scheduler.schedule_build", len(schedule.kernels), len(schedule.kernels)) in observer.records
 
 
-def test_cli_flag_and_stderr_observer_format(capsys: pytest.CaptureFixture[str]) -> None:
-    path = Path(__file__).parents[1] / "run.py"
-    spec = importlib.util.spec_from_file_location("smol_infer_run", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-
-    args = module.build_parser().parse_args(["--no-progress"])
+def test_cli_flag_and_stderr_observer_format(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = cli.build_parser().parse_args(["--no-progress"])
     assert args.no_progress is True
-    module.StderrObserver().on_stage_start("test.phase")
+    times = iter((10.0, 10.25))
+    monkeypatch.setattr(cli.time, "perf_counter", lambda: next(times))
+    observer = cli.StderrObserver()
+    observer.on_stage_start("run.model_load")
+    observer.on_stage_end("run.model_load")
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == "progress start test.phase\n"
+    assert captured.err == "[done] Model loaded (0.25s)\n"

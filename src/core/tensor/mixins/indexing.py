@@ -23,18 +23,18 @@ class IndexingTensorMixin:
             raise TypeError("gather indices must use an integer dtype")
         axis = normalize_axis(axis, self.ndim)
         if indices.ndim == self.ndim:
-            output = list(indices.shape)
+            output = indices.shape
             for current, (source, selected) in enumerate(
                 zip(self.shape, indices.shape, strict=True)
             ):
                 if current != axis:
                     broadcast_shapes((source,), (selected,))
         else:
-            output = list(self.shape[:axis] + indices.shape + self.shape[axis + 1 :])
+            output = self.shape[:axis] + indices.shape + self.shape[axis + 1 :]
         return type(self)._from_op(
             GraphOp.GATHER,
             (self, indices),
-            shape=tuple(output),
+            shape=output,
             dtype=self.dtype,
             device=self.device,
             attrs={"axis": axis},
@@ -42,13 +42,13 @@ class IndexingTensorMixin:
 
     def embedding(self: Tensor, indices: Any) -> Tensor:
         """Look up vocabulary rows and append the table's feature dimensions."""
-        values = type(self)._ensure_tensor(indices, device=self.device)
-        if not is_integer_dtype(values.dtype):
+        indices = type(self)._ensure_tensor(indices, device=self.device)
+        if not is_integer_dtype(indices.dtype):
             raise TypeError("embedding indices must use an integer dtype")
         return type(self)._from_op(
             GraphOp.GATHER,
-            (self, values),
-            shape=values.shape + self.shape[1:],
+            (self, indices),
+            shape=indices.shape + self.shape[1:],
             dtype=self.dtype,
             device=self.device,
             attrs={"axis": 0},

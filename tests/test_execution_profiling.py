@@ -12,7 +12,7 @@ def test_profile_records_are_immutable_and_validate_modes() -> None:
     result = ProfileResult(
         "per_kernel", 30, 20, (timing,), 1, True
     )
-    assert result.kernel_timings == (timing,)
+    assert result.kernel_ns == (timing,)
     with pytest.raises(FrozenInstanceError):
         result.total_ns = 31  # type: ignore[misc]
     with pytest.raises(ValueError):
@@ -21,10 +21,9 @@ def test_profile_records_are_immutable_and_validate_modes() -> None:
         KernelTiming(0, 0, -1)
 
 
-def test_profile_mapping_is_canonicalized_without_overhead_inference() -> None:
-    result = ProfileResult("replay", 100, 60, {(2, 9): 40}, 1, True)
-    assert result.kernel_ns == (KernelTiming(2, 9, 40),)
-    assert not hasattr(result, "launch_overhead_ns")
+def test_profile_timings_require_exact_records() -> None:
+    with pytest.raises(TypeError, match="exact tuple"):
+        ProfileResult("replay", 100, 60, {(2, 9): 40}, 1, True)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(

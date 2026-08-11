@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, cast
 
-from backends.backend import BackendCapabilities
-from graph.canonicalize import canonicalize_graph_outputs, graph_cache_key_outputs
+from graph.canonicalize import canonicalize_graph_outputs
 from graph.ops import GraphOp
 from graph.traversal import compute_users_outputs, topological_order_outputs
 from observability import progress, stage
@@ -21,10 +21,8 @@ from .ir import (
     Schedule,
     SymbolicBuffer,
     is_external_source_node,
+    is_source_node,
 )
-
-_CACHE: dict[tuple[object, ...], Schedule] = {}
-_CACHE_HITS = 0
 
 
 def _node(value: object) -> object:
@@ -37,7 +35,7 @@ def _normalize_outputs(outputs: object) -> tuple[Any, ...]:
         values = (_node(outputs),)
     else:
         try:
-            values = tuple(_node(value) for value in outputs)  # type: ignore[union-attr]
+            values = tuple(_node(value) for value in cast(Iterable[object], outputs))
         except TypeError as error:
             raise TypeError(
                 "outputs must be a Tensor, TensorNode, or non-empty iterable"
@@ -49,12 +47,18 @@ def _normalize_outputs(outputs: object) -> tuple[Any, ...]:
     return values
 
 
-def _same_node(left: object, right: object) -> bool:
-    return left is right
-
-
 def _contains_node(nodes: Iterable[object], target: object) -> bool:
-    return any(_same_node(node, target) for node in nodes)
+    return any(node is target for node in nodes)
+
+
+def _unique_nodes(nodes: Iterable[Any]) -> tuple[Any, ...]:
+    result: list[Any] = []
+    seen: set[int] = set()
+    for node in nodes:
+        if id(node) not in seen:
+            seen.add(id(node))
+            result.append(node)
+    return tuple(result)
 
 
 def _add_forced(
@@ -64,66 +68,13 @@ def _add_forced(
     details: dict[str, object],
     requested: tuple[Any, ...],
 ) -> None:
-    if (
-        is_external_source_node(node)
-        or node.op is GraphOp.ARANGE
-        or node.op is GraphOp.CONST
-    ):
+    if is_source_node(node):
         return
     if _contains_node(requested, node):
-        raise ValueError(
-            f"backend capability cannot represent requested {node.op.name} output in isolation"
-        )
+        raise ValueError(f"cannot split requested {node.op.name} output")
     if any(item.node is node for item in forced):
         return
     forced.append(Materialization(node, reason, details=details))
-
-
-def _capability_forced(
-    nodes: tuple[Any, ...],
-    capabilities: BackendCapabilities,
-    requested: tuple[Any, ...],
-) -> list[Materialization]:
-    forced: list[Materialization] = []
-    fusion = capabilities.fusion
-    if not fusion.dynamic_indexing:
-        for node in nodes:
-            if node.op is GraphOp.GATHER:
-                _add_forced(
-                    forced,
-                    node,
-                    MaterializationReason.BACKEND_CAPABILITY,
-                    {"feature": "dynamic_indexing"},
-                    requested,
-                )
-    if not fusion.predicated_loads:
-        for node in nodes:
-            if node.op in {GraphOp.CONCAT, GraphOp.WHERE}:
-                _add_forced(
-                    forced,
-                    node,
-                    MaterializationReason.BACKEND_CAPABILITY,
-                    {"feature": "predicated_loads"},
-                    requested,
-                )
-    if not fusion.compound_reductions:
-        reductions = tuple(
-            node
-            for node in nodes
-            if node.op in {GraphOp.SUM, GraphOp.MAX, GraphOp.ARGMAX}
-        )
-        if len(reductions) > 1:
-            for node in reductions:
-                if _contains_node(requested, node):
-                    continue
-                _add_forced(
-                    forced,
-                    node,
-                    MaterializationReason.BACKEND_CAPABILITY,
-                    {"feature": "compound_reductions"},
-                    requested,
-                )
-    return forced
 
 
 _REDUCTION_OPS = frozenset({GraphOp.SUM, GraphOp.MAX, GraphOp.ARGMAX})
@@ -153,10 +104,10 @@ def _first_reduction_domains(
     domain.
     """
     reductions: list[Any] = []
-    queue = list(users.get(node, ()))
+    queue = deque(users.get(node, ()))
     seen: set[int] = set()
     while queue:
-        current = queue.pop(0)
+        current = queue.popleft()
         identifier = id(current)
         if identifier in seen:
             continue
@@ -274,13 +225,8 @@ def _reuse_forced(
     for node in nodes:
         if node.op not in _REDUCTION_OPS or _contains_node(requested, node):
             continue
-        domains = tuple(
-            domain
-            for domain in _first_reduction_domains(node, users)
-        )
-        if not any(
-            not _reduction_scope_compatible(node, domain) for domain in domains
-        ):
+        domains = _first_reduction_domains(node, users)
+        if all(_reduction_scope_compatible(node, domain) for domain in domains):
             continue
         direct_users = users.get(node, ())
         forced.append(
@@ -293,32 +239,20 @@ def _reuse_forced(
     return forced
 
 
-def _expr_complexity(root: Any, seen: set[int] | None = None) -> int:
-    """Count unique expression DAG nodes in a prospective kernel."""
-    seen = set() if seen is None else seen
-
-    def visit(value: Any) -> None:
-        if not hasattr(value, "inputs"):
-            return
-        identifier = id(value)
-        if identifier in seen:
-            return
-        seen.add(identifier)
-        for child in value.inputs:
-            visit(child)
-
-    visit(root)
-    return len(seen)
-
-
 def _kernel_complexity(kernel: RangeKernel) -> int:
     """Count unique expression DAG nodes across all kernel roots."""
     roots = list(kernel.values)
     roots.extend(store.value for store in kernel.stores)
     roots.extend(index for store in kernel.stores for index in store.indices)
+    roots.extend(store.flat_offset for store in kernel.stores if store.flat_offset is not None)
     seen: set[int] = set()
-    for root in roots:
-        _expr_complexity(root, seen)
+    stack = roots
+    while stack:
+        value = stack.pop()
+        if not hasattr(value, "inputs") or id(value) in seen:
+            continue
+        seen.add(id(value))
+        stack.extend(value.inputs)
     return len(seen)
 
 
@@ -329,11 +263,7 @@ def _limit_candidate(
 ) -> Any | None:
     candidates = topological_order_outputs(group.outputs)
     for node in candidates:
-        if (
-            is_external_source_node(node)
-            or node.op is GraphOp.ARANGE
-            or node.op is GraphOp.CONST
-        ):
+        if is_source_node(node):
             continue
         if _contains_node(group.outputs, node) or _contains_node(requested, node):
             continue
@@ -366,8 +296,10 @@ def _apply_limits(
                 requested,
             )
             return True
+        if limits.max_complexity is None:
+            continue
         complexity = _kernel_complexity(kernel)
-        if limits.max_complexity is not None and complexity > limits.max_complexity:
+        if complexity > limits.max_complexity:
             candidate = _limit_candidate(group, tuple(forced), requested)
             if candidate is None:
                 raise ValueError(
@@ -432,9 +364,11 @@ def _build_schedule(
 
     graph_order = topological_order_outputs(canonical)
     buffers: list[SymbolicBuffer] = []
+    buffered_nodes: set[int] = set()
 
     def add_buffer(buffer: SymbolicBuffer) -> None:
-        if not any(item.node is buffer.node for item in buffers):
+        if id(buffer.node) not in buffered_nodes:
+            buffered_nodes.add(id(buffer.node))
             buffers.append(buffer)
 
     for node in graph_order:
@@ -454,43 +388,17 @@ def _build_schedule(
 def create_schedule(
     outputs: object,
     *,
-    capabilities: BackendCapabilities | None = None,
     limits: KernelLimits | None = None,
-    use_cache: bool = True,
 ) -> Schedule:
     """Canonicalize, rangeify, lower, validate, and return a Schedule."""
-    capabilities = BackendCapabilities() if capabilities is None else capabilities
     limits = KernelLimits() if limits is None else limits
-    if not isinstance(capabilities, BackendCapabilities):
-        raise TypeError("capabilities must be BackendCapabilities or None")
     if not isinstance(limits, KernelLimits):
         raise TypeError("limits must be KernelLimits or None")
     requested = _normalize_outputs(outputs)
     with stage("scheduler.canonicalization"):
-        canonical_raw = tuple(canonicalize_graph_outputs(requested))
-    canonical = tuple(
-        node
-        for index, node in enumerate(canonical_raw)
-        if not any(node is previous for previous in canonical_raw[:index])
-    )
+        canonical = _unique_nodes(canonicalize_graph_outputs(requested))
     graph_nodes = topological_order_outputs(canonical)
-    graph_key = graph_cache_key_outputs(requested)
-    cache_key = (
-        graph_key,
-        tuple(id(node) for node in requested),
-        tuple(id(node) for node in canonical if node.op is GraphOp.INPUT),
-        capabilities,
-        limits,
-    )
-    global _CACHE_HITS
-    if use_cache and cache_key in _CACHE:
-        _CACHE_HITS += 1
-        return _CACHE[cache_key]
-
-    forced = _capability_forced(graph_nodes, capabilities, canonical)
-    for item in _reuse_forced(graph_nodes, canonical):
-        if not any(existing.node is item.node for existing in forced):
-            forced.append(item)
+    forced = _reuse_forced(graph_nodes, canonical)
 
     while True:
         with stage("scheduler.rangeification"):
@@ -505,21 +413,10 @@ def create_schedule(
             continue
         with stage("scheduler.schedule_build"):
             schedule = _build_schedule(canonical, rangeified, lowered)
-            progress("scheduler.schedule_build", len(schedule.kernels), len(schedule.kernels))
-        if use_cache:
-            _CACHE[cache_key] = schedule
+            progress(
+                "scheduler.schedule_build", len(schedule.kernels), len(schedule.kernels)
+            )
         return schedule
-
-
-def clear_schedule_cache() -> None:
-    """Clear the process-local cache (primarily useful for tests)."""
-    global _CACHE_HITS
-    _CACHE.clear()
-    _CACHE_HITS = 0
-
-
-def schedule_cache_info() -> dict[str, int]:
-    return {"size": len(_CACHE), "hits": _CACHE_HITS}
 
 
 __all__ = ["create_schedule"]

@@ -41,9 +41,7 @@ from .schema import (
     ValueType,
 )
 from .validate import (
-    LinearOffsetNormalization,
     LinearParallelFacts,
-    memory_offset_normalizations,
     parallel_access_facts,
     validate_linear_kernel,
 )
@@ -70,7 +68,6 @@ __all__ = [
     "LinearInstr",
     "LinearKernelIR",
     "LinearMemoryProof",
-    "LinearOffsetNormalization",
     "LinearOp",
     "LinearParallelFacts",
     "LoadAttrs",
@@ -88,7 +85,6 @@ __all__ = [
     "ValueId",
     "ValueType",
     "linearize",
-    "memory_offset_normalizations",
     "parallel_access_facts",
     "render_linear_kernel",
     "validate_linear_kernel",

@@ -12,13 +12,15 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from core import Tensor, TensorNode  # noqa: E402
-from graph.traversal import topological_order_outputs  # noqa: E402
-from schedule import KernelLimits, Schedule, create_schedule  # noqa: E402
-from schedule.fusion import Expr, ExprOp  # noqa: E402
+from core import Tensor, TensorNode
+from graph.traversal import topological_order_outputs
+from schedule import KernelLimits, Schedule, create_schedule
+from schedule.fusion import Expr, ExprOp
 
 try:  # Optional comparison aid; the examples remain useful without it.
-    from tinygrad import Tensor as TinyTensor  # type: ignore[import-not-found,attr-defined]
+    from tinygrad import (
+        Tensor as TinyTensor,  # type: ignore[import-not-found,attr-defined]
+    )
 except ImportError:  # pragma: no cover - environment dependent
     TinyTensor = None
 
@@ -153,6 +155,6 @@ def tinygrad_metrics(outputs: object | tuple[object, ...]) -> dict[str, int | st
         }
         no_fusion = sum(getattr(uop.op, "name", "") not in metadata for uop in uops)
         return {"kernels": len(schedule.src), "uops": len(uops), "no_fusion": no_fusion}
-    except Exception as error:  # pragma: no cover - tinygrad-version dependent
+    except Exception as error:  # noqa: BLE001  # pragma: no cover - version dependent
         name = type(error).__name__
         return {"kernels": name, "uops": name, "no_fusion": name}

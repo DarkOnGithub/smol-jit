@@ -8,7 +8,7 @@ allocated the arena, typed views, and bound constants.
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -117,10 +117,10 @@ def _physical_signature(runtime: object, buffer: object, *, name: str) -> tuple[
 class _FixedLaunch:
     launcher: Callable[..., object]
     tensors: tuple[object, ...]
-    kwargs: object
+    kwargs: Mapping[str, object]
 
     def invoke(self) -> object:
-        return self.launcher(*self.tensors, **cast(Any, self.kwargs))
+        return self.launcher(*self.tensors, **self.kwargs)
 
 
 class TritonReplayResource:
@@ -323,16 +323,13 @@ class TritonReplayResource:
             # Validate every binding before entering the owned stream or
             # touching any staging storage.  Stable inputs are checked by
             # adapter identity and by their captured physical signature.
+            runtime = self._runtime
+            stable_index = 0
             for index, (source, spec, mode) in enumerate(
                 zip(inputs, self._input_specs, self._input_modes)
             ):
-                runtime = self._runtime
                 runtime.validate_external_buffer(source, dtype=spec[1], nbytes=spec[2])
                 if mode is InputBindingMode.STABLE:
-                    stable_index = sum(
-                        prior is InputBindingMode.STABLE
-                        for prior in self._input_modes[:index]
-                    )
                     expected = self._stable_inputs[stable_index]
                     if source is not expected:
                         raise TritonReplayBindingError(
@@ -345,6 +342,7 @@ class TritonReplayResource:
                         raise TritonReplayBindingError(
                             f"Triton replay input[{index}] STABLE physical binding changed"
                         )
+                    stable_index += 1
             for expected, actual in zip(
                 self._constants,
                 args[constants_start : constants_start + len(self._constants)],
@@ -359,7 +357,6 @@ class TritonReplayResource:
                     raise TritonReplayBindingError(
                         f"Triton replay constant[{index}] physical binding changed"
                     )
-            runtime = self._runtime
             with runtime._owned_stream_with_handoff(inputs):
                 staged_index = 0
                 for source, mode, (_, dtype, nbytes) in zip(
@@ -554,15 +551,14 @@ def build_triton_replay(
     )
 
     staging_by_input_index: dict[int, object] = {}
+    stable_by_input_index = {
+        ref.input_index: binding for ref, binding in zip(stable_refs, stable_inputs)
+    }
 
     def resolve(ref: object) -> object:
         if type(ref) is InputRef:
             if input_modes[ref.input_index] is InputBindingMode.STABLE:
-                stable_index = sum(
-                    mode is InputBindingMode.STABLE
-                    for mode in input_modes[: ref.input_index]
-                )
-                return stable_inputs[stable_index]
+                return stable_by_input_index[ref.input_index]
             return staging_by_input_index[ref.input_index]
         if type(ref) is ConstantRef:
             return constants[ref.constant_index]
@@ -574,7 +570,6 @@ def build_triton_replay(
             return views[ref.logical_buffer_id]
         raise TritonReplayBuildError("replay KernelCall contains an invalid buffer reference")
 
-    staging: tuple[object, ...] = ()
     staging_parts: list[object] = []
     replay_error: object | None = None
     graph: object | None = None
@@ -583,15 +578,13 @@ def build_triton_replay(
         for input_index, (_, dtype, nbytes) in enumerate(input_specs):
             if input_modes[input_index] is not InputBindingMode.STAGED:
                 continue
-            staging = runtime.allocate_replay_staging(dtype, nbytes)
-            staging_parts.append(staging)
-            staging_by_input_index[input_index] = staging
+            staging_buffer = runtime.allocate_replay_staging(dtype, nbytes)
+            staging_parts.append(staging_buffer)
+            staging_by_input_index[input_index] = staging_buffer
         staging = tuple(staging_parts)
         replay_error = runtime.allocate_replay_error()
         launches: list[_FixedLaunch] = []
         for step in checked_plan.steps:
-            if type(step) is not KernelCall:
-                raise TritonReplayBuildError("Triton replay requires KernelCall-only steps")
             bundle = resource_by_program.get(step.program_id)
             if bundle is None:
                 raise TritonReplayBuildError(

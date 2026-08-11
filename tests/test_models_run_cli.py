@@ -89,13 +89,12 @@ def test_qwen_dispatch_passes_runner_options_and_decodes_generated_ids(
             return "answer"
 
     calls: dict[str, object] = {}
+    model = object()
 
     class FakeQwenRunner:
-        @classmethod
-        def from_pretrained(cls, checkpoint: str, **kwargs: object) -> FakeQwenRunner:
-            calls["checkpoint"] = checkpoint
-            calls["load"] = kwargs
-            return cls()
+        def __init__(self, loaded_model: object, **kwargs: object) -> None:
+            assert loaded_model is model
+            calls["runner"] = kwargs
 
         def generate(self, prompt_ids: np.ndarray, **kwargs: object) -> np.ndarray:
             calls["prompt"] = prompt_ids
@@ -109,6 +108,14 @@ def test_qwen_dispatch_passes_runner_options_and_decodes_generated_ids(
             calls["closed"] = True
 
     monkeypatch.setattr(models, "Qwen35Runner", FakeQwenRunner)
+    monkeypatch.setattr(
+        models,
+        "load_qwen_pretrained",
+        lambda checkpoint, **kwargs: calls.update(
+            checkpoint=checkpoint, load=kwargs
+        )
+        or model,
+    )
     monkeypatch.setattr(cli, "load_tokenizer", lambda *_args, **_kwargs: Tokenizer())
     args = build_parser().parse_args(
         [
@@ -143,6 +150,9 @@ def test_qwen_dispatch_passes_runner_options_and_decodes_generated_ids(
     assert calls["load"] == {
         "cache_capacity": 17,
         "dtype": np.float16,
+        "device": "cpu",
+    }
+    assert calls["runner"] == {
         "max_complexity": 11,
         "replay": "required",
         "device": "cpu",
@@ -156,9 +166,9 @@ def test_qwen_dispatch_passes_runner_options_and_decodes_generated_ids(
     assert isinstance(generation["rng"], np.random.Generator)
     assert calls["closed"] is True
     output = capsys.readouterr().out
-    assert output.splitlines()[0] == "answer"
+    assert output.startswith("Ready: qwen35 | cpu | float16")
     assert output.count("answer") == 1
-    assert output.index("answer") < output.index("Generated")
+    assert "Output:\nanswer\nGenerated" in output
 
 
 def test_gpt2_dispatch_remains_the_existing_path(
@@ -203,8 +213,8 @@ def test_gpt2_dispatch_remains_the_existing_path(
     assert calls["decoded"] == [3]
     assert calls["closed"] is True
     output = capsys.readouterr().out
-    assert output.count("gpt") == 1
-    assert output.index("gpt") < output.index("Compiled")
+    assert output.startswith("Ready: gpt2 | cpu | float32")
+    assert "Output:\ngpt\nGenerated" in output
 
 
 def test_gpt_cli_prints_newline_for_zero_generated_tokens(
@@ -241,7 +251,8 @@ def test_gpt_cli_prints_newline_for_zero_generated_tokens(
 
     assert cli.run(args) == 0
     output = capsys.readouterr().out
-    assert output.startswith("\nCompiled 3 GPT-2 graph artifacts")
+    assert output.startswith("Ready: gpt2 | cpu | float32")
+    assert "Output:\n\nGenerated 0 tokens" in output
 
 
 def test_stream_token_callback_recovers_from_empty_decode_and_emits_suffixes(

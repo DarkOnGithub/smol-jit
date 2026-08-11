@@ -5,7 +5,6 @@ from typing import Any
 import ml_dtypes
 import numpy as np
 
-DType = np.dtype
 BOOL_DTYPE = np.dtype(np.bool_)
 DEFAULT_DTYPE = np.dtype(np.float32)
 BFLOAT16_DTYPE = np.dtype(ml_dtypes.bfloat16)
@@ -76,23 +75,3 @@ def reduction_accumulator_dtype(dtype: Any) -> np.dtype:
     if is_float_dtype(dtype) and dtype.itemsize < 4:
         return DEFAULT_DTYPE
     return dtype
-
-
-def dtype_name(dtype: Any) -> str:
-    """Return the canonical name of a dtype."""
-    return normalize_dtype(dtype).name
-
-
-def dtype_bit_width(dtype: Any) -> int:
-    """Return the physical bit width of a dtype."""
-    return normalize_dtype(dtype).itemsize * 8
-
-
-def dtype_itemsize(dtype: Any) -> int:
-    """Return the physical byte size of a dtype."""
-    return normalize_dtype(dtype).itemsize
-
-
-def reduction_accumulator(dtype: Any) -> np.dtype:
-    """Compatibility alias for :func:`reduction_accumulator_dtype`."""
-    return reduction_accumulator_dtype(dtype)

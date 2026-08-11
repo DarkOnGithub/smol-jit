@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 import pytest
 
+from backends import Backend
 from core import Tensor
 from execution import (
     ArenaBufferRef,
@@ -83,6 +84,10 @@ class FakeBackend:
     def __init__(self, resource_count=1):
         self.cleared = []
         self.resources = [f"program-{index}" for index in range(resource_count)]
+        self.configuration = 0
+
+    def compatibility_signature(self):
+        return type(self), self.device, self.configuration
 
     def validate_resource(self, resource, device):
         assert device == self.device
@@ -157,7 +162,8 @@ class FakeRuntime:
         self.allocated.append(arena)
         return FakeArena("allocated")
 
-    def view(self, arena, *, offset, size_bytes):
+    def view(self, arena, *, offset, size_bytes, dtype, shape, writable):
+        del dtype, shape, writable
         view = FakeView(arena, offset, size_bytes)
         self.views.append(view)
         return view
@@ -242,7 +248,6 @@ def test_prepare_runs_repeatedly_and_clears_idempotently() -> None:
     assert backend.cleared == ["program-0", "program-1"]
     assert executable._views == {}
     assert executable._constants == ()
-    assert executable._compiled == ()
     with pytest.raises(RuntimeError, match="cleared"):
         executable.run((first,))
 
@@ -858,7 +863,7 @@ def test_failed_borrow_only_releases_its_arena_and_reference() -> None:
         program_set=program_set, constants=(),
     )
     class FailingViewRuntime(FakeRuntime):
-        def view(self, arena, *, offset, size_bytes):
+        def view(self, arena, *, offset, size_bytes, dtype, shape, writable):
             raise RuntimeError("view allocation failed")
 
     failed_runtime = FailingViewRuntime()
@@ -896,6 +901,13 @@ def test_program_set_mismatch_and_creation_failure_preserve_exact_counts() -> No
             memory_plan=memory_plan, program_set=program_set, constants=(),
         )
     assert program_set.reference_count == 2
+    backend.configuration = 1
+    with pytest.raises(ValueError, match="incompatible"):
+        prepare(
+            plan, schedule=schedule, runtime=FakeRuntime(),
+            memory_plan=memory_plan, program_set=program_set, constants=(),
+        )
+    assert program_set.reference_count == 2
     program_set.close()
     executable.clear()
 
@@ -910,6 +922,46 @@ def test_program_set_mismatch_and_creation_failure_preserve_exact_counts() -> No
             compiled=compiled, backend=failed_backend,
         )
     assert failed_backend.cleared == ["program-0", "program-1"]
+
+
+def test_program_set_tracks_default_backend_subclass_configuration() -> None:
+    class ConfigurableBackend(Backend):
+        def __init__(self) -> None:
+            super().__init__("configurable", "cpu")
+            self.configuration = 0
+            self.resources = ["program-0", "program-1"]
+            self.cleared: list[str] = []
+
+        def validate_resource(self, resource, device):
+            assert device == self.device
+
+        def clear(self, resource):
+            self.cleared.append(resource)
+
+    schedule, memory_plan = _chain()
+    compiled = _compiled()
+    backend = ConfigurableBackend()
+    plan = build_execution_plan(schedule, memory_plan, compiled, backend=backend)
+    program_set = prepare_program_set(
+        plan,
+        schedule=schedule,
+        memory_plan=memory_plan,
+        compiled=compiled,
+        backend=backend,
+    )
+    backend.configuration = 1
+    with pytest.raises(ValueError, match="incompatible"):
+        prepare(
+            plan,
+            schedule=schedule,
+            runtime=FakeRuntime(),
+            memory_plan=memory_plan,
+            program_set=program_set,
+            constants=(),
+        )
+    assert program_set.reference_count == 1
+    program_set.close()
+    assert backend.cleared == ["program-0", "program-1"]
 
 
 @pytest.mark.parametrize("profiled", [False, True])
