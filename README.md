@@ -17,9 +17,11 @@ uv sync --locked
 uv run --locked python example/backends/c_runtime_example.py --case softmax
 ```
 
-The example compiles a native kernel, compares its output with NumPy, and prints
-`PASS` with the kernel timing. No GPU or model checkpoint is needed. Omit
-`--case softmax` to run the full [graph catalog](example/kernels.py).
+No GPU or model checkpoint is needed. The example prints the generated C source,
+then runs it on a deterministic `4 × 16` input. Look for `PASS: 1 (softmax)` in the
+summary: that means the output matched NumPy. The reported timing is for the
+kernel, not the full compile-and-run process. Omit `--case softmax` to run the
+full [graph catalog](example/kernels.py).
 
 ## Demos
 
@@ -52,21 +54,33 @@ See `uv run --locked python run.py --help` for sampling and replay options.
 
 ## How it works
 
-Inspired by tinygrad, tensor operations build a graph instead of executing
-immediately. Both backends share graph optimization, fusion, and memory planning.
+The tinygrad-inspired pipeline starts with a lazy tensor graph. The C and Triton
+backends share the graph, fusion, and memory-planning passes, but choose their
+own kernel schedules.
 
-```mermaid
-flowchart LR
-    A[Tensor operations] --> B[Lazy graph] --> C[Optimize and fuse]
-    C --> D[Lower kernel IR] --> E[Plan memory and execution]
-    E --> F[C or Triton compilation] --> G[Execute or replay]
-```
+1. **Build the graph.** Tensor operations record dependencies, shapes, dtypes,
+   and views without launching kernels.
+2. **Simplify the graph.** Normalize equivalent expressions, fold constants
+   where possible, and share repeated subexpressions.
+3. **Expose loops and fuse operations.** Turn tensor operations into indexed
+   scalar expressions over explicit ranges. Combine compatible producers and
+   consumers so intermediate values need not go through a separate buffer.
+4. **Schedule and lower kernels.** Semantic IR describes the computation.
+   Scheduled IR maps the ranges to CPU loops or GPU work. Linear IR makes
+   control flow, arithmetic, loads, and stores explicit for code generation.
+5. **Plan memory and execution.** Reuse arena space for intermediates whose
+   lifetimes don't overlap. Record kernel calls, copies, and synchronization
+   in execution order.
+6. **Compile and run.** Render and compile native C or Triton kernels. Prepare
+   buffers and constants once, then run with new input values of the same
+   shape. Where supported, replay replaces repeated launches with a prepared
+   backend dispatch.
 
-- **Fusion** combines compatible operations so intermediate values don't need to be written to memory.
-- **Memory planning** lets intermediates with non-overlapping lifetimes reuse the same storage.
-- **Replay** can replace repeated kernel launches with one prepared backend dispatch.
+For example, the CPU softmax demo generates one C kernel that finds the maximum
+of each row, sums the shifted exponentials, and writes the normalized values.
+You can see all three loops in the printed source.
 
-See the [compiler guide](docs/compiler.md) for the IRs, lowering stages, and source map.
+See the [compiler guide](docs/compiler.md) for the IR contracts and source map.
 
 ## Current scope
 
