@@ -1,7 +1,7 @@
 [project]
-name = "smol-infer"
+name = "smol-jit"
 version = "0.1.0"
-description = "A minimal, lazy, multi-backend inference engine."
+description = "A minimal JIT compiler for lazy, static-shape tensor programs."
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [

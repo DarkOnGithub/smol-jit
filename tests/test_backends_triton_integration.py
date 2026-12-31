@@ -357,7 +357,7 @@ def test_real_phase3a_positive_index_mod_reshape_matches_torch() -> None:
     with _prepared_cuda(schedule) as prepared:
         resource = prepared.compiled[0].resource
         assert resource.grid == (2,)
-        assert "_smol_floor_mod" in resource.source
+        assert "_smol_jit_floor_mod" in resource.source
         assert "for v_" not in resource.source
         inputs = tuple(
             prepared.runtime.adapt_buffer(source_values, writable=False)

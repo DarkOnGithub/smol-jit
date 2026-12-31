@@ -29,7 +29,7 @@ def _require_target() -> None:
 
 def test_evidence_schema_rejects_missing_required_run() -> None:
     with pytest.raises(ValueError, match="missing keys"):
-        validate_record({"schema": "smol-infer-gpt2-gpu-evidence-v1"})
+        validate_record({"schema": "smol-jit-gpt2-gpu-evidence-v1"})
 
 
 def test_evidence_schema_accepts_corrected_warmup_and_driver_metadata() -> None:
@@ -64,7 +64,7 @@ def test_evidence_schema_accepts_corrected_warmup_and_driver_metadata() -> None:
     }
     run = {"warmup_count": 1, "host_step_seconds": [0.0]}
     record = {
-        "schema": "smol-infer-gpt2-gpu-evidence-v1",
+        "schema": "smol-jit-gpt2-gpu-evidence-v1",
         "environment": {"driver": "unknown", "driver_source": "unavailable"},
         "config": {"vocab_size": 32, "context_length": 8, "num_layers": 2},
         "ordinary_first_step_jit_warmup_ms": 0.0,

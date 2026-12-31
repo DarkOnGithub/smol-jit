@@ -32,12 +32,12 @@ from .render import TritonBufferMetadata as RenderBufferMetadata
 from .render import TritonCapabilityError as RenderTritonCapabilityError
 from .render import render_triton_kernel as _render_triton_kernel
 
-TRITON_ABI_VERSION = "smol-triton-v1"
+TRITON_ABI_VERSION = "smol-jit-triton-v1"
 TRITON_MIN_VERSION = (3, 6)
 TRITON_MAX_VERSION = (3, 8)
 TORCH_MIN_VERSION = (2, 11)
 TARGET_DEVICE = "cuda:0"
-_STATUS_ABI = "smol-triton-error-v1"
+_STATUS_ABI = "smol-jit-triton-error-v1"
 
 
 class TritonBackendError(RuntimeError):
@@ -729,9 +729,9 @@ class TritonCompiler:
             "config": config,
         }
         artifact_identity = _json_identity(identity_payload)
-        tempdir = Path(tempfile.mkdtemp(prefix="smol-triton-"))
+        tempdir = Path(tempfile.mkdtemp(prefix="smol-jit-triton-"))
         source_path = tempdir / "kernel.py"
-        module_name = f"smol_triton_{artifact_identity[:24]}"
+        module_name = f"smol_jit_triton_{artifact_identity[:24]}"
         module: ModuleType | None = None
         resource: TritonKernelResource | None = None
         try:

@@ -229,7 +229,7 @@ def validate_record(record: dict[str, object]) -> None:
     missing = required - record.keys()
     if missing:
         raise ValueError(f"evidence record missing keys: {sorted(missing)}")
-    if record["schema"] != "smol-infer-gpt2-gpu-evidence-v1":
+    if record["schema"] != "smol-jit-gpt2-gpu-evidence-v1":
         raise ValueError("unsupported evidence schema")
     config = record["config"]
     if not isinstance(config, dict) or config.get("vocab_size") != 32 or config.get("context_length") != 8:
@@ -396,7 +396,7 @@ def run_evidence(*, dtype: np.dtype = DEFAULT_DTYPE, seed: int = SEED) -> dict[s
             "warmup_count": WARMUP_COUNT,
         }
         record: dict[str, object] = {
-            "schema": "smol-infer-gpt2-gpu-evidence-v1",
+            "schema": "smol-jit-gpt2-gpu-evidence-v1",
             "date": time.strftime("%Y-%m-%d", time.gmtime()),
             "seed": seed,
             "environment": environment,

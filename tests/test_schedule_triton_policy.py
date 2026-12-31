@@ -349,7 +349,7 @@ def test_phase3a_positive_index_mod_is_status_safe_and_plannable() -> None:
     scheduled_ir = schedule_one(kernel, TritonSchedulePolicy(block_size=128))
     rendered = render_triton_kernel(linearize(scheduled_ir))
     assert rendered.grid == (2,)
-    assert "_smol_floor_mod" in rendered.source
+    assert "_smol_jit_floor_mod" in rendered.source
     assert "for v_" not in rendered.source
 
 
@@ -528,8 +528,8 @@ def test_phase3a_actual_qwen_delta_targets_use_structural_identity_not_ids() -> 
     assert update_source.grid == (16, 128)
     assert "for v_" not in update_source.source
     assert "range(0, 16" not in update_source.source
-    assert "_smol_floor_div" in update_source.source
-    assert "_smol_checked_cast(v_" not in update_source.source
+    assert "_smol_jit_floor_div" in update_source.source
+    assert "_smol_jit_checked_cast(v_" not in update_source.source
 
 
 def test_tiny_gpu_gpt2_block_schedules_and_linearizes_all_kernels() -> None:

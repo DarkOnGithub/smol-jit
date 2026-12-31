@@ -392,7 +392,7 @@ def compile_c_kernel(kernel: object, options: COptions | None = None) -> CKernel
         target=selected.target,
         timeout=selected.timeout,
     )
-    directory = tempfile.mkdtemp(prefix="smol-c-")
+    directory = tempfile.mkdtemp(prefix="smol-jit-c-")
     resource: CKernelResource | None = None
     try:
         os.chmod(directory, stat.S_IRWXU)

@@ -110,13 +110,13 @@ class RenderedTritonKernel:
 
 _TRITON_HELPERS = r'''
 @triton.jit
-def _smol_error(error_ptr, code, mask=True, vector: tl.constexpr = False):
+def _smol_jit_error(error_ptr, code, mask=True, vector: tl.constexpr = False):
     """Publish only the first error category."""
     # Triton 3.6-3.7's atomic_cas has no mask operand.  Reduce the lane predicate
     # to one scalar branch so every issued atomic is the exact first-wins ABI
     # operation and masked lanes never touch an invalid pointer.
     if vector:
-        active = tl.reduce(mask, axis=None, combine_fn=_smol_or)
+        active = tl.reduce(mask, axis=None, combine_fn=_smol_jit_or)
     else:
         active = mask
     if active != 0:
@@ -124,10 +124,10 @@ def _smol_error(error_ptr, code, mask=True, vector: tl.constexpr = False):
 
 
 @triton.jit
-def _smol_floor_div(left, right, error_ptr, active=True, vector: tl.constexpr = False):
+def _smol_jit_floor_div(left, right, error_ptr, active=True, vector: tl.constexpr = False):
     zero = right == 0
     safe_right = tl.where(zero, 1, right)
-    _smol_error(error_ptr, 2, zero & active, vector=vector)
+    _smol_jit_error(error_ptr, 2, zero & active, vector=vector)
     quotient = left // safe_right
     remainder = left - quotient * safe_right
     adjust = (remainder != 0) & ((remainder < 0) != (safe_right < 0))
@@ -135,10 +135,10 @@ def _smol_floor_div(left, right, error_ptr, active=True, vector: tl.constexpr = 
 
 
 @triton.jit
-def _smol_floor_mod(left, right, error_ptr, active=True, vector: tl.constexpr = False):
+def _smol_jit_floor_mod(left, right, error_ptr, active=True, vector: tl.constexpr = False):
     zero = right == 0
     safe_right = tl.where(zero, 1, right)
-    _smol_error(error_ptr, 2, zero & active, vector=vector)
+    _smol_jit_error(error_ptr, 2, zero & active, vector=vector)
     quotient = left // safe_right
     remainder = left - quotient * safe_right
     adjust = (remainder != 0) & ((remainder < 0) != (safe_right < 0))
@@ -147,7 +147,7 @@ def _smol_floor_mod(left, right, error_ptr, active=True, vector: tl.constexpr = 
 
 
 @triton.jit
-def _smol_maximum(left, right):
+def _smol_jit_maximum(left, right):
     left_nan = left != left
     right_nan = right != right
     # NaN propagates, and the right operand wins equality.
@@ -156,7 +156,7 @@ def _smol_maximum(left, right):
 
 
 @triton.jit
-def _smol_minimum(left, right):
+def _smol_jit_minimum(left, right):
     left_nan = left != left
     right_nan = right != right
     ordered = tl.where(left > right, right, tl.where(left == right, right, left))
@@ -164,12 +164,12 @@ def _smol_minimum(left, right):
 
 
 @triton.jit
-def _smol_or(left, right):
+def _smol_jit_or(left, right):
     return left | right
 
 
 @triton.jit
-def _smol_reduce_max_nan(left, right):
+def _smol_jit_reduce_max_nan(left, right):
     """Associative max combine with explicit NaN propagation."""
     left_nan = left != left
     right_nan = right != right
@@ -178,7 +178,7 @@ def _smol_reduce_max_nan(left, right):
 
 
 @triton.jit
-def _smol_argmax_first(
+def _smol_jit_argmax_first(
     left_value, left_index, left_position,
     right_value, right_index, right_position,
 ):
@@ -826,7 +826,7 @@ class _Renderer:
             valid = f"{finite} & ({source_expr} {lower_operator} {lower}) & ({source_expr} < {upper})"
             safe = f"tl.where({valid}, {source_expr}, 0.0)"
             return (
-                f"(_smol_checked_cast({safe}, {valid}, error_ptr, {_dtype_token(destination)}, active={active}, vector={vector}))"
+                f"(_smol_jit_checked_cast({safe}, {valid}, error_ptr, {_dtype_token(destination)}, active={active}, vector={vector}))"
             )
         if destination.kind == "b":
             return f"(({expression}) != 0).to(tl.int1)"
@@ -872,7 +872,7 @@ class _Renderer:
                 left = f"({left}).to({wide})"
                 right = f"({right}).to({wide})"
             if is_integer_dtype(dtype) and attrs.op in {ALUOp.DIV, ALUOp.MOD}:
-                helper = "_smol_floor_div" if attrs.op is ALUOp.DIV else "_smol_floor_mod"
+                helper = "_smol_jit_floor_div" if attrs.op is ALUOp.DIV else "_smol_jit_floor_mod"
                 operation = (
                     f"{helper}({left}, {right}, error_ptr, "
                     f"active={self._active_mask_for_instruction(instr)}, "
@@ -886,8 +886,8 @@ class _Renderer:
                     ALUOp.ADD: f"({left}) + ({right})",
                     ALUOp.SUB: f"({left}) - ({right})",
                     ALUOp.MUL: f"({left}) * ({right})",
-                    ALUOp.MAXIMUM: f"_smol_maximum({left}, {right})",
-                    ALUOp.MINIMUM: f"_smol_minimum({left}, {right})",
+                    ALUOp.MAXIMUM: f"_smol_jit_maximum({left}, {right})",
+                    ALUOp.MINIMUM: f"_smol_jit_minimum({left}, {right})",
                     ALUOp.DIV: f"({left}) / ({right})",
                     ALUOp.MOD: f"({left}) % ({right})",
                 }.get(attrs.op)
@@ -948,7 +948,7 @@ class _Renderer:
 
     def _emit_zero_extent_status(self, proof: LinearMemoryProof) -> None:
         if proof.bounds in {BoundsPolicy.ERROR, BoundsPolicy.CLAMP}:
-            self.writer.line(f"_smol_error(error_ptr, {STATUS_BOUNDS}, mask=True, vector=False)")
+            self.writer.line(f"_smol_jit_error(error_ptr, {STATUS_BOUNDS}, mask=True, vector=False)")
 
     @staticmethod
     def _clamped_offset(offset: str, extent: int) -> str:
@@ -1050,7 +1050,7 @@ class _Renderer:
         operation = (
             f"({name}) + ({candidate})"
             if attrs.op is ReduceOp.SUM
-            else f"_smol_maximum({name}, {candidate})"
+            else f"_smol_jit_maximum({name}, {candidate})"
         )
         self.writer.line(f"{name} = {operation}")
 
@@ -1106,7 +1106,7 @@ class _Renderer:
         position_name = f"arg_{instr.accumulator}_position_{instr.id}"
         self.writer.line(
             f"{value_name}, {index_name}, {position_name} = "
-            f"_smol_argmax_first({value_name}, {index_name}, {index_name}, "
+            f"_smol_jit_argmax_first({value_name}, {index_name}, {index_name}, "
             f"{candidate}, {candidate_index}, {candidate_index})"
         )
 
@@ -1137,8 +1137,8 @@ class _Renderer:
         if attrs.op is ReduceOp.SUM:
             expression = f"tl.sum({operand}, axis={attrs.axis}) + ({identity})"
         else:
-            reduced = f"tl.reduce({operand}, axis={attrs.axis}, combine_fn=_smol_reduce_max_nan)"
-            expression = f"_smol_maximum({reduced}, {identity})"
+            reduced = f"tl.reduce({operand}, axis={attrs.axis}, combine_fn=_smol_jit_reduce_max_nan)"
+            expression = f"_smol_jit_maximum({reduced}, {identity})"
         self.writer.line(f"{name} = {self._cast(expression, accumulator, dtype, _result_type(instr).shape)}")
         if instr.result is not None:
             result_mask = _shape_mask(_result_type(instr).shape)
@@ -1185,7 +1185,7 @@ class _Renderer:
             position = f"tl.reshape({position}, {tuple(reshape_shape)!r})"
             position = f"tl.broadcast_to({position}, {_shape_text(value_type.shape)})"
         self.writer.line(
-            f"{reduced_value}, {reduced_index}, {reduced_position} = tl.reduce(({value}, {index_value}, {position}), axis={attrs.axis}, combine_fn=_smol_argmax_first)"
+            f"{reduced_value}, {reduced_index}, {reduced_position} = tl.reduce(({value}, {index_value}, {position}), axis={attrs.axis}, combine_fn=_smol_jit_argmax_first)"
         )
         self.writer.line(
             f"{name} = ({reduced_index}).to({_dtype_token(_result_type(instr).dtype)})"
@@ -1287,7 +1287,7 @@ class _Renderer:
                 condition_type = self.value_types[instr.operands[0]]
                 status = STATUS_BOUNDS if instr.id in self.bounds_guard_ids else STATUS_ASSERT
                 self.writer.line(
-                    f"_smol_error(error_ptr, {status}, mask=~({self.value(instr.operands[0])}), vector={bool(condition_type.shape)})"
+                    f"_smol_jit_error(error_ptr, {status}, mask=~({self.value(instr.operands[0])}), vector={bool(condition_type.shape)})"
                 )
             elif op is LinearOp.REDUCE_INIT:
                 self._emit_reduce_init(instr)
@@ -1366,7 +1366,7 @@ def _render_source(
     arguments.extend(f"out_{item.buffer_id}" for item in output_buffers)
     arguments.append("error_ptr")
     lines = [
-        "# Generated by smol-infer Triton Linear IR renderer.",
+        "# Generated by smol-jit Triton Linear IR renderer.",
         "import triton",
         "import triton.language as tl",
         "STATUS_ASSERT = 1",
@@ -1375,8 +1375,8 @@ def _render_source(
         "STATUS_BOUNDS = 4",
         "",
         "@triton.jit",
-        "def _smol_checked_cast(value, valid, error_ptr, dtype, active=True, vector: tl.constexpr = False):",
-        "    _smol_error(error_ptr, 3, mask=(~valid) & active, vector=vector)",
+        "def _smol_jit_checked_cast(value, valid, error_ptr, dtype, active=True, vector: tl.constexpr = False):",
+        "    _smol_jit_error(error_ptr, 3, mask=(~valid) & active, vector=vector)",
         "    return value.to(dtype)",
         "",
         _TRITON_HELPERS.rstrip("\\"),

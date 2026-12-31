@@ -132,7 +132,7 @@ class TritonReplayResource:
     """
 
     is_triton_replay_resource = True
-    replay_abi_version = "smol-triton-replay-v1"
+    replay_abi_version = "smol-jit-triton-replay-v1"
 
     def __init__(
         self,

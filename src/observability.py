@@ -19,7 +19,7 @@ class Observer(Protocol):
         self, name: str, completed: int, total: int, **context: object
     ) -> None: ...
 
-_current: ContextVar[Observer | None] = ContextVar("smol_infer_observer", default=None)
+_current: ContextVar[Observer | None] = ContextVar("smol_jit_observer", default=None)
 
 
 @contextmanager

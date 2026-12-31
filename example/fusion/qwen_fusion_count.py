@@ -127,7 +127,7 @@ def main() -> None:
     parser.add_argument(
         "--no-constrained",
         action="store_true",
-        help="Skip the limited-profile smol reschedule.",
+        help="Skip the limited-profile smol-jit reschedule.",
     )
     parser.add_argument(
         "--max-inputs",
@@ -147,7 +147,7 @@ def main() -> None:
 
     console = Console()
     constrained_limits = limits_from_cli(args.max_inputs, args.max_complexity)
-    with console.status("Scheduling smol unlimited graph..."):
+    with console.status("Scheduling smol-jit unlimited graph..."):
         logits = build_qwen_like_logits(
             layers=args.layers, seq_len=args.seq_len, vocab=args.vocab
         )
@@ -161,7 +161,7 @@ def main() -> None:
     ):
         constrained = unlimited
     else:
-        with console.status("Scheduling smol limited graph..."):
+        with console.status("Scheduling smol-jit limited graph..."):
             constrained = schedule_summary(
                 build_qwen_like_logits(
                     layers=args.layers, seq_len=args.seq_len, vocab=args.vocab
@@ -210,13 +210,13 @@ def main() -> None:
     table.add_column("Boundaries / UOps", justify="right", no_wrap=True)
     table.add_column("Reasons / no-fusion", overflow="fold")
     table.add_row(
-        "Smol unlimited",
+        "smol-jit unlimited",
         str(unlimited["kernels"]),
         str(unlimited["boundaries"]),
         unlimited["boundary_reasons"],
     )
     table.add_row(
-        "Smol limited",
+        "smol-jit limited",
         "skipped" if constrained is None else str(constrained["kernels"]),
         "skipped" if constrained is None else str(constrained["boundaries"]),
         "skipped" if constrained is None else constrained["boundary_reasons"],

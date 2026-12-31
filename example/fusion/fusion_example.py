@@ -229,9 +229,9 @@ def main() -> None:
 
     if args.render_ir:
         for name, unlimited, constrained, _ in rows:
-            console.print(f"\n{name} — smol_unlimited", style=None)
+            console.print(f"\n{name} — smol-jit unlimited", style=None)
             console.print(unlimited["schedule"].render(), markup=False)
-            console.print(f"{name} — smol_constrained", style=None)
+            console.print(f"{name} — smol-jit constrained", style=None)
             console.print(constrained["schedule"].render(), markup=False)
     console.print(
         "Unlimited is fusion potential; Limited uses illustrative deterministic limits. "

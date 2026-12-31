@@ -30,7 +30,7 @@ def test_reference_runner_selects_only_pytorch_reference_models() -> None:
     assert parser.parse_args(["--compile"]).compile is True
 
 
-def test_reference_runner_has_no_smol_infer_engine_imports() -> None:
+def test_reference_runner_has_no_smol_jit_imports() -> None:
     source_path = ROOT / "references" / "models" / "run.py"
     source = source_path.read_text()
     tree = ast.parse(source, filename=str(source_path))
@@ -47,8 +47,8 @@ def test_reference_runner_has_no_smol_infer_engine_imports() -> None:
         if node.module is not None
     )
     assert "nn" not in imported_modules
-    assert "smol_infer" not in imported_modules
-    assert "smol-infer" not in source
+    assert "smol_jit" not in imported_modules
+    assert "smol-jit" not in source
 
 
 def test_reference_package_exports_are_importable() -> None:

@@ -1,6 +1,6 @@
-# smol-infer
+# smol-jit
 
-`smol-infer` is a minimal lazy, static-shape JIT inference engine. Its
+`smol-jit` is a minimal JIT compiler for lazy, static-shape tensor programs. Its
 graph-first design is inspired by tinygrad: tensor operations build a program,
 and the engine transforms, schedules, compiles, and executes that program only
 when a result is needed.

@@ -1,4 +1,4 @@
-"""Shared smol-infer Tensor graph builders used by the examples."""
+"""Shared smol-jit Tensor graph builders used by the examples."""
 
 from __future__ import annotations
 

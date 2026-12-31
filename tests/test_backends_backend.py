@@ -25,7 +25,7 @@ def _resource() -> CKernelResource:
     function.restype = ctypes.c_int32
     function.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
     return CKernelResource(
-        symbol="smol_test",
+        symbol="smol_jit_test",
         input_buffers=(CBufferMetadata(0, np.dtype("float32")),),
         output_buffers=(CBufferMetadata(1, np.dtype("float32")),),
         compiler_identity="clang|test|native",
@@ -75,11 +75,11 @@ def test_resource_rejects_missing_dtype_and_cross_group_ids() -> None:
         "artifact_identity": "0" * 64,
         "callable": function,
     }
-    missing_dtype = CKernelResource(symbol="smol_test", input_buffers=(CBufferMetadata(0),),
+    missing_dtype = CKernelResource(symbol="smol_jit_test", input_buffers=(CBufferMetadata(0),),
                                     output_buffers=(CBufferMetadata(1, np.dtype("float32")),), **base)
     with pytest.raises(CResourceError, match="metadata"):
         missing_dtype.validate()
-    duplicate = CKernelResource(symbol="smol_test",
+    duplicate = CKernelResource(symbol="smol_jit_test",
                                 input_buffers=(CBufferMetadata(0, np.dtype("float32")),),
                                 output_buffers=(CBufferMetadata(0, np.dtype("float32")),), **base)
     with pytest.raises(CResourceError, match="cross"):

@@ -42,7 +42,7 @@ from .compiler import (
     build_clang_argv,
 )
 
-REPLAY_ABI_VERSION = "smol-c-replay-v1"
+REPLAY_ABI_VERSION = "smol-jit-c-replay-v1"
 _REPLAY_SYMBOL = "replay_"
 
 
@@ -345,7 +345,7 @@ def build_c_replay(
     artifact_identity = json_identity(
         (source, plan_identity, probe.identity, expected_config)
     )
-    directory = tempfile.mkdtemp(prefix="smol-c-replay-")
+    directory = tempfile.mkdtemp(prefix="smol-jit-c-replay-")
     resource: CReplayResource | None = None
     try:
         os.chmod(directory, stat.S_IRWXU)

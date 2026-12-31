@@ -47,7 +47,7 @@ from schedule.kernel.linear.validate import (
 
 from .schedule import C_OPENMP_MIN_WORK, c_openmp_work_estimate
 
-ABI_VERSION = "smol-c-scalar-v1"
+ABI_VERSION = "smol-jit-c-scalar-v1"
 F16 = np.dtype(np.float16)
 F32 = np.dtype(np.float32)
 F64 = np.dtype(np.float64)

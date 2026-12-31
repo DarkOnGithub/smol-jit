@@ -28,7 +28,7 @@ if str(_ROOT / "src") not in sys.path:
 from nn.models import Qwen35, Qwen35Config, Qwen35Runner
 from references.models.qwen35.model import InferenceCache, ModelConfig, Qwen3_5
 
-SCHEMA = "smol-infer-qwen35-gpu-evidence-v1"
+SCHEMA = "smol-jit-qwen35-gpu-evidence-v1"
 SEED = 20260809
 TOKENS = (3, 7)
 TOLERANCE = {"float32": 5e-4, "float16": 5e-2}
